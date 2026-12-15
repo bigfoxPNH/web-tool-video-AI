@@ -17,10 +17,10 @@
 
 1. **Cấm hardcode**: Tuyệt đối không đặt API key, token, webhook URL chứa secret trong mã nguồn (`src/`), bài test (`tests/`), tài liệu (`docs/`), hay file `.env` commit lên Git.
 2. **Khoá tiền tố biến môi trường Vite**: `vite.config.ts` cấu hình `envPrefix: 'VITE_PUBLIC_'`. Chỉ các giá trị công khai không nhạy cảm mới được phép đi vào bundle tĩnh.
-3. **Quy chuẩn cho Giai đoạn 2 (AI Video / TTS API)**:
+3. **Quy chuẩn cho Giai đoạn 2 (AI Script BYOK & AI Video / TTS API)**:
    - API key của nhà cung cấp bên thứ ba phải do người dùng nhập trực tiếp trên giao diện tại thời điểm sử dụng (BYOK — Bring Your Own Key).
-   - Mặc định chỉ lưu trong **bộ nhớ RAM** của phiên hiện tại (hoặc `sessionStorage` nếu người dùng chủ động bật); **không bao giờ** ghi vào `localStorage`, `ExportHistoryEntry`, hay file JSON xuất kịch bản.
-   - Không ghi API key ra `console.log` / `console.error` / thông báo lỗi trong `RenderJobContract.error`.
+   - Cấu hình AI BYOK (`baseUrl`, `model`, `apiKey`) chỉ lưu tạm trong **`sessionStorage`** (`ai-video-batch-studio:ai-byok:session`, tự xóa khi đóng tab) kèm nút **"Xóa Key khỏi phiên"** trên giao diện; **không bao giờ** ghi vào `localStorage`, `DRAFT_STORAGE_KEY`, `ExportHistoryEntry`, hay file JSON/CSV xuất.
+   - Không ghi API key ra `console.log` / `console.error`, không đưa vào URL query string và không lặp lại trong thông báo lỗi HTTP (`401`/`403`/`500`) hay `RenderJobContract.error`.
 
 ---
 

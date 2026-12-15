@@ -14,6 +14,7 @@ export default defineConfig({
         'src/domain/**/*.ts',
         'src/services/batchQueueEngine.ts',
         'src/adapters/videoRenderAdapter.ts',
+        'src/adapters/scriptGeneratorAdapter.ts',
       ],
       thresholds: {
         lines: 80,

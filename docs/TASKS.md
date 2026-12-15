@@ -4,17 +4,17 @@ Lộ trình dự án được tổ chức theo cấu trúc **7 Core MVP + 2 Nân
 
 ## Tổng quan trạng thái
 
-| Mã Task  | Nhóm     | Tên hạng mục                                                        | Trạng thái      |
-| -------- | -------- | ------------------------------------------------------------------- | --------------- |
-| TASK-001 | Core MVP | Khởi tạo nền tảng dự án, CI & Git Hygiene                           | `[DONE]`        |
-| TASK-002 | Core MVP | Thiết kế 4 hợp đồng `DATA-CONTRACT`, Validators & Fixtures chuẩn    | `[DONE]`        |
-| TASK-003 | Core MVP | Inspection video nguồn cục bộ & màn hình `SourceSetupPage`          | `[DONE]`        |
-| TASK-004 | Core MVP | Import kịch bản hàng loạt từ CSV/Excel + tải file CSV mẫu           | `[IN-PROGRESS]` |
-| TASK-005 | Core MVP | Bật/tắt lưới Safe-Zone 9:16 (TikTok/Shopee) & kiểu nền chữ overlay  | `[IN-PROGRESS]` |
-| TASK-006 | Core MVP | Hàng đợi `BatchQueueEngine` & `BrowserCanvasAdapter` cục bộ         | `[DONE]`        |
-| TASK-007 | Core MVP | Lưu trữ cục bộ (`localStorage` + `IndexedDB`) & `ExportHistoryPage` | `[DONE]`        |
-| TASK-008 | Nâng cao | AI sinh biến thể kịch bản / hook hàng loạt (BYOK)                   | `[PLANNED]`     |
-| TASK-009 | Nâng cao | Adapter giọng đọc AI TTS & khớp phụ đề theo mốc thời gian           | `[PLANNED]`     |
+| Mã Task  | Nhóm     | Tên hạng mục                                                        | Trạng thái  |
+| -------- | -------- | ------------------------------------------------------------------- | ----------- |
+| TASK-001 | Core MVP | Khởi tạo nền tảng dự án, CI & Git Hygiene                           | `[DONE]`    |
+| TASK-002 | Core MVP | Thiết kế 4 hợp đồng `DATA-CONTRACT`, Validators & Fixtures chuẩn    | `[DONE]`    |
+| TASK-003 | Core MVP | Inspection video nguồn cục bộ & màn hình `SourceSetupPage`          | `[DONE]`    |
+| TASK-004 | Core MVP | Import kịch bản hàng loạt từ CSV/Excel + tải file CSV mẫu           | `[DONE]`    |
+| TASK-005 | Core MVP | Bật/tắt lưới Safe-Zone 9:16 (TikTok/Shopee) & kiểu nền chữ overlay  | `[DONE]`    |
+| TASK-006 | Core MVP | Hàng đợi `BatchQueueEngine` & `BrowserCanvasAdapter` cục bộ         | `[DONE]`    |
+| TASK-007 | Core MVP | Lưu trữ cục bộ (`localStorage` + `IndexedDB`) & `ExportHistoryPage` | `[DONE]`    |
+| TASK-008 | Nâng cao | AI sinh biến thể kịch bản / hook hàng loạt (BYOK)                   | `[DONE]`    |
+| TASK-009 | Nâng cao | Adapter giọng đọc AI TTS & khớp phụ đề theo mốc thời gian           | `[PLANNED]` |
 
 ---
 
@@ -70,7 +70,7 @@ Lộ trình dự án được tổ chức theo cấu trúc **7 Core MVP + 2 Nân
 
 ---
 
-### `[IN-PROGRESS]` TASK-004 — Import kịch bản hàng loạt từ CSV/Excel + tải file CSV mẫu
+### `[DONE]` TASK-004 — Import kịch bản hàng loạt từ CSV/Excel + tải file CSV mẫu
 
 - **Đầu vào**: File `.csv` chuẩn UTF-8 (xuất từ Excel/Google Sheets, hỗ trợ dấu phẩy `,` hoặc chấm phẩy `;`, ký tự trích dẫn RFC-4180 và UTF-8 BOM) chứa danh sách kịch bản video.
 - **Đầu ra**:
@@ -90,7 +90,7 @@ Lộ trình dự án được tổ chức theo cấu trúc **7 Core MVP + 2 Nân
 
 ---
 
-### `[IN-PROGRESS]` TASK-005 — Bật/tắt lưới Safe-Zone 9:16 (TikTok/Shopee) & kiểu nền chữ overlay
+### `[DONE]` TASK-005 — Bật/tắt lưới Safe-Zone 9:16 (TikTok/Shopee) & kiểu nền chữ overlay
 
 - **Đầu vào**: Yêu cầu chống che chữ bởi giao diện TikTok/Shopee Video (15% trên cùng, 25% dưới đáy, 15% mép phải) và đa dạng phong cách hiển thị phụ đề/hook trên video xuất.
 - **Đầu ra**:
@@ -145,19 +145,22 @@ Lộ trình dự án được tổ chức theo cấu trúc **7 Core MVP + 2 Nân
 
 ## Phần B — 2 Task Nâng cao (Giai đoạn 2)
 
-### `[PLANNED]` TASK-008 — AI sinh biến thể kịch bản / hook hàng loạt (BYOK)
+### `[DONE]` TASK-008 — AI sinh biến thể kịch bản / hook hàng loạt (BYOK)
 
-- **Đầu vào**: Mô tả sản phẩm/chủ đề gốc, giọng điệu mục tiêu, số lượng `videoCount` từ `BatchConfigContract` và API key do người dùng tự nhập tại runtime (chỉ giữ trong RAM / `sessionStorage`, tuyệt đối không hardcode).
-- **Đầu ra**: Dịch vụ sinh hàng loạt biến thể `VideoScriptItem[]` (Hook A/B testing, nội dung cô đọng khớp `clipDurationSec`, CTA đa dạng) đi thẳng qua `validateVideoScriptList()` trước khi đổ vào `ScriptEditorPage`.
+- **Đầu vào**: Mô tả sản phẩm/chủ đề (tên sản phẩm, USP, tệp khách hàng, giọng điệu: _Bán hàng trực diện_ / _Review trải nghiệm_ / _Cảnh báo sai lầm_), số lượng biến thể, chế độ áp dụng (ghi đè toàn bộ / chỉ điền slot trống) và thông tin kết nối OpenAI-compatible BYOK (`baseUrl`, `model`, `apiKey` chỉ lưu tạm trong `sessionStorage`).
+- **Đầu ra**: Adapter `src/adapters/scriptGeneratorAdapter.ts` gọi `/chat/completions` (`response_format: { type: 'json_object' }`) có hỗ trợ `AbortSignal`, tự kẹp thời gian cắt gọn trong `source.durationSec`, gán mặc định hợp lệ cho `overlay` (gồm `backdropStyle`), bắt buộc đi qua `validateVideoScriptList()`, cùng Modal BYOK và nút **"Xóa Key khỏi phiên"** tại `ScriptEditorPage.tsx`.
 - **File tác động**:
-  - `src/adapters/scriptGeneratorAdapter.ts` (mới)
+  - `src/adapters/scriptGeneratorAdapter.ts`
   - `src/features/video-batch/state/useBatchStudioStore.ts`
   - `src/features/video-batch/pages/ScriptEditorPage.tsx`
-  - `docs/SECURITY.md` (cập nhật hướng dẫn quản lý BYOK runtime)
+  - `eslint.config.js` (cấm `app/`, `pages/`, `components/` import trực tiếp `scriptGeneratorAdapter.ts`)
+  - `docs/SECURITY.md`
+  - `tests/adapters/scriptGeneratorAdapter.test.ts`
 - **Tiêu chí nghiệm thu (Acceptance Criteria)**:
-  - Không lưu API key vào `localStorage`, lịch sử xuất hay file JSON export; không log key ra console.
-  - Mọi kịch bản AI sinh ra đều đi qua `validateVideoScriptList()` và tự cắt/cảnh báo nếu vượt mật độ từ khuyến nghị cho `clipDurationSec`.
-  - Hỗ trợ chế độ mock/stub trong unit test không gọi mạng thật.
+  - API Key chỉ lưu tạm trong `sessionStorage` (`AI_BYOK_SESSION_KEY`), tự mất khi đóng tab, có nút **"Xóa Key khỏi phiên"**, tuyệt đối không lưu vào `localStorage`, `.env`, bản nháp hay file export.
+  - Hỗ trợ OpenAI, Gemini OpenAI-compatible, Groq và Ollama local; hỗ trợ hủy request qua `AbortSignal`.
+  - Mọi kịch bản AI sinh ra đều đi qua `validateVideoScriptList()` và tự kẹp thời gian nằm gọn trong thời lượng video nguồn.
+  - Có unit test mock `fetch` đầy đủ (JSON chuẩn, clamp thời gian, lỗi 401/429/500, hủy qua `AbortSignal`).
 
 ---
 

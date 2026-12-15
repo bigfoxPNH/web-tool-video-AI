@@ -13,6 +13,18 @@ import {
   generateSyntheticSourceVideo,
 } from '../../../adapters/browserCanvasAdapter';
 import {
+  AI_TONES,
+  AI_TONE_LABELS,
+  ScriptGeneratorError,
+  clearAiProviderConfig,
+  generateScriptsWithAiAdapter,
+  loadAiProviderConfig,
+  saveAiProviderConfig,
+  type AiProviderConfig,
+  type AiScriptBrief,
+  type AiTone,
+} from '../../../adapters/scriptGeneratorAdapter';
+import {
   createAdapterRegistry,
   type AdapterCapabilities,
 } from '../../../adapters/videoRenderAdapter';
@@ -93,6 +105,16 @@ export interface HistoryState {
   estimate: StorageEstimate | null;
 }
 
+export { AI_TONES, AI_TONE_LABELS, type AiProviderConfig, type AiScriptBrief, type AiTone };
+
+export type AiApplyMode = 'overwrite' | 'fill-empty';
+
+export interface AiGeneratorState {
+  provider: AiProviderConfig;
+  generating: boolean;
+  error: string | null;
+}
+
 export interface BatchStudioState {
   step: StudioStep;
   source: SourceState;
@@ -106,6 +128,7 @@ export interface BatchStudioState {
   adapterId: string;
   adapterAvailable: boolean | null;
   history: HistoryState;
+  ai: AiGeneratorState;
   draftSavedAt: string | null;
 }
 
@@ -129,6 +152,7 @@ let engine = new BatchQueueEngine(registry.get(BROWSER_CANVAS_ADAPTER_ID), { max
 let unsubscribeEngine = engine.subscribe((queue) => setState({ queue }));
 let sourceToken = 0;
 let persistTimer: ReturnType<typeof setTimeout> | null = null;
+let aiAbortController: AbortController | null = null;
 
 // ─── Pure State Helpers ───────────────────────────────────────────────────────
 
@@ -245,6 +269,11 @@ function createInitialState(restoreDraft: boolean): BatchStudioState {
     adapterId: BROWSER_CANVAS_ADAPTER_ID,
     adapterAvailable: null,
     history: { entries: [], loading: false, error: null, estimate: null },
+    ai: {
+      provider: loadAiProviderConfig(),
+      generating: false,
+      error: null,
+    },
     draftSavedAt: draft?.savedAt ?? null,
   };
 }
@@ -594,6 +623,130 @@ export const batchStudioActions = {
     return FIXTURE_SCRIPTS_IMPORT_JSON;
   },
 
+  // ── AI Script & Hook Generator (BYOK — sessionStorage only) ───────────────
+
+  updateAiProvider(patch: Partial<AiProviderConfig>): void {
+    const provider: AiProviderConfig = { ...state.ai.provider, ...patch };
+    saveAiProviderConfig(provider);
+    setState({ ai: { ...state.ai, provider, error: null } });
+  },
+
+  clearAiKey(): ActionResult {
+    clearAiProviderConfig();
+    const provider: AiProviderConfig = { ...state.ai.provider, apiKey: '' };
+    setState({ ai: { ...state.ai, provider, error: null } });
+    return { ok: true, message: 'Đã xóa API Key khỏi phiên trình duyệt (sessionStorage).' };
+  },
+
+  cancelAiGeneration(): void {
+    if (aiAbortController) {
+      aiAbortController.abort();
+      aiAbortController = null;
+    }
+    if (state.ai.generating) {
+      setState({ ai: { ...state.ai, generating: false } });
+    }
+  },
+
+  async generateScriptsWithAi(options: {
+    brief: AiScriptBrief;
+    mode: AiApplyMode;
+  }): Promise<ActionResult> {
+    if (engine.isRunning) {
+      return { ok: false, message: 'Không thể tạo kịch bản khi hàng đợi đang chạy.' };
+    }
+    if (state.ai.generating) {
+      return { ok: false, message: 'Đang có yêu cầu tạo kịch bản AI đang chạy.' };
+    }
+
+    const isSlotEmpty = (slot: VideoScriptItem) =>
+      slot.hook.trim() === '' && slot.body.trim() === '' && slot.caption.trim() === '';
+
+    const emptyIndices = state.scripts
+      .map((slot, idx) => (isSlotEmpty(slot) ? idx : -1))
+      .filter((idx) => idx >= 0);
+
+    if (options.mode === 'fill-empty' && emptyIndices.length === 0) {
+      const msg =
+        'Không còn slot trống nào để điền — hãy chọn "Ghi đè toàn bộ slot" hoặc tăng số lượng video.';
+      setState({ ai: { ...state.ai, error: msg } });
+      return { ok: false, message: msg };
+    }
+
+    const targetCount =
+      options.mode === 'fill-empty'
+        ? Math.min(options.brief.count, emptyIndices.length)
+        : options.brief.count;
+
+    const controller = new AbortController();
+    aiAbortController = controller;
+    setState({ ai: { ...state.ai, generating: true, error: null } });
+
+    try {
+      const generated = await generateScriptsWithAiAdapter({
+        provider: state.ai.provider,
+        brief: { ...options.brief, count: targetCount },
+        config: state.config,
+        source: state.source.asset,
+        signal: controller.signal,
+      });
+
+      if (options.mode === 'overwrite') {
+        commitInputs({
+          scripts: generated.scripts,
+          config: { ...state.config, videoCount: generated.scripts.length },
+        });
+        setState({ ai: { ...state.ai, generating: false, error: null } });
+        return {
+          ok: true,
+          message: `Đã tạo ${generated.scripts.length} biến thể kịch bản bằng ${generated.model}.`,
+          issues: generated.warnings,
+        };
+      }
+
+      const merged = cloneScripts(state.scripts);
+      generated.scripts.forEach((slot, idx) => {
+        const targetIdx = emptyIndices[idx];
+        if (targetIdx !== undefined) {
+          merged[targetIdx] = { ...slot, slotIndex: targetIdx };
+        }
+      });
+
+      const mergedValidation = validateVideoScriptList(
+        merged,
+        { videoCount: merged.length, clipDurationSec: state.config.clipDurationSec },
+        state.source.asset,
+      );
+
+      if (!mergedValidation.ok) {
+        const msg = 'Dữ liệu sau khi ghép slot chưa đạt DATA-CONTRACT.';
+        setState({ ai: { ...state.ai, generating: false, error: msg } });
+        return { ok: false, message: msg, issues: mergedValidation.issues };
+      }
+
+      commitInputs({ scripts: mergedValidation.value });
+      setState({ ai: { ...state.ai, generating: false, error: null } });
+      return {
+        ok: true,
+        message: `Đã điền ${generated.scripts.length} slot trống bằng ${generated.model}.`,
+        issues: mergedValidation.warnings,
+      };
+    } catch (err) {
+      if (err instanceof ScriptGeneratorError && err.code === 'aborted') {
+        setState({ ai: { ...state.ai, generating: false, error: null } });
+        return { ok: false, message: err.message };
+      }
+      const msg = errorMessage(err);
+      const issues = err instanceof ScriptGeneratorError ? err.issues : undefined;
+      setState({ ai: { ...state.ai, generating: false, error: msg } });
+      return { ok: false, message: msg, issues };
+    } finally {
+      if (aiAbortController === controller) {
+        aiAbortController = null;
+      }
+    }
+  },
+
   // ── DATA-CONTRACT Gate & Batch Queue ──────────────────────────────────────
 
   prepareManifest(): ValidationResult<ValidatedBatchManifest> {
@@ -768,6 +921,7 @@ export const batchStudioActions = {
 
   resetSession(): void {
     engine.reset();
+    batchStudioActions.cancelAiGeneration();
     sourceToken++;
     revokeSourcePreview(state.source);
     storage.clearDraft();
@@ -776,6 +930,7 @@ export const batchStudioActions = {
     setState({
       ...fresh,
       history: state.history,
+      ai: state.ai,
       adapterAvailable: state.adapterAvailable,
     });
   },

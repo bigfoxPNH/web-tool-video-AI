@@ -62,7 +62,11 @@ export default defineConfig([
     },
   },
   {
-    files: ['src/features/**/pages/**/*.tsx', 'src/features/**/components/**/*.tsx'],
+    files: [
+      'src/app/**/*.tsx',
+      'src/features/**/pages/**/*.tsx',
+      'src/features/**/components/**/*.tsx',
+    ],
     rules: {
       'no-restricted-imports': ['error', { patterns: UI_FORBIDDEN }],
     },
