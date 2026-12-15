@@ -1,0 +1,294 @@
+import { describe, expect, it } from 'vitest';
+
+import {
+  CONTRACT_VERSION,
+  SAFE_ZONE_9_16,
+  createEmptyVideoScriptItem,
+  type ValidatedBatchManifest,
+} from '../../src/domain/contracts';
+import {
+  FIXTURE_BATCH_CONFIG,
+  FIXTURE_RENDER_JOBS,
+  FIXTURE_SCRIPTS_IMPORT_JSON,
+  FIXTURE_SOURCE_ASSET,
+  FIXTURE_VIDEO_SCRIPTS,
+  createFixtureManifest,
+} from '../../src/domain/fixtures';
+import {
+  ContractViolationError,
+  assertValidatedManifest,
+  isValidatedManifest,
+  issuesForPath,
+  parseScriptsImport,
+  parseSessionDraft,
+  validateBatchConfigContract,
+  validateBatchManifest,
+  validateRenderJobContract,
+  validateSourceAssetContract,
+  validateVideoScriptItem,
+  validateVideoScriptList,
+} from '../../src/domain/validators';
+
+describe('DATA-CONTRACT validators', () => {
+  describe('1. SourceAssetContract', () => {
+    it('accepts the golden fixture source asset without warnings', () => {
+      const res = validateSourceAssetContract(FIXTURE_SOURCE_ASSET);
+      expect(res.ok).toBe(true);
+      if (res.ok) {
+        expect(res.warnings).toHaveLength(0);
+        expect(res.value.fileName).toBe(FIXTURE_SOURCE_ASSET.fileName);
+      }
+    });
+
+    it('rejects unsupported mimeType, tiny dimensions, and invalid duration', () => {
+      const res = validateSourceAssetContract({
+        ...FIXTURE_SOURCE_ASSET,
+        mimeType: 'video/x-msvideo',
+        durationSec: 1,
+        width: 100,
+        sizeBytes: 0,
+      });
+      expect(res.ok).toBe(false);
+      if (!res.ok) {
+        const paths = res.issues.map((i) => i.path);
+        expect(paths).toContain('source.mimeType');
+        expect(paths).toContain('source.durationSec');
+        expect(paths).toContain('source.width');
+        expect(paths).toContain('source.sizeBytes');
+      }
+    });
+  });
+
+  describe('2. BatchConfigContract', () => {
+    it('accepts the golden fixture config against the fixture source', () => {
+      const res = validateBatchConfigContract(FIXTURE_BATCH_CONFIG, FIXTURE_SOURCE_ASSET);
+      expect(res.ok).toBe(true);
+      if (res.ok) {
+        expect(res.warnings).toHaveLength(0);
+      }
+    });
+
+    it('errors when clipDurationSec exceeds source duration', () => {
+      const res = validateBatchConfigContract(
+        { ...FIXTURE_BATCH_CONFIG, clipDurationSec: 25 },
+        FIXTURE_SOURCE_ASSET,
+      );
+      expect(res.ok).toBe(false);
+      if (!res.ok) {
+        expect(res.issues.some((i) => i.code === 'overflow')).toBe(true);
+      }
+    });
+
+    it('warns (non-blocking) when total batch length overlaps source duration', () => {
+      const res = validateBatchConfigContract(
+        { ...FIXTURE_BATCH_CONFIG, videoCount: 5, clipDurationSec: 6 },
+        FIXTURE_SOURCE_ASSET,
+      );
+      expect(res.ok).toBe(true);
+      if (res.ok) {
+        expect(res.warnings).toHaveLength(1);
+        expect(res.warnings[0]?.code).toBe('overflow');
+      }
+    });
+
+    it('rejects out-of-range videoCount, non-integer seed, and non-boolean showSafeZoneOverlay', () => {
+      expect(SAFE_ZONE_9_16).toEqual({ topPct: 15, bottomPct: 25, rightPct: 15 });
+      const res = validateBatchConfigContract({
+        ...FIXTURE_BATCH_CONFIG,
+        videoCount: 0,
+        seed: 12.5,
+        showSafeZoneOverlay: 'yes',
+      });
+      expect(res.ok).toBe(false);
+      if (!res.ok) {
+        expect(res.issues.some((i) => i.path === 'config.videoCount')).toBe(true);
+        expect(res.issues.some((i) => i.path === 'config.seed' && i.code === 'integer')).toBe(true);
+        expect(
+          res.issues.some((i) => i.path === 'config.showSafeZoneOverlay' && i.code === 'type'),
+        ).toBe(true);
+      }
+    });
+  });
+
+  describe('3. VideoScriptItem & list', () => {
+    it('accepts the golden fixture scripts with zero warnings', () => {
+      const res = validateVideoScriptList(
+        FIXTURE_VIDEO_SCRIPTS,
+        FIXTURE_BATCH_CONFIG,
+        FIXTURE_SOURCE_ASSET,
+      );
+      expect(res.ok).toBe(true);
+      if (res.ok) {
+        expect(res.warnings).toHaveLength(0);
+      }
+    });
+
+    it('rejects empty content, broken slotIndex sequence, and overflowing startOffsetSec', () => {
+      const emptySlot = createEmptyVideoScriptItem(2);
+      const res = validateVideoScriptItem(
+        {
+          ...emptySlot,
+          startOffsetSec: 15,
+          overlay: { ...emptySlot.overlay, textColor: 'red', backdropStyle: 'invalid-bg' },
+        },
+        { expectedIndex: 0, config: FIXTURE_BATCH_CONFIG, source: FIXTURE_SOURCE_ASSET },
+      );
+      expect(res.ok).toBe(false);
+      if (!res.ok) {
+        expect(res.issues.some((i) => i.code === 'sequence')).toBe(true);
+        expect(res.issues.some((i) => i.path === 'scripts[0]' && i.code === 'required')).toBe(true);
+        expect(res.issues.some((i) => i.path === 'scripts[0].startOffsetSec')).toBe(true);
+        expect(res.issues.some((i) => i.path === 'scripts[0].overlay.textColor')).toBe(true);
+        expect(
+          res.issues.some(
+            (i) => i.path === 'scripts[0].overlay.backdropStyle' && i.code === 'enum',
+          ),
+        ).toBe(true);
+      }
+    });
+
+    it('errors when script count mismatches config.videoCount', () => {
+      const res = validateVideoScriptList(
+        FIXTURE_VIDEO_SCRIPTS.slice(0, 2),
+        FIXTURE_BATCH_CONFIG,
+        FIXTURE_SOURCE_ASSET,
+      );
+      expect(res.ok).toBe(false);
+      if (!res.ok) {
+        expect(res.issues.some((i) => i.code === 'mismatch')).toBe(true);
+      }
+    });
+
+    it('warns when narration body exceeds recommended speaking pace', () => {
+      const denseBody = Array.from({ length: 40 }, () => 'từ').join(' ');
+      const res = validateVideoScriptItem(
+        { ...FIXTURE_VIDEO_SCRIPTS[0], body: denseBody },
+        { expectedIndex: 0, config: FIXTURE_BATCH_CONFIG, source: FIXTURE_SOURCE_ASSET },
+      );
+      expect(res.ok).toBe(true);
+      if (res.ok) {
+        expect(res.warnings.some((w) => w.path === 'scripts[0].body')).toBe(true);
+      }
+    });
+  });
+
+  describe('4. RenderJobContract', () => {
+    it('accepts all golden fixture render jobs (completed, queued, failed)', () => {
+      for (const job of FIXTURE_RENDER_JOBS) {
+        const res = validateRenderJobContract(job, FIXTURE_SOURCE_ASSET);
+        expect(res.ok).toBe(true);
+      }
+    });
+
+    it('enforces state invariants on completed, failed, queued jobs and segment bounds', () => {
+      const badCompleted = validateRenderJobContract(
+        {
+          ...FIXTURE_RENDER_JOBS[0],
+          status: 'completed',
+          progress: 0.5,
+          output: null,
+          segment: { startSec: 15, endSec: 25 },
+        },
+        FIXTURE_SOURCE_ASSET,
+      );
+      expect(badCompleted.ok).toBe(false);
+      if (!badCompleted.ok) {
+        expect(
+          badCompleted.issues.some((i) => i.path === 'job.progress' && i.code === 'state'),
+        ).toBe(true);
+        expect(badCompleted.issues.some((i) => i.path === 'job.output' && i.code === 'state')).toBe(
+          true,
+        );
+        expect(badCompleted.issues.some((i) => i.path === 'job.segment.endSec')).toBe(true);
+      }
+
+      const badFailed = validateRenderJobContract({
+        ...FIXTURE_RENDER_JOBS[2],
+        status: 'failed',
+        error: '   ',
+      });
+      expect(badFailed.ok).toBe(false);
+      if (!badFailed.ok) {
+        expect(badFailed.issues.some((i) => i.path === 'job.error' && i.code === 'state')).toBe(
+          true,
+        );
+      }
+    });
+  });
+
+  describe('BatchManifestContract gate & runtime brand', () => {
+    it('returns a deep-frozen, WeakSet-registered ValidatedBatchManifest', () => {
+      const raw = createFixtureManifest();
+      expect(isValidatedManifest(raw)).toBe(false);
+
+      const res = validateBatchManifest(raw);
+      expect(res.ok).toBe(true);
+      if (res.ok) {
+        expect(isValidatedManifest(res.value)).toBe(true);
+        expect(() => assertValidatedManifest(res.value)).not.toThrow();
+        expect(Object.isFrozen(res.value)).toBe(true);
+        expect(Object.isFrozen(res.value.config)).toBe(true);
+        expect(Object.isFrozen(res.value.scripts[0])).toBe(true);
+      }
+    });
+
+    it('blocks forged manifests cast via TypeScript from passing assertValidatedManifest', () => {
+      const forged = createFixtureManifest() as unknown as ValidatedBatchManifest;
+      expect(() => assertValidatedManifest(forged)).toThrow(ContractViolationError);
+    });
+
+    it('rejects mismatched contractVersion', () => {
+      const res = validateBatchManifest({
+        ...createFixtureManifest(),
+        contractVersion: '9.9.9',
+      });
+      expect(res.ok).toBe(false);
+      if (!res.ok) {
+        expect(res.issues.some((i) => i.path === 'contractVersion' && i.code === 'version')).toBe(
+          true,
+        );
+      }
+    });
+  });
+
+  describe('JSON import, draft restore & path filtering helpers', () => {
+    it('parses and validates the sample scripts JSON payload', () => {
+      const res = parseScriptsImport(
+        FIXTURE_SCRIPTS_IMPORT_JSON,
+        FIXTURE_BATCH_CONFIG,
+        FIXTURE_SOURCE_ASSET,
+      );
+      expect(res.ok).toBe(true);
+      if (res.ok) {
+        expect(res.value).toHaveLength(3);
+      }
+    });
+
+    it('restores valid localStorage session drafts and rejects wrong contractVersion', () => {
+      const draft = parseSessionDraft({
+        contractVersion: CONTRACT_VERSION,
+        savedAt: '2026-01-01T00:00:00.000Z',
+        sourceAsset: FIXTURE_SOURCE_ASSET,
+        config: FIXTURE_BATCH_CONFIG,
+        scripts: FIXTURE_VIDEO_SCRIPTS,
+      });
+      expect(draft).not.toBeNull();
+      expect(draft?.scripts).toHaveLength(3);
+
+      expect(parseSessionDraft({ contractVersion: '0.0.1' })).toBeNull();
+    });
+
+    it('filters issues cleanly by slot path prefix', () => {
+      const res = validateVideoScriptList(
+        [createEmptyVideoScriptItem(0), ...FIXTURE_VIDEO_SCRIPTS.slice(1)],
+        FIXTURE_BATCH_CONFIG,
+        FIXTURE_SOURCE_ASSET,
+      );
+      expect(res.ok).toBe(false);
+      if (!res.ok) {
+        expect(issuesForPath(res.issues, 'scripts[0]').length).toBeGreaterThan(0);
+        expect(issuesForPath(res.issues, 'scripts[1]')).toHaveLength(0);
+      }
+    });
+  });
+});

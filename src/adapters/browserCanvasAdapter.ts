@@ -1,0 +1,754 @@
+/**
+ * Phase-1 Local Renderer: 100% in-browser, zero upload.
+ *
+ * Pipeline:
+ *   source Blob ─► hidden <video> (seek to [segment.startSec, segment.endSec])
+ *               ─► <canvas> (fit/blur-fill + timed Hook / Subtitle / Caption-CTA overlay)
+ *               ─► canvas.captureStream(fps) [+ silent WebAudio passthrough]
+ *               ─► MediaRecorder ─► previewable & downloadable .webm / .mp4 Blob
+ *
+ * Safe Test / jsdom Fallback:
+ *   In jsdom or headless Node test environments where `MediaRecorder` /
+ *   `canvas.captureStream` do not exist, the adapter falls back gracefully
+ *   (`fallbackMode: 'auto'`), respecting `AbortSignal` and reporting progress
+ *   while returning a deterministic non-empty video `Blob`.
+ */
+import type { OutputFormat, OverlayBackdropStyle, OverlayStyle } from '../domain/contracts';
+import {
+  activeCues,
+  buildOverlayTimeline,
+  isAbortError,
+  RenderAbortedError,
+  RenderAdapterError,
+  resolveOutputSize,
+  throwIfAborted,
+  type AdapterCapabilities,
+  type OverlayCue,
+  type RenderRequest,
+  type RenderResult,
+  type VideoRenderAdapter,
+} from './videoRenderAdapter';
+
+export const BROWSER_CANVAS_ADAPTER_ID = 'browser-canvas';
+
+const MIME_CANDIDATES: Record<OutputFormat, readonly string[]> = {
+  mp4: ['video/mp4;codecs=avc1.42E01E,mp4a.40.2', 'video/mp4;codecs=avc1', 'video/mp4'],
+  webm: ['video/webm;codecs=vp9,opus', 'video/webm;codecs=vp8,opus', 'video/webm'],
+};
+
+export type FitMode = 'cover' | 'blur-fill';
+export type FallbackMode = 'auto' | 'always' | 'never';
+
+export interface BrowserCanvasAdapterOptions {
+  /** `blur-fill` keeps the full frame centered on top of a blurred background. */
+  fitMode?: FitMode;
+  /** Best-effort silent passthrough of the source audio track. */
+  includeAudio?: boolean;
+  videoBitsPerSecond?: number;
+  /** Timeout for media metadata/seek events in real browsers. */
+  mediaTimeoutMs?: number;
+  /**
+   * Controls safe fallback when MediaRecorder/captureStream are unavailable:
+   * - `'auto'` (default): enabled automatically in jsdom / headless Node test envs.
+   * - `'always'`: always use the synthetic fallback (useful in unit tests).
+   * - `'never'`: always require native browser MediaRecorder.
+   */
+  fallbackMode?: FallbackMode;
+}
+
+// ─── Feature & Environment Detection ──────────────────────────────────────────
+
+export function isJsdomOrTestEnvironment(): boolean {
+  if (typeof window === 'undefined' || typeof navigator === 'undefined') {
+    return true;
+  }
+  return /jsdom|happy-dom/i.test(navigator.userAgent);
+}
+
+export function isRecordingSupported(): boolean {
+  return (
+    typeof window !== 'undefined' &&
+    typeof MediaRecorder !== 'undefined' &&
+    typeof HTMLCanvasElement !== 'undefined' &&
+    typeof HTMLCanvasElement.prototype.captureStream === 'function'
+  );
+}
+
+export function pickRecorderMimeType(format: OutputFormat): string | null {
+  if (!isRecordingSupported()) return null;
+  const order =
+    format === 'mp4'
+      ? [...MIME_CANDIDATES.mp4, ...MIME_CANDIDATES.webm]
+      : [...MIME_CANDIDATES.webm, ...MIME_CANDIDATES.mp4];
+  return order.find((candidate) => MediaRecorder.isTypeSupported(candidate)) ?? null;
+}
+
+export function supportedOutputFormats(): OutputFormat[] {
+  if (!isRecordingSupported()) return ['webm'];
+  const supported = (Object.keys(MIME_CANDIDATES) as OutputFormat[]).filter((format) =>
+    MIME_CANDIDATES[format].some((mime) => MediaRecorder.isTypeSupported(mime)),
+  );
+  return supported.length > 0 ? supported : ['webm'];
+}
+
+// ─── Hidden <video> Helpers ───────────────────────────────────────────────────
+
+function waitForEvent(
+  target: EventTarget,
+  event: string,
+  signal: AbortSignal,
+  timeoutMs: number,
+  errorEvent = 'error',
+): Promise<void> {
+  return new Promise((resolve, reject) => {
+    const cleanup = () => {
+      clearTimeout(timer);
+      target.removeEventListener(event, onOk);
+      target.removeEventListener(errorEvent, onErr);
+      signal.removeEventListener('abort', onAbort);
+    };
+    const onOk = () => {
+      cleanup();
+      resolve();
+    };
+    const onErr = () => {
+      cleanup();
+      reject(new RenderAdapterError(`Lỗi media khi chờ sự kiện "${event}".`, { retryable: false }));
+    };
+    const onAbort = () => {
+      cleanup();
+      reject(new RenderAbortedError());
+    };
+    const timer = setTimeout(() => {
+      cleanup();
+      reject(new RenderAdapterError(`Hết thời gian chờ sự kiện "${event}".`));
+    }, timeoutMs);
+
+    target.addEventListener(event, onOk, { once: true });
+    target.addEventListener(errorEvent, onErr, { once: true });
+    signal.addEventListener('abort', onAbort, { once: true });
+  });
+}
+
+async function loadVideo(
+  url: string,
+  signal: AbortSignal,
+  timeoutMs: number,
+): Promise<HTMLVideoElement> {
+  const video = document.createElement('video');
+  video.muted = true;
+  video.playsInline = true;
+  video.preload = 'auto';
+  const ready = waitForEvent(video, 'loadeddata', signal, timeoutMs);
+  video.src = url;
+  await ready;
+  return video;
+}
+
+async function seekTo(
+  video: HTMLVideoElement,
+  timeSec: number,
+  signal: AbortSignal,
+  timeoutMs: number,
+): Promise<void> {
+  if (Math.abs(video.currentTime - timeSec) < 0.01) return;
+  const seeked = waitForEvent(video, 'seeked', signal, timeoutMs);
+  video.currentTime = timeSec;
+  await seeked;
+}
+
+// ─── Canvas Rendering (Video Frame + Hook / Subtitle / Caption-CTA Overlay) ───
+
+function drawFrame(
+  ctx: CanvasRenderingContext2D,
+  video: HTMLVideoElement,
+  width: number,
+  height: number,
+  fitMode: FitMode,
+): void {
+  ctx.fillStyle = '#000';
+  ctx.fillRect(0, 0, width, height);
+  const vw = video.videoWidth;
+  const vh = video.videoHeight;
+  if (!vw || !vh) return;
+
+  const cover = Math.max(width / vw, height / vh);
+  if (fitMode === 'blur-fill') {
+    const contain = Math.min(width / vw, height / vh);
+    ctx.save();
+    ctx.filter = 'blur(28px) brightness(0.55)';
+    ctx.drawImage(
+      video,
+      (width - vw * cover) / 2,
+      (height - vh * cover) / 2,
+      vw * cover,
+      vh * cover,
+    );
+    ctx.restore();
+    ctx.drawImage(
+      video,
+      (width - vw * contain) / 2,
+      (height - vh * contain) / 2,
+      vw * contain,
+      vh * contain,
+    );
+  } else {
+    ctx.drawImage(
+      video,
+      (width - vw * cover) / 2,
+      (height - vh * cover) / 2,
+      vw * cover,
+      vh * cover,
+    );
+  }
+}
+
+export function wrapText(ctx: CanvasRenderingContext2D, text: string, maxWidth: number): string[] {
+  const lines: string[] = [];
+  for (const paragraph of text.split('\n')) {
+    let line = '';
+    for (const word of paragraph.split(/\s+/u).filter(Boolean)) {
+      const candidate = line ? `${line} ${word}` : word;
+      if (ctx.measureText(candidate).width <= maxWidth) {
+        line = candidate;
+        continue;
+      }
+      if (line) lines.push(line);
+      let rest = word;
+      while (ctx.measureText(rest).width > maxWidth && rest.length > 1) {
+        let cut = rest.length - 1;
+        while (cut > 1 && ctx.measureText(rest.slice(0, cut)).width > maxWidth) cut--;
+        lines.push(rest.slice(0, cut));
+        rest = rest.slice(cut);
+      }
+      line = rest;
+    }
+    if (line) lines.push(line);
+  }
+  return lines;
+}
+
+type Anchor = 'top' | 'center' | 'bottom';
+
+interface TextBlockOptions {
+  anchorY: number;
+  anchor: Anchor;
+  backdropStyle: OverlayBackdropStyle;
+  fontPx: number;
+  bold: boolean;
+  color: string;
+  backgroundOpacity: number;
+  alpha: number;
+}
+
+function drawTextBlock(
+  ctx: CanvasRenderingContext2D,
+  text: string,
+  canvasWidth: number,
+  opts: TextBlockOptions,
+): void {
+  ctx.save();
+  ctx.globalAlpha = opts.alpha;
+  ctx.font = `${opts.bold ? 800 : 600} ${opts.fontPx}px system-ui, -apple-system, "Segoe UI", Roboto, sans-serif`;
+  ctx.textAlign = 'center';
+  ctx.textBaseline = 'middle';
+
+  const maxWidth = canvasWidth * 0.84;
+  const lines = wrapText(ctx, text, maxWidth);
+  if (lines.length === 0) {
+    ctx.restore();
+    return;
+  }
+
+  const lineHeight = opts.fontPx * 1.28;
+  const padX = opts.fontPx * 0.6;
+  const padY = opts.fontPx * 0.45;
+  const blockHeight = lines.length * lineHeight + padY * 2;
+  const blockWidth = Math.min(
+    maxWidth + padX * 2,
+    Math.max(...lines.map((l) => ctx.measureText(l).width)) + padX * 2,
+  );
+  const top =
+    opts.anchor === 'top'
+      ? opts.anchorY
+      : opts.anchor === 'bottom'
+        ? opts.anchorY - blockHeight
+        : opts.anchorY - blockHeight / 2;
+  const left = (canvasWidth - blockWidth) / 2;
+
+  if (opts.backdropStyle === 'solid-pill' && opts.backgroundOpacity > 0) {
+    ctx.fillStyle = `rgba(0, 0, 0, ${opts.backgroundOpacity})`;
+    ctx.beginPath();
+    if (typeof ctx.roundRect === 'function') {
+      ctx.roundRect(left, top, blockWidth, blockHeight, opts.fontPx * 0.42);
+    } else {
+      ctx.rect(left, top, blockWidth, blockHeight);
+    }
+    ctx.fill();
+  } else if (opts.backdropStyle === 'subtitle-bar' && opts.backgroundOpacity > 0) {
+    ctx.fillStyle = `rgba(0, 0, 0, ${Math.min(1, opts.backgroundOpacity + 0.1)})`;
+    ctx.fillRect(0, top, canvasWidth, blockHeight);
+  }
+
+  ctx.fillStyle = opts.color;
+  ctx.shadowColor =
+    opts.backdropStyle === 'outline-shadow' ? 'rgba(0, 0, 0, 0.92)' : 'rgba(0, 0, 0, 0.6)';
+  ctx.shadowBlur =
+    opts.backdropStyle === 'outline-shadow' ? opts.fontPx * 0.35 : opts.fontPx * 0.15;
+  ctx.shadowOffsetY = opts.backdropStyle === 'outline-shadow' ? opts.fontPx * 0.08 : 0;
+
+  lines.forEach((line, index) => {
+    const y = top + padY + lineHeight * (index + 0.5);
+    if (opts.backdropStyle === 'outline-shadow') {
+      ctx.lineWidth = Math.max(3, opts.fontPx * 0.14);
+      ctx.lineJoin = 'round';
+      ctx.strokeStyle = 'rgba(0, 0, 0, 0.9)';
+      ctx.strokeText(line, canvasWidth / 2, y);
+    }
+    ctx.fillText(line, canvasWidth / 2, y);
+  });
+  ctx.restore();
+}
+
+function drawOverlays(
+  ctx: CanvasRenderingContext2D,
+  cues: readonly OverlayCue[],
+  clipTimeSec: number,
+  style: Readonly<OverlayStyle>,
+  width: number,
+  height: number,
+): void {
+  const base = height * 0.034 * style.fontScale;
+  const mainAnchor: Anchor = style.position;
+  const mainY =
+    mainAnchor === 'top' ? height * 0.17 : mainAnchor === 'bottom' ? height * 0.73 : height * 0.48;
+  const captionAtTop = style.position === 'bottom';
+
+  for (const cue of activeCues(cues, clipTimeSec)) {
+    const fadeOut = Math.min(1, Math.max(0, (cue.endSec - clipTimeSec) / 0.3));
+    const fadeIn = Math.min(1, Math.max(0, (clipTimeSec - cue.startSec) / 0.2));
+    if (cue.kind === 'caption') {
+      drawTextBlock(ctx, cue.text, width, {
+        anchorY: captionAtTop ? height * 0.16 : height * 0.74,
+        anchor: captionAtTop ? 'top' : 'bottom',
+        backdropStyle: style.backdropStyle,
+        fontPx: base * 0.8,
+        bold: false,
+        color: style.textColor,
+        backgroundOpacity: style.backgroundOpacity * 0.85,
+        alpha: 1,
+      });
+    } else {
+      drawTextBlock(ctx, cue.text, width, {
+        anchorY: mainY,
+        anchor: mainAnchor,
+        backdropStyle: style.backdropStyle,
+        fontPx: cue.kind === 'hook' ? base * 1.35 : base,
+        bold: cue.kind === 'hook',
+        color: style.textColor,
+        backgroundOpacity: style.backgroundOpacity,
+        alpha: cue.kind === 'hook' ? Math.min(fadeIn, fadeOut) : fadeIn,
+      });
+    }
+  }
+}
+
+// ─── Safe jsdom / Headless Fallback ───────────────────────────────────────────
+
+function createFallbackVideoBlob(req: RenderRequest, width: number, height: number): RenderResult {
+  const durationSec = Math.max(0.1, req.segment.endSec - req.segment.startSec);
+  const mimeType = req.manifest.config.outputFormat === 'mp4' ? 'video/mp4' : 'video/webm';
+  const cues = buildOverlayTimeline(req.slot, durationSec);
+  const descriptor = JSON.stringify({
+    fallback: true,
+    adapter: BROWSER_CANVAS_ADAPTER_ID,
+    jobId: req.jobId,
+    slotIndex: req.slot.slotIndex,
+    segment: req.segment,
+    width,
+    height,
+    cues,
+    sourceBytes: req.source.size,
+  });
+  // Prefix with EBML magic bytes for WebM or ISO-BMFF ftyp marker for MP4 so tests can inspect the Blob.
+  const header =
+    mimeType === 'video/mp4'
+      ? new Uint8Array([0x00, 0x00, 0x00, 0x18, 0x66, 0x74, 0x79, 0x70])
+      : new Uint8Array([0x1a, 0x45, 0xdf, 0xa3]);
+  const blob = new Blob([header, descriptor], { type: mimeType });
+  return { blob, mimeType, durationSec, width, height };
+}
+
+// ─── Adapter Implementation ───────────────────────────────────────────────────
+
+export class BrowserCanvasAdapter implements VideoRenderAdapter {
+  readonly capabilities: AdapterCapabilities;
+  private readonly options: Required<BrowserCanvasAdapterOptions>;
+
+  constructor(options: BrowserCanvasAdapterOptions = {}) {
+    this.options = {
+      fitMode: options.fitMode ?? 'blur-fill',
+      includeAudio: options.includeAudio ?? true,
+      videoBitsPerSecond: options.videoBitsPerSecond ?? 5_000_000,
+      mediaTimeoutMs: options.mediaTimeoutMs ?? 15_000,
+      fallbackMode: options.fallbackMode ?? 'auto',
+    };
+    this.capabilities = {
+      id: BROWSER_CANVAS_ADAPTER_ID,
+      label: 'Trình duyệt (Canvas + MediaRecorder)',
+      kind: 'browser',
+      supportedFormats: supportedOutputFormats(),
+      supportsTts: false,
+      supportsAudioPassthrough: true,
+      maxConcurrency: 1,
+    };
+  }
+
+  private shouldUseFallback(): boolean {
+    if (this.options.fallbackMode === 'always') return true;
+    if (this.options.fallbackMode === 'never') return false;
+    return !isRecordingSupported() && isJsdomOrTestEnvironment();
+  }
+
+  async isAvailable(): Promise<boolean> {
+    if (this.shouldUseFallback()) return true;
+    return pickRecorderMimeType('webm') !== null;
+  }
+
+  async render(req: RenderRequest): Promise<RenderResult> {
+    const { manifest, slot, segment, source, signal, onProgress } = req;
+    throwIfAborted(signal);
+
+    const { width, height } = resolveOutputSize(manifest.config.aspectRatio);
+    const durationSec = segment.endSec - segment.startSec;
+    if (!Number.isFinite(durationSec) || durationSec <= 0) {
+      throw new RenderAdapterError('Khoảng thời gian cắt không hợp lệ (endSec <= startSec).', {
+        retryable: false,
+      });
+    }
+
+    if (this.shouldUseFallback()) {
+      for (const step of [0.25, 0.5, 0.75]) {
+        throwIfAborted(signal);
+        onProgress(step);
+        await Promise.resolve();
+      }
+      throwIfAborted(signal);
+      const fallbackResult = createFallbackVideoBlob(req, width, height);
+      onProgress(1);
+      return fallbackResult;
+    }
+
+    const mimeType = pickRecorderMimeType(manifest.config.outputFormat);
+    if (!mimeType) {
+      throw new RenderAdapterError('Trình duyệt không hỗ trợ MediaRecorder cho video.', {
+        retryable: false,
+      });
+    }
+
+    const fps = manifest.config.fps;
+    const cues = buildOverlayTimeline(slot, durationSec);
+    const disposers: Array<() => void> = [];
+    const objectUrl = URL.createObjectURL(source);
+    disposers.push(() => URL.revokeObjectURL(objectUrl));
+
+    try {
+      const video = await loadVideo(objectUrl, signal, this.options.mediaTimeoutMs);
+      disposers.push(() => {
+        video.pause();
+        video.removeAttribute('src');
+        video.load();
+      });
+      await seekTo(video, segment.startSec, signal, this.options.mediaTimeoutMs);
+
+      const canvas = document.createElement('canvas');
+      canvas.width = width;
+      canvas.height = height;
+      const ctx = canvas.getContext('2d', { alpha: false });
+      if (!ctx) {
+        throw new RenderAdapterError('Không khởi tạo được Canvas 2D context.', {
+          retryable: false,
+        });
+      }
+
+      const tracks: MediaStreamTrack[] = [...canvas.captureStream(fps).getVideoTracks()];
+      if (this.options.includeAudio && typeof AudioContext !== 'undefined') {
+        try {
+          const audioCtx = new AudioContext();
+          const sourceNode = audioCtx.createMediaElementSource(video);
+          const destination = audioCtx.createMediaStreamDestination();
+          sourceNode.connect(destination);
+          tracks.push(...destination.stream.getAudioTracks());
+          video.muted = false;
+          await audioCtx.resume().catch(() => undefined);
+          disposers.push(() => void audioCtx.close());
+        } catch {
+          // Audio passthrough is best-effort; continue with video-only track.
+        }
+      }
+      disposers.push(() => tracks.forEach((track) => track.stop()));
+
+      const drawCurrentFrame = () => {
+        drawFrame(ctx, video, width, height, this.options.fitMode);
+        drawOverlays(ctx, cues, video.currentTime - segment.startSec, slot.overlay, width, height);
+      };
+      drawCurrentFrame();
+
+      const blob = await this.recordSegment({
+        video,
+        tracks,
+        mimeType,
+        durationSec,
+        segment,
+        signal,
+        draw: drawCurrentFrame,
+        onProgress,
+      });
+      onProgress(1);
+      return { blob, mimeType: blob.type || mimeType, durationSec, width, height };
+    } catch (err) {
+      if (isAbortError(err)) throw new RenderAbortedError();
+      if (err instanceof RenderAdapterError) throw err;
+      throw new RenderAdapterError(err instanceof Error ? err.message : String(err), {
+        cause: err,
+      });
+    } finally {
+      for (const dispose of disposers.reverse()) {
+        try {
+          dispose();
+        } catch {
+          /* ignore cleanup failures */
+        }
+      }
+    }
+  }
+
+  private recordSegment(params: {
+    video: HTMLVideoElement;
+    tracks: MediaStreamTrack[];
+    mimeType: string;
+    durationSec: number;
+    segment: RenderRequest['segment'];
+    signal: AbortSignal;
+    draw: () => void;
+    onProgress: (ratio: number) => void;
+  }): Promise<Blob> {
+    const { video, segment, durationSec, signal } = params;
+    const recorder = new MediaRecorder(new MediaStream(params.tracks), {
+      mimeType: params.mimeType,
+      videoBitsPerSecond: this.options.videoBitsPerSecond,
+    });
+    const chunks: Blob[] = [];
+    recorder.ondataavailable = (event) => {
+      if (event.data.size > 0) chunks.push(event.data);
+    };
+
+    return new Promise<Blob>((resolve, reject) => {
+      let finished = false;
+      let rafId = 0;
+      let vfcId = 0;
+      const watchdog = setTimeout(() => finish(), (durationSec + 10) * 1000);
+
+      const finish = (error?: Error) => {
+        if (finished) return;
+        finished = true;
+        clearTimeout(watchdog);
+        cancelAnimationFrame(rafId);
+        if ('cancelVideoFrameCallback' in video && vfcId) video.cancelVideoFrameCallback(vfcId);
+        signal.removeEventListener('abort', onAbort);
+        video.removeEventListener('ended', onEnded);
+        video.pause();
+
+        if (error) {
+          recorder.onstop = null;
+          if (recorder.state !== 'inactive') recorder.stop();
+          reject(error);
+          return;
+        }
+        const normalizedMime = params.mimeType.split(';')[0] ?? 'video/webm';
+        recorder.onstop = () => resolve(new Blob(chunks, { type: normalizedMime }));
+        if (recorder.state !== 'inactive') recorder.stop();
+        else resolve(new Blob(chunks, { type: normalizedMime }));
+      };
+
+      const onAbort = () => finish(new RenderAbortedError());
+      const onEnded = () => finish();
+
+      const scheduleNext = () => {
+        if ('requestVideoFrameCallback' in video) vfcId = video.requestVideoFrameCallback(tick);
+        else rafId = requestAnimationFrame(tick);
+      };
+
+      const tick = () => {
+        if (finished) return;
+        params.draw();
+        const elapsed = video.currentTime - segment.startSec;
+        params.onProgress(Math.min(1, Math.max(0, elapsed / durationSec)));
+        if (elapsed >= durationSec) finish();
+        else scheduleNext();
+      };
+
+      signal.addEventListener('abort', onAbort, { once: true });
+      video.addEventListener('ended', onEnded);
+      recorder.onerror = () =>
+        finish(new RenderAdapterError('MediaRecorder gặp lỗi khi ghi video.'));
+      recorder.start(250);
+
+      video
+        .play()
+        .catch(async () => {
+          video.muted = true;
+          await video.play();
+        })
+        .then(scheduleNext)
+        .catch((err: unknown) =>
+          finish(
+            new RenderAdapterError('Không phát được video nguồn.', {
+              cause: err,
+              retryable: false,
+            }),
+          ),
+        );
+    });
+  }
+}
+
+// ─── Procedural Synthetic Source Video (for Demo / Fixture Run) ───────────────
+
+export interface SyntheticSourceSpec {
+  fileName: string;
+  durationSec: number;
+  width: number;
+  height: number;
+  fps: number;
+}
+
+export async function generateSyntheticSourceVideo(
+  spec: SyntheticSourceSpec,
+  opts: { signal?: AbortSignal; onProgress?: (ratio: number) => void } = {},
+): Promise<File> {
+  if (!isRecordingSupported()) {
+    if (isJsdomOrTestEnvironment()) {
+      opts.onProgress?.(1);
+      const stub = new Uint8Array([0x1a, 0x45, 0xdf, 0xa3, 0x9f, 0x42, 0x86, 0x81]);
+      return new File([stub], spec.fileName, { type: 'video/webm', lastModified: Date.now() });
+    }
+    throw new RenderAdapterError('Trình duyệt không hỗ trợ MediaRecorder.', { retryable: false });
+  }
+
+  const mimeType = pickRecorderMimeType('webm');
+  if (!mimeType) {
+    throw new RenderAdapterError('Trình duyệt không hỗ trợ ghi video WebM.', { retryable: false });
+  }
+
+  const canvas = document.createElement('canvas');
+  canvas.width = spec.width;
+  canvas.height = spec.height;
+  const ctx = canvas.getContext('2d', { alpha: false });
+  if (!ctx) {
+    throw new RenderAdapterError('Không khởi tạo được Canvas 2D context.', { retryable: false });
+  }
+
+  const tracks: MediaStreamTrack[] = [...canvas.captureStream(spec.fps).getVideoTracks()];
+  let audioCtx: AudioContext | null = null;
+  try {
+    audioCtx = new AudioContext();
+    const dest = audioCtx.createMediaStreamDestination();
+    const osc = audioCtx.createOscillator();
+    const gain = audioCtx.createGain();
+    gain.gain.value = 0;
+    osc.connect(gain).connect(dest);
+    osc.start();
+    for (let s = 0; s < spec.durationSec; s++) {
+      const t = audioCtx.currentTime + s;
+      osc.frequency.setValueAtTime(s % 6 === 0 ? 880 : 440, t);
+      gain.gain.setValueAtTime(0.12, t);
+      gain.gain.setValueAtTime(0, t + 0.12);
+    }
+    tracks.push(...dest.stream.getAudioTracks());
+  } catch {
+    audioCtx = null;
+  }
+
+  const recorder = new MediaRecorder(new MediaStream(tracks), { mimeType });
+  const chunks: Blob[] = [];
+  recorder.ondataavailable = (e) => {
+    if (e.data.size > 0) chunks.push(e.data);
+  };
+
+  const drawAt = (t: number) => {
+    const { width: w, height: h } = spec;
+    const hue = (t * 20) % 360;
+    const grad = ctx.createLinearGradient(0, 0, w, h);
+    grad.addColorStop(0, `hsl(${hue}, 70%, 35%)`);
+    grad.addColorStop(1, `hsl(${(hue + 120) % 360}, 70%, 20%)`);
+    ctx.fillStyle = grad;
+    ctx.fillRect(0, 0, w, h);
+
+    const bars = ['#fff', '#ff0', '#0ff', '#0f0', '#f0f', '#f00', '#00f'];
+    bars.forEach((color, idx) => {
+      ctx.fillStyle = color;
+      ctx.fillRect((w / bars.length) * idx, h * 0.82, w / bars.length, h * 0.06);
+    });
+
+    const cx = w / 2 + Math.cos(t * 1.4) * w * 0.32;
+    const cy = h * 0.45 + Math.sin(t * 2.1) * h * 0.2;
+    ctx.fillStyle = 'rgba(255,255,255,0.85)';
+    ctx.beginPath();
+    ctx.arc(cx, cy, h * 0.06, 0, Math.PI * 2);
+    ctx.fill();
+
+    ctx.fillStyle = '#fff';
+    ctx.textAlign = 'center';
+    ctx.textBaseline = 'middle';
+    ctx.font = `800 ${h * 0.14}px ui-monospace, Menlo, Consolas, monospace`;
+    ctx.fillText(`${t.toFixed(2).padStart(5, '0')}s`, w / 2, h * 0.3);
+    ctx.font = `600 ${h * 0.05}px system-ui, sans-serif`;
+    ctx.fillText(
+      `AI VIDEO BATCH STUDIO · FIXTURE · SEG ${String.fromCharCode(65 + Math.floor(t / 6))}`,
+      w / 2,
+      h * 0.68,
+    );
+  };
+
+  return new Promise<File>((resolve, reject) => {
+    let rafId = 0;
+    let startMs = 0;
+    const cleanup = () => {
+      tracks.forEach((tr) => tr.stop());
+      void audioCtx?.close();
+    };
+    const finish = (error?: Error) => {
+      cancelAnimationFrame(rafId);
+      opts.signal?.removeEventListener('abort', onAbort);
+      if (error) {
+        recorder.onstop = null;
+        if (recorder.state !== 'inactive') recorder.stop();
+        cleanup();
+        reject(error);
+        return;
+      }
+      recorder.onstop = () => {
+        cleanup();
+        const type = mimeType.split(';')[0] ?? 'video/webm';
+        const ext = type.includes('mp4') ? 'mp4' : 'webm';
+        const name = spec.fileName.replace(/\.[^.]+$/u, `.${ext}`);
+        resolve(new File(chunks, name, { type, lastModified: Date.now() }));
+      };
+      recorder.stop();
+    };
+    const onAbort = () => finish(new RenderAbortedError());
+    const loop = (now: number) => {
+      if (!startMs) startMs = now;
+      const elapsed = (now - startMs) / 1000;
+      drawAt(Math.min(elapsed, spec.durationSec));
+      opts.onProgress?.(Math.min(1, elapsed / spec.durationSec));
+      if (elapsed >= spec.durationSec) finish();
+      else rafId = requestAnimationFrame(loop);
+    };
+    opts.signal?.addEventListener('abort', onAbort, { once: true });
+    drawAt(0);
+    recorder.start(250);
+    rafId = requestAnimationFrame(loop);
+  });
+}

@@ -1,0 +1,867 @@
+/**
+ * DATA-CONTRACT Gatekeeper.
+ *
+ * Pure TypeScript validators for all 4 core contracts:
+ *  - validateSourceAssetContract
+ *  - validateBatchConfigContract
+ *  - validateVideoScriptItem / validateVideoScriptList
+ *  - validateRenderJobContract
+ *
+ * Plus the mandatory batch gate (`validateBatchManifest` + `assertValidatedManifest`)
+ * that prevents unvalidated data from ever entering the production queue.
+ */
+import {
+  ASPECT_RATIOS,
+  CONTRACT_VERSION,
+  DEFAULT_BATCH_CONFIG,
+  DEFAULT_OVERLAY_STYLE,
+  FRAME_RATES,
+  JOB_STATUSES,
+  LIMITS,
+  OUTPUT_FORMATS,
+  OVERLAY_BACKDROP_STYLES,
+  OVERLAY_POSITIONS,
+  SEGMENT_STRATEGIES,
+  SUPPORTED_SOURCE_MIME_TYPES,
+  type BatchConfigContract,
+  type BatchManifestContract,
+  type JobStatus,
+  type OverlayBackdropStyle,
+  type OverlayStyle,
+  type RenderJobContract,
+  type RenderOutputMeta,
+  type SessionDraft,
+  type SourceAssetContract,
+  type SourceMimeType,
+  type TimeSegment,
+  type ValidatedBatchManifest,
+  type ValidationCode,
+  type ValidationIssue,
+  type ValidationResult,
+  type VideoScriptItem,
+} from './contracts';
+
+// ─── Error Type ───────────────────────────────────────────────────────────────
+
+export class ContractViolationError extends Error {
+  readonly issues: ValidationIssue[];
+
+  constructor(message: string, issues: ValidationIssue[] = []) {
+    super(message);
+    this.name = 'ContractViolationError';
+    this.issues = issues;
+  }
+}
+
+// ─── Primitive Guards & Collector ─────────────────────────────────────────────
+
+type UnknownRecord = Record<string, unknown>;
+
+export const isRecord = (value: unknown): value is UnknownRecord =>
+  typeof value === 'object' && value !== null && !Array.isArray(value);
+
+const isFiniteNumber = (value: unknown): value is number =>
+  typeof value === 'number' && Number.isFinite(value);
+
+const isString = (value: unknown): value is string => typeof value === 'string';
+
+const isIsoTimestamp = (value: unknown): value is string =>
+  isString(value) && value.trim().length > 0 && !Number.isNaN(Date.parse(value));
+
+const includes = <T extends string | number>(list: readonly T[], value: unknown): value is T =>
+  (list as readonly unknown[]).includes(value);
+
+const HEX_COLOR_RE = /^#(?:[0-9a-f]{3}|[0-9a-f]{6})$/i;
+const MIME_TYPE_RE = /^[a-z0-9.+-]+\/[a-z0-9.+-]+(?:\s*;.*)?$/i;
+
+/** Approximate speaking rate threshold (words/sec) used for non-blocking script warnings. */
+const MAX_WORDS_PER_SECOND = 3.2;
+
+class IssueCollector {
+  readonly issues: ValidationIssue[] = [];
+
+  error(path: string, code: ValidationCode, message: string): void {
+    this.issues.push({ path, code, message, severity: 'error' });
+  }
+
+  warn(path: string, code: ValidationCode, message: string): void {
+    this.issues.push({ path, code, message, severity: 'warning' });
+  }
+
+  merge(other: readonly ValidationIssue[]): void {
+    this.issues.push(...other);
+  }
+
+  get hasErrors(): boolean {
+    return this.issues.some((issue) => issue.severity === 'error');
+  }
+
+  get warnings(): ValidationIssue[] {
+    return this.issues.filter((issue) => issue.severity === 'warning');
+  }
+
+  result<T>(build: () => T): ValidationResult<T> {
+    return this.hasErrors
+      ? { ok: false, issues: this.issues }
+      : { ok: true, value: build(), warnings: this.warnings };
+  }
+}
+
+function checkInt(
+  collector: IssueCollector,
+  path: string,
+  value: unknown,
+  min: number,
+  max: number,
+  label: string,
+): value is number {
+  if (!isFiniteNumber(value)) {
+    collector.error(path, 'type', `${label} phải là số.`);
+    return false;
+  }
+  if (!Number.isInteger(value)) {
+    collector.error(path, 'integer', `${label} phải là số nguyên.`);
+    return false;
+  }
+  if (value < min || value > max) {
+    collector.error(path, 'range', `${label} phải nằm trong khoảng ${min}–${max}.`);
+    return false;
+  }
+  return true;
+}
+
+function checkNumber(
+  collector: IssueCollector,
+  path: string,
+  value: unknown,
+  min: number,
+  max: number,
+  label: string,
+): value is number {
+  if (!isFiniteNumber(value)) {
+    collector.error(path, 'type', `${label} phải là số hữu hạn.`);
+    return false;
+  }
+  if (value < min || value > max) {
+    collector.error(path, 'range', `${label} phải nằm trong khoảng ${min}–${max}.`);
+    return false;
+  }
+  return true;
+}
+
+function checkText(
+  collector: IssueCollector,
+  path: string,
+  value: unknown,
+  maxLength: number,
+  label: string,
+  required = false,
+): value is string {
+  if (!isString(value)) {
+    collector.error(path, 'type', `${label} phải là chuỗi ký tự.`);
+    return false;
+  }
+  if (required && value.trim().length === 0) {
+    collector.error(path, 'required', `${label} không được để trống.`);
+    return false;
+  }
+  if (value.length > maxLength) {
+    collector.error(
+      path,
+      'length',
+      `${label} tối đa ${maxLength} ký tự (hiện tại ${value.length}).`,
+    );
+    return false;
+  }
+  return true;
+}
+
+function checkEnum<T extends string | number>(
+  collector: IssueCollector,
+  path: string,
+  value: unknown,
+  list: readonly T[],
+  label: string,
+): value is T {
+  if (!includes(list, value)) {
+    collector.error(path, 'enum', `${label} phải là một trong: ${list.join(', ')}.`);
+    return false;
+  }
+  return true;
+}
+
+export function countWords(text: string): number {
+  const trimmed = text.trim();
+  return trimmed.length === 0 ? 0 : trimmed.split(/\s+/u).length;
+}
+
+// ─── 1. SourceAssetContract ───────────────────────────────────────────────────
+
+export function validateSourceAssetContract(
+  input: unknown,
+  path = 'source',
+): ValidationResult<SourceAssetContract> {
+  const c = new IssueCollector();
+  if (!isRecord(input)) {
+    c.error(path, 'required', 'Chưa có video suộc gốc.');
+    return c.result(() => input as never);
+  }
+
+  const { id, fileName, mimeType, sizeBytes, durationSec, width, height, lastModified } = input;
+
+  checkText(c, `${path}.id`, id, LIMITS.maxIdLength, 'ID video nguồn', true);
+  checkText(c, `${path}.fileName`, fileName, LIMITS.maxFileNameLength, 'Tên file nguồn', true);
+  checkEnum(c, `${path}.mimeType`, mimeType, SUPPORTED_SOURCE_MIME_TYPES, 'Định dạng video nguồn');
+  checkInt(c, `${path}.sizeBytes`, sizeBytes, 1, LIMITS.maxSourceSizeBytes, 'Dung lượng file');
+  checkNumber(
+    c,
+    `${path}.durationSec`,
+    durationSec,
+    LIMITS.minClipDurationSec,
+    LIMITS.maxSourceDurationSec,
+    'Thời lượng video nguồn (giây)',
+  );
+  checkInt(
+    c,
+    `${path}.width`,
+    width,
+    LIMITS.minSourceDimensionPx,
+    LIMITS.maxSourceDimensionPx,
+    'Chiều rộng video nguồn',
+  );
+  checkInt(
+    c,
+    `${path}.height`,
+    height,
+    LIMITS.minSourceDimensionPx,
+    LIMITS.maxSourceDimensionPx,
+    'Chiều cao video nguồn',
+  );
+  checkNumber(c, `${path}.lastModified`, lastModified, 0, Number.MAX_SAFE_INTEGER, 'lastModified');
+
+  return c.result(() => ({
+    id: (id as string).trim(),
+    fileName: (fileName as string).trim(),
+    mimeType: mimeType as SourceMimeType,
+    sizeBytes: sizeBytes as number,
+    durationSec: durationSec as number,
+    width: width as number,
+    height: height as number,
+    lastModified: lastModified as number,
+  }));
+}
+
+// ─── 2. BatchConfigContract ───────────────────────────────────────────────────
+
+export function validateBatchConfigContract(
+  input: unknown,
+  source: Pick<SourceAssetContract, 'durationSec'> | null = null,
+  path = 'config',
+): ValidationResult<BatchConfigContract> {
+  const c = new IssueCollector();
+  if (!isRecord(input)) {
+    c.error(path, 'required', 'Thiếu cấu hình batch.');
+    return c.result(() => input as never);
+  }
+
+  const {
+    videoCount,
+    clipDurationSec,
+    outputFormat,
+    aspectRatio,
+    fps,
+    segmentStrategy,
+    seed,
+    showSafeZoneOverlay = DEFAULT_BATCH_CONFIG.showSafeZoneOverlay,
+  } = input;
+
+  const countOk = checkInt(
+    c,
+    `${path}.videoCount`,
+    videoCount,
+    LIMITS.minVideoCount,
+    LIMITS.maxVideoCount,
+    'Số lượng video',
+  );
+  const durationOk = checkNumber(
+    c,
+    `${path}.clipDurationSec`,
+    clipDurationSec,
+    LIMITS.minClipDurationSec,
+    LIMITS.maxClipDurationSec,
+    'Thời lượng mỗi video (giây)',
+  );
+  checkEnum(c, `${path}.outputFormat`, outputFormat, OUTPUT_FORMATS, 'Định dạng xuất');
+  checkEnum(c, `${path}.aspectRatio`, aspectRatio, ASPECT_RATIOS, 'Tỉ lệ khung hình');
+  checkEnum(c, `${path}.fps`, fps, FRAME_RATES, 'FPS');
+  const strategyOk = checkEnum(
+    c,
+    `${path}.segmentStrategy`,
+    segmentStrategy,
+    SEGMENT_STRATEGIES,
+    'Chiến lược cắt đoạn',
+  );
+  checkInt(c, `${path}.seed`, seed, 0, LIMITS.maxSeed, 'Seed');
+  if (typeof showSafeZoneOverlay !== 'boolean') {
+    c.error(`${path}.showSafeZoneOverlay`, 'type', 'showSafeZoneOverlay phải là giá trị boolean.');
+  }
+
+  if (source && durationOk) {
+    if (clipDurationSec > source.durationSec) {
+      c.error(
+        `${path}.clipDurationSec`,
+        'overflow',
+        `Thời lượng mỗi video (${clipDurationSec}s) dài hơn video nguồn (${source.durationSec.toFixed(1)}s).`,
+      );
+    } else if (countOk && strategyOk && segmentStrategy !== 'random-seeded') {
+      const requiredSec = videoCount * clipDurationSec;
+      if (requiredSec > source.durationSec) {
+        c.warn(
+          `${path}.videoCount`,
+          'overflow',
+          `Tổng thời lượng cần (${requiredSec}s) vượt nguồn (${source.durationSec.toFixed(1)}s) — các đoạn cắt sẽ chồng lấn hoặc lặp lại.`,
+        );
+      }
+    }
+  }
+
+  return c.result(() => ({
+    videoCount: videoCount as number,
+    clipDurationSec: clipDurationSec as number,
+    outputFormat: outputFormat as BatchConfigContract['outputFormat'],
+    aspectRatio: aspectRatio as BatchConfigContract['aspectRatio'],
+    fps: fps as BatchConfigContract['fps'],
+    segmentStrategy: segmentStrategy as BatchConfigContract['segmentStrategy'],
+    seed: seed as number,
+    showSafeZoneOverlay: showSafeZoneOverlay as boolean,
+  }));
+}
+
+// ─── 3. VideoScriptItem ───────────────────────────────────────────────────────
+
+export function validateOverlayStyle(input: unknown, path: string): ValidationResult<OverlayStyle> {
+  const c = new IssueCollector();
+  if (!isRecord(input)) {
+    c.error(path, 'required', 'Thiếu cấu hình overlay.');
+    return c.result(() => input as never);
+  }
+
+  const {
+    position,
+    backdropStyle = DEFAULT_OVERLAY_STYLE.backdropStyle,
+    fontScale,
+    textColor,
+    backgroundOpacity,
+  } = input;
+  checkEnum(c, `${path}.position`, position, OVERLAY_POSITIONS, 'Vị trí overlay');
+  checkEnum(
+    c,
+    `${path}.backdropStyle`,
+    backdropStyle,
+    OVERLAY_BACKDROP_STYLES,
+    'Kiểu nền chữ overlay',
+  );
+  checkNumber(
+    c,
+    `${path}.fontScale`,
+    fontScale,
+    LIMITS.minFontScale,
+    LIMITS.maxFontScale,
+    'Cỡ chữ',
+  );
+  if (!isString(textColor) || !HEX_COLOR_RE.test(textColor)) {
+    c.error(`${path}.textColor`, 'format', 'Màu chữ phải ở dạng mã hex (#fff hoặc #ffffff).');
+  }
+  checkNumber(c, `${path}.backgroundOpacity`, backgroundOpacity, 0, 1, 'Độ mờ nền chữ');
+
+  return c.result(() => ({
+    position: position as OverlayStyle['position'],
+    backdropStyle: backdropStyle as OverlayBackdropStyle,
+    fontScale: fontScale as number,
+    textColor: textColor as string,
+    backgroundOpacity: backgroundOpacity as number,
+  }));
+}
+
+export interface VideoScriptValidationContext {
+  expectedIndex: number;
+  config?: Pick<BatchConfigContract, 'clipDurationSec'> | null;
+  source?: Pick<SourceAssetContract, 'durationSec'> | null;
+}
+
+export function validateVideoScriptItem(
+  input: unknown,
+  ctx: VideoScriptValidationContext,
+  path = `scripts[${ctx.expectedIndex}]`,
+): ValidationResult<VideoScriptItem> {
+  const c = new IssueCollector();
+  if (!isRecord(input)) {
+    c.error(path, 'required', `Thiếu kịch bản cho video #${ctx.expectedIndex + 1}.`);
+    return c.result(() => input as never);
+  }
+
+  const { slotIndex, title, hook, body, caption, startOffsetSec, overlay } = input;
+
+  if (slotIndex !== ctx.expectedIndex) {
+    c.error(
+      `${path}.slotIndex`,
+      'sequence',
+      `slotIndex phải là ${ctx.expectedIndex} (liên tục từ 0), nhận được ${String(slotIndex)}.`,
+    );
+  }
+
+  checkText(c, `${path}.title`, title, LIMITS.maxTitleLength, 'Tiêu đề', true);
+  const hookOk = checkText(c, `${path}.hook`, hook, LIMITS.maxHookLength, 'Hook');
+  const bodyOk = checkText(c, `${path}.body`, body, LIMITS.maxBodyLength, 'Lời thoại');
+  const captionOk = checkText(c, `${path}.caption`, caption, LIMITS.maxCaptionLength, 'Caption');
+
+  if (hookOk && bodyOk && captionOk) {
+    if (hook.trim() === '' && body.trim() === '' && caption.trim() === '') {
+      c.error(
+        path,
+        'required',
+        `Video #${ctx.expectedIndex + 1}: cần ít nhất một nội dung trong Hook, Lời thoại hoặc Caption.`,
+      );
+    } else if (hook.trim() === '') {
+      c.warn(`${path}.hook`, 'required', `Video #${ctx.expectedIndex + 1} chưa có hook mở đầu.`);
+    }
+
+    const clipDuration = ctx.config?.clipDurationSec;
+    if (clipDuration && countWords(body) / clipDuration > MAX_WORDS_PER_SECOND) {
+      c.warn(
+        `${path}.body`,
+        'overflow',
+        `Lời thoại ${countWords(body)} từ có thể quá dày cho ${clipDuration}s (khuyến nghị ≤ ${Math.floor(clipDuration * MAX_WORDS_PER_SECOND)} từ).`,
+      );
+    }
+  }
+
+  if (startOffsetSec !== null) {
+    if (!isFiniteNumber(startOffsetSec) || startOffsetSec < 0) {
+      c.error(`${path}.startOffsetSec`, 'range', 'Điểm bắt đầu phải là số ≥ 0 hoặc null.');
+    } else if (ctx.source && ctx.config) {
+      const endSec = startOffsetSec + ctx.config.clipDurationSec;
+      if (endSec > ctx.source.durationSec + 1e-6) {
+        c.error(
+          `${path}.startOffsetSec`,
+          'overflow',
+          `Đoạn ${startOffsetSec}s → ${endSec}s vượt quá thời lượng video nguồn (${ctx.source.durationSec.toFixed(1)}s).`,
+        );
+      }
+    }
+  }
+
+  const overlayResult = validateOverlayStyle(overlay, `${path}.overlay`);
+  c.merge(overlayResult.ok ? overlayResult.warnings : overlayResult.issues);
+
+  return c.result(() => ({
+    slotIndex: slotIndex as number,
+    title: (title as string).trim(),
+    hook: (hook as string).trim(),
+    body: (body as string).trim(),
+    caption: (caption as string).trim(),
+    startOffsetSec: startOffsetSec as number | null,
+    overlay: (overlayResult as Extract<typeof overlayResult, { ok: true }>).value,
+  }));
+}
+
+export function validateVideoScriptList(
+  input: unknown,
+  config: Pick<BatchConfigContract, 'videoCount' | 'clipDurationSec'> | null,
+  source: Pick<SourceAssetContract, 'durationSec'> | null = null,
+  path = 'scripts',
+): ValidationResult<VideoScriptItem[]> {
+  const c = new IssueCollector();
+  if (!Array.isArray(input)) {
+    c.error(path, 'type', 'Danh sách kịch bản phải là một mảng.');
+    return c.result(() => [] as VideoScriptItem[]);
+  }
+
+  if (config && input.length !== config.videoCount) {
+    c.error(
+      path,
+      'mismatch',
+      `Số kịch bản (${input.length}) phải khớp số lượng video cần xuất (${config.videoCount}).`,
+    );
+  }
+
+  const items: VideoScriptItem[] = [];
+  input.forEach((slot, index) => {
+    const res = validateVideoScriptItem(
+      slot,
+      { expectedIndex: index, config, source },
+      `${path}[${index}]`,
+    );
+    if (res.ok) {
+      items.push(res.value);
+      c.merge(res.warnings);
+    } else {
+      c.merge(res.issues);
+    }
+  });
+
+  return c.result(() => items);
+}
+
+// ─── 4. RenderJobContract ─────────────────────────────────────────────────────
+
+function validateTimeSegment(
+  input: unknown,
+  source: Pick<SourceAssetContract, 'durationSec'> | null,
+  path: string,
+): ValidationResult<TimeSegment> {
+  const c = new IssueCollector();
+  if (!isRecord(input)) {
+    c.error(path, 'required', 'Thiếu khoảng thời gian cắt (segment).');
+    return c.result(() => input as never);
+  }
+  const { startSec, endSec } = input;
+  const startOk = checkNumber(
+    c,
+    `${path}.startSec`,
+    startSec,
+    0,
+    LIMITS.maxSourceDurationSec,
+    'startSec',
+  );
+  const endOk = checkNumber(c, `${path}.endSec`, endSec, 0, LIMITS.maxSourceDurationSec, 'endSec');
+
+  if (startOk && endOk) {
+    if (endSec <= startSec) {
+      c.error(`${path}.endSec`, 'range', 'endSec phải lớn hơn startSec.');
+    }
+    if (source && endSec > source.durationSec + 1e-6) {
+      c.error(
+        `${path}.endSec`,
+        'overflow',
+        `Đoạn cắt kết thúc tại ${endSec}s vượt quá thời lượng video nguồn (${source.durationSec.toFixed(1)}s).`,
+      );
+    }
+  }
+
+  return c.result(() => ({ startSec: startSec as number, endSec: endSec as number }));
+}
+
+function validateRenderOutputMeta(
+  input: unknown,
+  path: string,
+): ValidationResult<RenderOutputMeta> {
+  const c = new IssueCollector();
+  if (!isRecord(input)) {
+    c.error(path, 'type', 'output phải là object hợp lệ.');
+    return c.result(() => input as never);
+  }
+  const { fileName, mimeType, sizeBytes, durationSec, width, height } = input;
+  checkText(c, `${path}.fileName`, fileName, LIMITS.maxFileNameLength, 'Tên file xuất', true);
+  if (!isString(mimeType) || !MIME_TYPE_RE.test(mimeType)) {
+    c.error(`${path}.mimeType`, 'format', 'mimeType đầu ra không hợp lệ.');
+  }
+  checkInt(c, `${path}.sizeBytes`, sizeBytes, 1, LIMITS.maxSourceSizeBytes, 'Dung lượng đầu ra');
+  checkNumber(
+    c,
+    `${path}.durationSec`,
+    durationSec,
+    0.1,
+    LIMITS.maxClipDurationSec,
+    'Thời lượng đầu ra (giây)',
+  );
+  checkInt(
+    c,
+    `${path}.width`,
+    width,
+    LIMITS.minSourceDimensionPx,
+    LIMITS.maxSourceDimensionPx,
+    'Chiều rộng đầu ra',
+  );
+  checkInt(
+    c,
+    `${path}.height`,
+    height,
+    LIMITS.minSourceDimensionPx,
+    LIMITS.maxSourceDimensionPx,
+    'Chiều cao đầu ra',
+  );
+
+  return c.result(() => ({
+    fileName: (fileName as string).trim(),
+    mimeType: mimeType as string,
+    sizeBytes: sizeBytes as number,
+    durationSec: durationSec as number,
+    width: width as number,
+    height: height as number,
+  }));
+}
+
+export function validateRenderJobContract(
+  input: unknown,
+  source: Pick<SourceAssetContract, 'durationSec'> | null = null,
+  path = 'job',
+): ValidationResult<RenderJobContract> {
+  const c = new IssueCollector();
+  if (!isRecord(input)) {
+    c.error(path, 'required', 'Thiếu dữ liệu RenderJobContract.');
+    return c.result(() => input as never);
+  }
+
+  const {
+    id,
+    batchId,
+    slotIndex,
+    title,
+    segment,
+    status,
+    progress,
+    attempts,
+    error,
+    output,
+    startedAt,
+    finishedAt,
+  } = input;
+
+  checkText(c, `${path}.id`, id, LIMITS.maxIdLength, 'ID job', true);
+  checkText(c, `${path}.batchId`, batchId, LIMITS.maxIdLength, 'ID batch', true);
+  checkInt(c, `${path}.slotIndex`, slotIndex, 0, LIMITS.maxVideoCount - 1, 'slotIndex');
+  checkText(c, `${path}.title`, title, LIMITS.maxTitleLength, 'Tiêu đề job', true);
+
+  const segmentResult = validateTimeSegment(segment, source, `${path}.segment`);
+  c.merge(segmentResult.ok ? segmentResult.warnings : segmentResult.issues);
+
+  const statusOk = checkEnum(c, `${path}.status`, status, JOB_STATUSES, 'Trạng thái job');
+  const progressOk = checkNumber(c, `${path}.progress`, progress, 0, 1, 'Tiến độ');
+  checkInt(c, `${path}.attempts`, attempts, 0, 100, 'Số lần thử');
+
+  if (error !== null && !isString(error)) {
+    c.error(`${path}.error`, 'type', 'error phải là chuỗi hoặc null.');
+  }
+
+  let outputValue: RenderOutputMeta | null = null;
+  if (output !== null) {
+    const outRes = validateRenderOutputMeta(output, `${path}.output`);
+    if (outRes.ok) {
+      outputValue = outRes.value;
+      c.merge(outRes.warnings);
+    } else {
+      c.merge(outRes.issues);
+    }
+  }
+
+  if (startedAt !== null && !isIsoTimestamp(startedAt)) {
+    c.error(`${path}.startedAt`, 'format', 'startedAt phải là ISO-8601 hoặc null.');
+  }
+  if (finishedAt !== null && !isIsoTimestamp(finishedAt)) {
+    c.error(`${path}.finishedAt`, 'format', 'finishedAt phải là ISO-8601 hoặc null.');
+  }
+  if (isIsoTimestamp(startedAt) && isIsoTimestamp(finishedAt)) {
+    if (Date.parse(finishedAt) < Date.parse(startedAt)) {
+      c.error(`${path}.finishedAt`, 'range', 'finishedAt không được sớm hơn startedAt.');
+    }
+  }
+
+  // Cross-field state invariants
+  if (statusOk) {
+    if (status === 'completed') {
+      if (progressOk && progress !== 1) {
+        c.error(`${path}.progress`, 'state', 'Job ở trạng thái completed phải có progress = 1.');
+      }
+      if (output === null) {
+        c.error(
+          `${path}.output`,
+          'state',
+          'Job ở trạng thái completed bắt buộc có metadata output.',
+        );
+      }
+    }
+    if (status === 'failed' && (!isString(error) || error.trim().length === 0)) {
+      c.error(`${path}.error`, 'state', 'Job ở trạng thái failed bắt buộc có thông điệp lỗi.');
+    }
+    if (status === 'queued' && progressOk && progress !== 0) {
+      c.error(`${path}.progress`, 'state', 'Job đang queued phải có progress = 0.');
+    }
+  }
+
+  return c.result(() => ({
+    id: (id as string).trim(),
+    batchId: (batchId as string).trim(),
+    slotIndex: slotIndex as number,
+    title: (title as string).trim(),
+    segment: (segmentResult as Extract<typeof segmentResult, { ok: true }>).value,
+    status: status as JobStatus,
+    progress: progress as number,
+    attempts: attempts as number,
+    error: error as string | null,
+    output: outputValue,
+    startedAt: startedAt as string | null,
+    finishedAt: finishedAt as string | null,
+  }));
+}
+
+// ─── Batch Manifest Gate (ONLY door into BatchQueueEngine) ────────────────────
+
+const validatedManifestRegistry = new WeakSet<object>();
+
+function deepFreeze<T>(value: T): T {
+  if (typeof value === 'object' && value !== null && !Object.isFrozen(value)) {
+    Object.freeze(value);
+    for (const key of Object.keys(value)) {
+      deepFreeze((value as UnknownRecord)[key]);
+    }
+  }
+  return value;
+}
+
+export function validateBatchManifest(input: unknown): ValidationResult<ValidatedBatchManifest> {
+  const c = new IssueCollector();
+  if (!isRecord(input)) {
+    c.error('', 'type', 'BatchManifestContract phải là một object.');
+    return c.result(() => input as never);
+  }
+
+  if (input.contractVersion !== CONTRACT_VERSION) {
+    c.error(
+      'contractVersion',
+      'version',
+      `Phiên bản DATA-CONTRACT không khớp: cần ${CONTRACT_VERSION}, nhận ${String(input.contractVersion)}.`,
+    );
+  }
+  checkText(c, 'id', input.id, LIMITS.maxIdLength, 'ID batch', true);
+  if (!isIsoTimestamp(input.createdAt)) {
+    c.error('createdAt', 'format', 'createdAt phải là chuỗi ngày giờ ISO-8601.');
+  }
+
+  const sourceRes = validateSourceAssetContract(input.source);
+  c.merge(sourceRes.ok ? sourceRes.warnings : sourceRes.issues);
+  const sourceValue = sourceRes.ok ? sourceRes.value : null;
+
+  const configRes = validateBatchConfigContract(input.config, sourceValue);
+  c.merge(configRes.ok ? configRes.warnings : configRes.issues);
+  const configValue = configRes.ok ? configRes.value : null;
+
+  const scriptsRes = validateVideoScriptList(input.scripts, configValue, sourceValue);
+  c.merge(scriptsRes.ok ? scriptsRes.warnings : scriptsRes.issues);
+
+  return c.result(() => {
+    const manifest: BatchManifestContract = {
+      contractVersion: CONTRACT_VERSION,
+      id: (input.id as string).trim(),
+      createdAt: input.createdAt as string,
+      source: sourceValue as SourceAssetContract,
+      config: configValue as BatchConfigContract,
+      scripts: (scriptsRes as Extract<typeof scriptsRes, { ok: true }>).value,
+    };
+    deepFreeze(manifest);
+    validatedManifestRegistry.add(manifest);
+    return manifest as ValidatedBatchManifest;
+  });
+}
+
+export function isValidatedManifest(value: unknown): value is ValidatedBatchManifest {
+  return typeof value === 'object' && value !== null && validatedManifestRegistry.has(value);
+}
+
+export function assertValidatedManifest(value: unknown): asserts value is ValidatedBatchManifest {
+  if (!isValidatedManifest(value)) {
+    throw new ContractViolationError(
+      'Manifest chưa qua kiểm định DATA-CONTRACT — không được phép đưa vào hàng đợi sản xuất.',
+    );
+  }
+}
+
+// ─── JSON Script Import & Session Draft Helpers ───────────────────────────────
+
+/**
+ * Normalises a user-supplied JSON import (array or `{ scripts: [...] }` of
+ * partial items) into full `VideoScriptItem` records and validates them.
+ */
+export function parseScriptsImport(
+  text: string,
+  config: Pick<BatchConfigContract, 'videoCount' | 'clipDurationSec'> | null,
+  source: Pick<SourceAssetContract, 'durationSec'> | null = null,
+): ValidationResult<VideoScriptItem[]> {
+  let raw: unknown;
+  try {
+    raw = JSON.parse(text);
+  } catch (err) {
+    return {
+      ok: false,
+      issues: [
+        {
+          path: '',
+          code: 'format',
+          message: `JSON không hợp lệ: ${err instanceof Error ? err.message : String(err)}`,
+          severity: 'error',
+        },
+      ],
+    };
+  }
+
+  const list = isRecord(raw) && Array.isArray(raw.scripts) ? raw.scripts : raw;
+  if (!Array.isArray(list)) {
+    return validateVideoScriptList(list, config, source);
+  }
+
+  const normalised = list.map((item: unknown, index) => {
+    if (!isRecord(item)) return item;
+    return {
+      slotIndex: index,
+      title: isString(item.title) ? item.title : `Video #${index + 1}`,
+      hook: item.hook ?? '',
+      body: item.body ?? '',
+      caption: item.caption ?? '',
+      startOffsetSec: item.startOffsetSec ?? null,
+      overlay: isRecord(item.overlay)
+        ? { ...DEFAULT_OVERLAY_STYLE, ...item.overlay }
+        : { ...DEFAULT_OVERLAY_STYLE },
+    };
+  });
+
+  return validateVideoScriptList(normalised, config, source);
+}
+
+/** Lenient structural parser for drafts restored from `localStorage`. Returns `null` if unusable. */
+export function parseSessionDraft(raw: unknown): SessionDraft | null {
+  if (!isRecord(raw) || raw.contractVersion !== CONTRACT_VERSION) return null;
+  if (!isIsoTimestamp(raw.savedAt) || !Array.isArray(raw.scripts) || !isRecord(raw.config)) {
+    return null;
+  }
+
+  const configRes = validateBatchConfigContract(raw.config);
+  if (!configRes.ok) return null;
+
+  const sourceRes = raw.sourceAsset === null ? null : validateSourceAssetContract(raw.sourceAsset);
+  if (sourceRes !== null && !sourceRes.ok) return null;
+
+  // Keep in-progress scripts even when unfinished so the user does not lose edits on reload.
+  const scripts: VideoScriptItem[] = raw.scripts.filter(isRecord).map((slot, index) => {
+    const overlayRes = validateOverlayStyle(slot.overlay, 'overlay');
+    return {
+      slotIndex: index,
+      title: isString(slot.title) ? slot.title : `Video #${index + 1}`,
+      hook: isString(slot.hook) ? slot.hook : '',
+      body: isString(slot.body) ? slot.body : '',
+      caption: isString(slot.caption) ? slot.caption : '',
+      startOffsetSec: isFiniteNumber(slot.startOffsetSec) ? slot.startOffsetSec : null,
+      overlay: overlayRes.ok ? overlayRes.value : { ...DEFAULT_OVERLAY_STYLE },
+    };
+  });
+
+  return {
+    contractVersion: CONTRACT_VERSION,
+    savedAt: raw.savedAt,
+    sourceAsset: sourceRes === null ? null : sourceRes.value,
+    config: configRes.value,
+    scripts,
+  };
+}
+
+/** Filters validation issues matching a given object path prefix (e.g. `scripts[0]`). */
+export function issuesForPath(
+  issues: readonly ValidationIssue[],
+  prefix: string,
+): ValidationIssue[] {
+  return issues.filter(
+    (issue) =>
+      issue.path === prefix ||
+      issue.path.startsWith(`${prefix}.`) ||
+      issue.path.startsWith(`${prefix}[`),
+  );
+}

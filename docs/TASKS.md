@@ -1,0 +1,176 @@
+# TASKS — Lộ trình phát triển `ai-video-batch-studio`
+
+Lộ trình dự án được tổ chức theo cấu trúc **7 Core MVP + 2 Nâng cao** (tổng cộng 9 task), tuân thủ nghiêm ngặt kiến trúc **Client-Side Modular, Contract-Driven & Local-First** trong [AGENTS.md](../AGENTS.md) và [DATA-CONTRACT.md](./DATA-CONTRACT.md).
+
+## Tổng quan trạng thái
+
+| Mã Task  | Nhóm     | Tên hạng mục                                                        | Trạng thái      |
+| -------- | -------- | ------------------------------------------------------------------- | --------------- |
+| TASK-001 | Core MVP | Khởi tạo nền tảng dự án, CI & Git Hygiene                           | `[DONE]`        |
+| TASK-002 | Core MVP | Thiết kế 4 hợp đồng `DATA-CONTRACT`, Validators & Fixtures chuẩn    | `[DONE]`        |
+| TASK-003 | Core MVP | Inspection video nguồn cục bộ & màn hình `SourceSetupPage`          | `[DONE]`        |
+| TASK-004 | Core MVP | Import kịch bản hàng loạt từ CSV/Excel + tải file CSV mẫu           | `[IN-PROGRESS]` |
+| TASK-005 | Core MVP | Bật/tắt lưới Safe-Zone 9:16 (TikTok/Shopee) & kiểu nền chữ overlay  | `[IN-PROGRESS]` |
+| TASK-006 | Core MVP | Hàng đợi `BatchQueueEngine` & `BrowserCanvasAdapter` cục bộ         | `[DONE]`        |
+| TASK-007 | Core MVP | Lưu trữ cục bộ (`localStorage` + `IndexedDB`) & `ExportHistoryPage` | `[DONE]`        |
+| TASK-008 | Nâng cao | AI sinh biến thể kịch bản / hook hàng loạt (BYOK)                   | `[PLANNED]`     |
+| TASK-009 | Nâng cao | Adapter giọng đọc AI TTS & khớp phụ đề theo mốc thời gian           | `[PLANNED]`     |
+
+---
+
+## Phần A — 7 Core MVP
+
+### `[DONE]` TASK-001 — Khởi tạo nền tảng dự án, CI & Git Hygiene
+
+- **Đầu vào**: Yêu cầu stack React 19, TypeScript (`strict`), Ant Design 6, Vite 8, Vitest, chỉ dùng `npm`, chuẩn xuống dòng `LF` và bảo mật local-first.
+- **Đầu ra**: Bộ cấu hình dự án hoàn chỉnh, khóa ranh giới phân lớp tự động qua ESLint, workflow CI chặn file media/`.env` và bộ tài liệu chuẩn (`AGENTS.md`, `docs/`).
+- **File tác động**:
+  - `package.json`, `tsconfig.json`, `vite.config.ts`, `vitest.config.ts`, `eslint.config.js`
+  - `.prettierrc`, `.gitattributes`, `.gitignore`, `.github/workflows/ci.yml`
+  - `AGENTS.md`, `README.md`, `docs/SYSTEM-DESIGN.md`, `docs/DATA-CONTRACT.md`, `docs/SECURITY.md`, `docs/WORKFLOW.md`
+- **Tiêu chí nghiệm thu (Acceptance Criteria)**:
+  - Đủ 5 lệnh `format:check`, `lint` (`--max-warnings=0`), `typecheck`, `test`, `build` đều pass.
+  - `preinstall` chặn `pnpm`/`yarn`/`bun`; `.gitignore` và CI chặn `*.mp4`, `*.mov`, `*.avi`, `*.mkv`, `*.webm`, `.env*`, `dist/`, `coverage/`.
+  - Luật `no-restricted-imports` trong `eslint.config.js` chặn UI gọi trực tiếp `services/`, `adapters/`, `domain/validators.ts`.
+- **Tối ưu bổ sung có thể làm sau**: Bổ sung pre-commit hook (`husky` + `lint-staged`) khi có nhiều thành viên cùng đóng góp.
+
+---
+
+### `[DONE]` TASK-002 — Thiết kế 4 hợp đồng `DATA-CONTRACT`, Validators & Fixtures chuẩn
+
+- **Đầu vào**: Quy tắc "Dữ liệu chuẩn đầu gốc → Làm tay nền tảng → Chạy Batch tự động" và yêu cầu 4 hợp đồng `SourceAssetContract`, `BatchConfigContract`, `VideoScriptItem`, `RenderJobContract`.
+- **Đầu ra**: Hệ thống kiểu TypeScript thuần, bộ hàm kiểm định runtime, khóa `ValidatedBatchManifest` (`deepFreeze` + `WeakSet`) và dữ liệu mẫu `fixtures.ts` chạy thử ngay sau cài đặt.
+- **File tác động**:
+  - `src/domain/contracts.ts`
+  - `src/domain/validators.ts`
+  - `src/domain/fixtures.ts`
+  - `tests/domain/validators.test.ts`
+- **Tiêu chí nghiệm thu (Acceptance Criteria)**:
+  - Toàn bộ 4 hợp đồng được kiểm định rõ ràng cả lỗi chặn (`error`) và cảnh báo (`warning`).
+  - Manifest ép kiểu giả (`as unknown as ValidatedBatchManifest`) bị `assertValidatedManifest()` ném `ContractViolationError`.
+  - Độ phủ unit test tầng `domain/` đạt ≥ 80% lines/functions.
+- **Tối ưu bổ sung có thể làm sau**: Hỗ trợ migration tự động khi nâng `CONTRACT_VERSION` lên phiên bản `2.0.0`.
+
+---
+
+### `[DONE]` TASK-003 — Inspection video nguồn cục bộ & màn hình `SourceSetupPage`
+
+- **Đầu vào**: File video suộc gốc người dùng chọn trên máy hoặc nút "Dùng dữ liệu mẫu".
+- **Đầu ra**: Bộ đọc metadata (`durationSec`, `width`, `height`, thumbnail JPEG) qua thẻ `<video>` ẩn không upload, kết hợp giao diện Ant Design 6 cho phép cấu hình số lượng, thời lượng, tỉ lệ khung hình, FPS và chiến lược cắt đoạn.
+- **File tác động**:
+  - `src/services/mediaInspector.ts`
+  - `src/features/video-batch/state/useBatchStudioStore.ts`
+  - `src/features/video-batch/components/SourcePreviewCard.tsx`
+  - `src/features/video-batch/pages/SourceSetupPage.tsx`
+- **Tiêu chí nghiệm thu (Acceptance Criteria)**:
+  - Đọc chính xác `duration`, `videoWidth`, `videoHeight` kể cả file WebM từ `MediaRecorder` có `duration === Infinity`.
+  - Giải phóng `URL.createObjectURL` trong `finally`, không rò rỉ bộ nhớ khi đổi file.
+  - Chặn nút chuyển sang Bước 2 nếu `SourceAssetContract` hoặc `BatchConfigContract` còn lỗi.
+- **Tối ưu bổ sung có thể làm sau**: Hiển thị waveform âm thanh đơn giản và chọn trực quan dải thời gian cắt ngay trên thanh seek.
+
+---
+
+### `[IN-PROGRESS]` TASK-004 — Import kịch bản hàng loạt từ CSV/Excel + tải file CSV mẫu
+
+- **Đầu vào**: File `.csv` chuẩn UTF-8 (xuất từ Excel/Google Sheets, hỗ trợ dấu phẩy `,` hoặc chấm phẩy `;`, ký tự trích dẫn RFC-4180 và UTF-8 BOM) chứa danh sách kịch bản video.
+- **Đầu ra**:
+  - Bộ parser CSV thuần trong `src/domain/csvScriptParser.ts` (không phụ thuộc thư viện nặng) chuyển đổi dữ liệu CSV thành `VideoScriptItem[]` và bắt buộc kiểm định qua `validateVideoScriptList()`.
+  - Nút **"Tải file CSV mẫu"** (kèm BOM UTF-8 mở chuẩn tiếng Việt trên Excel) và **"Import CSV kịch bản"** ngay trên `ScriptEditorPage.tsx`.
+- **File tác động**:
+  - `src/domain/csvScriptParser.ts`
+  - `src/features/video-batch/state/useBatchStudioStore.ts`
+  - `src/features/video-batch/pages/ScriptEditorPage.tsx`
+  - `eslint.config.js` (chặn UI import trực tiếp `csvScriptParser`)
+  - `tests/domain/csvScriptParser.test.ts`
+- **Tiêu chí nghiệm thu (Acceptance Criteria)**:
+  - Parse đúng tiếng Việt UTF-8 có BOM, chuỗi chứa dấu phẩy/xuống dòng trong ngoặc kép `"..."`, dấu ngoặc kép thoát `""`, xuống dòng CRLF/LF và phân tách `;` của Excel.
+  - Mọi dòng import đều đi qua `validateVideoScriptList()`; nếu bất kỳ dòng nào vi phạm `DATA-CONTRACT` thì từ chối nạp và báo lỗi chi tiết kèm đường dẫn `scripts[i].*`.
+  - File CSV mẫu tải về import ngược lại thành công 100% với 0 lỗi.
+  - Có bộ unit test riêng trong `tests/domain/csvScriptParser.test.ts` vượt qua tất cả kịch bản hợp lệ và lỗi.
+
+---
+
+### `[IN-PROGRESS]` TASK-005 — Bật/tắt lưới Safe-Zone 9:16 (TikTok/Shopee) & kiểu nền chữ overlay
+
+- **Đầu vào**: Yêu cầu chống che chữ bởi giao diện TikTok/Shopee Video (15% trên cùng, 25% dưới đáy, 15% mép phải) và đa dạng phong cách hiển thị phụ đề/hook trên video xuất.
+- **Đầu ra**:
+  - Cờ `showSafeZoneOverlay: boolean` trong `BatchConfigContract` và hằng số `SAFE_ZONE_9_16` (`topPct: 15`, `bottomPct: 25`, `rightPct: 15`).
+  - Lưới **Safe-Zone 9:16** bật/tắt tức thì ngay trên màn hình xem trước (`SourcePreviewCard` và Modal xem trước ở `BatchRunnerPage`) mà không đốt lưới vào file video xuất.
+  - Tùy chọn `backdropStyle` (`'solid-pill' | 'outline-shadow' | 'subtitle-bar'`) trong `OverlayStyle` của `VideoScriptItem`, có chọn trực tiếp ở `ScriptSlotForm`, đồng bộ kiểm định trong `validators.ts`, và vẽ đúng từng kiểu trên `<canvas>` ở `browserCanvasAdapter.ts`.
+- **File tác động**:
+  - `src/domain/contracts.ts`, `src/domain/validators.ts`, `src/domain/fixtures.ts`, `docs/DATA-CONTRACT.md`
+  - `src/adapters/browserCanvasAdapter.ts`
+  - `src/features/video-batch/components/SourcePreviewCard.tsx`, `src/features/video-batch/components/ScriptSlotForm.tsx`
+  - `src/features/video-batch/pages/SourceSetupPage.tsx`, `src/features/video-batch/pages/BatchRunnerPage.tsx`
+  - `tests/domain/validators.test.ts`
+- **Tiêu chí nghiệm thu (Acceptance Criteria)**:
+  - Bật/tắt lưới Safe-Zone 9:16 hiển thị chính xác 3 vùng cấm (15% trên, 25% dưới, 15% phải) và vùng an toàn trung tâm trên khung xem trước.
+  - Cả 3 kiểu nền chữ `solid-pill`, `outline-shadow`, `subtitle-bar` được kiểm định trong `DATA-CONTRACT`, chọn được trong UI, áp dụng hàng loạt được cho tất cả slot và render chính xác trên `<canvas>`.
+  - Giữ tương thích ngược với bản nháp `localStorage` cũ (tự điền giá trị mặc định cho trường mới).
+
+---
+
+### `[DONE]` TASK-006 — Hàng đợi `BatchQueueEngine` & `BrowserCanvasAdapter` cục bộ
+
+- **Đầu vào**: `ValidatedBatchManifest` đã qua cổng kiểm định và `Blob` video suộc gốc cục bộ.
+- **Đầu ra**: Engine hàng đợi lập lịch phân đoạn tất định (`sequential`, `evenly-spaced`, `random-seeded`), cập nhật tiến độ thời gian thực, huỷ qua `AbortSignal`, chạy lại job lỗi/huỷ và `BrowserCanvasAdapter` xuất `.webm`/`.mp4` (kèm fallback an toàn cho môi trường test jsdom/Node).
+- **File tác động**:
+  - `src/adapters/videoRenderAdapter.ts`, `src/adapters/browserCanvasAdapter.ts`
+  - `src/services/batchQueueEngine.ts`
+  - `src/features/video-batch/components/JobProgressTable.tsx`, `src/features/video-batch/pages/BatchRunnerPage.tsx`
+  - `tests/services/batchQueueEngine.test.ts`
+- **Tiêu chí nghiệm thu (Acceptance Criteria)**:
+  - Hàng đợi từ chối manifest chưa qua kiểm định bằng `ContractViolationError`.
+  - Hỗ trợ huỷ tức thì, tự retry lỗi tạm thời, và chạy lại riêng từng job lỗi hoặc tất cả job chưa hoàn tất.
+  - `BrowserCanvasAdapter` hoạt động cả trên trình duyệt thật lẫn chế độ fallback jsdom/Node.
+- **Tối ưu bổ sung có thể làm sau**: Tích hợp WebCodecs / FFmpeg.wasm như một adapter tuỳ chọn tốc độ nhanh hơn thời gian thực.
+
+---
+
+### `[DONE]` TASK-007 — Lưu trữ cục bộ (`localStorage` + `IndexedDB`) & `ExportHistoryPage`
+
+- **Đầu vào**: Bản nháp phiên làm việc đang biên tập, kết quả các lô chạy batch và `Blob` video thành phẩm.
+- **Đầu ra**: `storageService` tự lưu nháp và lịch sử vào `localStorage`, lưu video `Blob` nặng vào `IndexedDB` (có fallback in-memory), cùng màn hình `ExportHistoryPage` tải từng video, xem trước và xuất `batch-manifest.json`.
+- **File tác động**:
+  - `src/services/storageService.ts`
+  - `src/features/video-batch/pages/ExportHistoryPage.tsx`
+  - `src/shared/utils/formatters.ts`
+  - `tests/services/batchQueueEngine.test.ts`
+- **Tiêu chí nghiệm thu (Acceptance Criteria)**:
+  - Reload trang vẫn khôi phục bản nháp cấu hình/kịch bản và danh sách lịch sử trong `localStorage`.
+  - Tải lại được từng video thành phẩm, xuất đúng file `batch-manifest.json`, xoá từng mục hoặc dọn toàn bộ bộ nhớ trình duyệt.
+- **Tối ưu bổ sung có thể làm sau**: Đóng gói tải 1 chạm toàn bộ lô thành 1 file `.zip` cục bộ bằng stream nhẹ.
+
+---
+
+## Phần B — 2 Task Nâng cao (Giai đoạn 2)
+
+### `[PLANNED]` TASK-008 — AI sinh biến thể kịch bản / hook hàng loạt (BYOK)
+
+- **Đầu vào**: Mô tả sản phẩm/chủ đề gốc, giọng điệu mục tiêu, số lượng `videoCount` từ `BatchConfigContract` và API key do người dùng tự nhập tại runtime (chỉ giữ trong RAM / `sessionStorage`, tuyệt đối không hardcode).
+- **Đầu ra**: Dịch vụ sinh hàng loạt biến thể `VideoScriptItem[]` (Hook A/B testing, nội dung cô đọng khớp `clipDurationSec`, CTA đa dạng) đi thẳng qua `validateVideoScriptList()` trước khi đổ vào `ScriptEditorPage`.
+- **File tác động**:
+  - `src/adapters/scriptGeneratorAdapter.ts` (mới)
+  - `src/features/video-batch/state/useBatchStudioStore.ts`
+  - `src/features/video-batch/pages/ScriptEditorPage.tsx`
+  - `docs/SECURITY.md` (cập nhật hướng dẫn quản lý BYOK runtime)
+- **Tiêu chí nghiệm thu (Acceptance Criteria)**:
+  - Không lưu API key vào `localStorage`, lịch sử xuất hay file JSON export; không log key ra console.
+  - Mọi kịch bản AI sinh ra đều đi qua `validateVideoScriptList()` và tự cắt/cảnh báo nếu vượt mật độ từ khuyến nghị cho `clipDurationSec`.
+  - Hỗ trợ chế độ mock/stub trong unit test không gọi mạng thật.
+
+---
+
+### `[PLANNED]` TASK-009 — Adapter giọng đọc AI TTS & khớp phụ đề theo mốc thời gian
+
+- **Đầu vào**: `ValidatedBatchManifest`, lời thoại `VideoScriptItem.body`, cấu hình giọng đọc (ngôn ngữ, tốc độ, âm lượng nhạc nền gốc) và thông tin kết nối TTS ở runtime.
+- **Đầu ra**: Adapter mới hiện thực đúng cổng `VideoRenderAdapter` (`supportsTts: true`), tổng hợp file âm thanh giọng đọc AI, đo thời lượng từng câu để căn khớp mốc phụ đề `OverlayCue[]`, và trộn audio TTS với video nguồn.
+- **File tác động**:
+  - `src/adapters/ttsVideoRenderAdapter.ts` (mới)
+  - `src/adapters/videoRenderAdapter.ts` (tái sử dụng cổng hiện có, mở rộng tuỳ chọn audio mix tương thích ngược)
+  - `src/features/video-batch/state/useBatchStudioStore.ts` (đăng ký adapter vào `AdapterRegistry`)
+  - `tests/services/ttsVideoRenderAdapter.test.ts` (mới)
+- **Tiêu chí nghiệm thu (Acceptance Criteria)**:
+  - Cắm thêm adapter qua `AdapterRegistry` mà **không phải sửa** `BatchQueueEngine`, 4 hợp đồng lõi hay UI `BatchRunnerPage`.
+  - Phụ đề hiển thị đồng bộ theo thời lượng âm thanh TTS thực tế của từng câu.
+  - Hỗ trợ huỷ giữa chừng qua `AbortSignal` và báo lỗi rõ ràng (không lộ API key) khi quota/mạng gặp sự cố.

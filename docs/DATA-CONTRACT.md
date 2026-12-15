@@ -1,0 +1,137 @@
+# DATA-CONTRACT — Đặc tả Hợp đồng Dữ liệu (v1.0.0)
+
+Tài liệu này mô tả chính xác 4 hợp đồng dữ liệu cốt lõi và cơ chế cổng kiểm định trong `src/domain/contracts.ts` và `src/domain/validators.ts`.
+
+> **Quy tắc bất biến**: Mọi dữ liệu đầu vào phải đi qua lớp kiểm định `DATA-CONTRACT` trước khi được phép nạp vào hàng đợi sản xuất. Hàng đợi chỉ chấp nhận `ValidatedBatchManifest` đã được đóng băng sâu (`Object.freeze`) và xác nhận qua `WeakSet` runtime.
+
+---
+
+## 1. Giới hạn hệ thống (`LIMITS`)
+
+| Tham số                     | Giá trị                          | Ý nghĩa                                  |
+| --------------------------- | -------------------------------- | ---------------------------------------- |
+| `videoCount`                | `1` – `50` (số nguyên)           | Số video đầu ra trong 01 batch           |
+| `clipDurationSec`           | `3` – `180` giây                 | Thời lượng mỗi video thành phẩm          |
+| `source.durationSec`        | `3` – `7200` giây (tối đa 2 giờ) | Thời lượng video suộc gốc                |
+| `source.sizeBytes`          | `1 B` – `4 GiB`                  | Dung lượng file video suộc gốc           |
+| `source.width` / `height`   | `144 px` – `16384 px`            | Độ phân giải video nguồn                 |
+| `title.length`              | Bắt buộc, tối đa `80` ký tự      | Tiêu đề nhận diện slot/file xuất         |
+| `hook.length`               | Tối đa `90` ký tự                | Câu hook mở đầu                          |
+| `body.length`               | Tối đa `2000` ký tự              | Lời thoại / kịch bản chi tiết            |
+| `caption.length`            | Tối đa `220` ký tự               | Chú thích / CTA hiển thị xuyên suốt      |
+| `overlay.fontScale`         | `0.5` – `2.0`                    | Hệ số kích thước chữ overlay             |
+| `overlay.backgroundOpacity` | `0` – `1`                        | Độ mờ khung nền chữ                      |
+| `config.seed`               | `0` – `2147483647` (số nguyên)   | Hạt giống cho chiến lược `random-seeded` |
+
+---
+
+## 2. Chi tiết 4 Hợp đồng lõi
+
+### 2.1. `SourceAssetContract` — Video suộc gốc
+
+Đại diện cho metadata của video nguồn sau khi đọc cục bộ bằng trình duyệt.
+
+| Trường         | Kiểu             | Ràng buộc bắt buộc                                                          |
+| -------------- | ---------------- | --------------------------------------------------------------------------- |
+| `id`           | `string`         | Không rỗng, ≤ 200 ký tự                                                     |
+| `fileName`     | `string`         | Không rỗng, ≤ 260 ký tự                                                     |
+| `mimeType`     | `SourceMimeType` | Một trong: `video/mp4`, `video/webm`, `video/quicktime`, `video/x-matroska` |
+| `sizeBytes`    | `number`         | Số nguyên trong `[1, 4 GiB]`                                                |
+| `durationSec`  | `number`         | Số hữu hạn trong `[3, 7200]`                                                |
+| `width`        | `number`         | Số nguyên trong `[144, 16384]`                                              |
+| `height`       | `number`         | Số nguyên trong `[144, 16384]`                                              |
+| `lastModified` | `number`         | Số hữu hạn `>= 0` (epoch ms)                                                |
+
+Hàm kiểm định: `validateSourceAssetContract(input, path?)`.
+
+---
+
+### 2.2. `BatchConfigContract` — Cấu hình lô sản xuất
+
+| Trường                | Kiểu              | Ràng buộc bắt buộc                                                                 |
+| --------------------- | ----------------- | ---------------------------------------------------------------------------------- |
+| `videoCount`          | `number`          | Số nguyên trong `[1, 50]`                                                          |
+| `clipDurationSec`     | `number`          | Số hữu hạn trong `[3, 180]`; **bắt buộc `<= source.durationSec`** khi có nguồn     |
+| `outputFormat`        | `OutputFormat`    | `'webm' \| 'mp4'`                                                                  |
+| `aspectRatio`         | `AspectRatio`     | `'9:16' \| '16:9' \| '1:1'`                                                        |
+| `fps`                 | `FrameRate`       | `24 \| 30`                                                                         |
+| `segmentStrategy`     | `SegmentStrategy` | `'sequential' \| 'evenly-spaced' \| 'random-seeded'`                               |
+| `seed`                | `number`          | Số nguyên trong `[0, 2147483647]`                                                  |
+| `showSafeZoneOverlay` | `boolean`         | Bật/tắt lưới Safe-Zone 9:16 trên màn hình xem trước (15% trên, 25% dưới, 15% phải) |
+
+**Cảnh báo (`warning`, không chặn chạy)**:
+
+- Khi `segmentStrategy !== 'random-seeded'` và `videoCount * clipDurationSec > source.durationSec`, hệ thống cảnh báo các đoạn cắt sẽ chồng lấn hoặc lặp lại.
+
+Hàm kiểm định: `validateBatchConfigContract(input, source?, path?)`.
+
+---
+
+### 2.3. `VideoScriptItem` — Kịch bản của 01 video đầu ra
+
+| Trường           | Kiểu             | Ràng buộc bắt buộc                                                                                                                                                                            |
+| ---------------- | ---------------- | --------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------- |
+| `slotIndex`      | `number`         | Phải liên tục bắt đầu từ `0` (`0, 1, ..., videoCount - 1`)                                                                                                                                    |
+| `title`          | `string`         | Không rỗng (sau khi `trim`), ≤ 80 ký tự                                                                                                                                                       |
+| `hook`           | `string`         | ≤ 90 ký tự                                                                                                                                                                                    |
+| `body`           | `string`         | ≤ 2000 ký tự                                                                                                                                                                                  |
+| `caption`        | `string`         | ≤ 220 ký tự                                                                                                                                                                                   |
+| `startOffsetSec` | `number \| null` | `null` (để chiến lược tự chọn) hoặc số `>= 0` sao cho `startOffsetSec + clipDurationSec <= source.durationSec`                                                                                |
+| `overlay`        | `OverlayStyle`   | `position` ∈ `top\|center\|bottom`, `backdropStyle` ∈ `solid-pill\|outline-shadow\|subtitle-bar`, `fontScale` ∈ `[0.5, 2]`, `textColor` khớp `#rgb`/`#rrggbb`, `backgroundOpacity` ∈ `[0, 1]` |
+
+**Ràng buộc nghiệp vụ bổ sung**:
+
+- Số phần tử `scripts.length` bắt buộc bằng đúng `config.videoCount`.
+- Mỗi `VideoScriptItem` phải có ít nhất một trong ba nội dung: `hook`, `body`, hoặc `caption` khác rỗng.
+- **Cảnh báo (`warning`)**: thiếu `hook` mở đầu, hoặc mật độ từ trong `body` vượt `3.2 từ/giây` so với `clipDurationSec`.
+
+Hàm kiểm định: `validateVideoScriptItem(input, ctx, path?)` và `validateVideoScriptList(input, config, source?, path?)`.
+
+---
+
+### 2.4. `RenderJobContract` — Đơn vị công việc trong hàng đợi render
+
+| Trường       | Kiểu                       | Ràng buộc bắt buộc                                                                                                                   |
+| ------------ | -------------------------- | ------------------------------------------------------------------------------------------------------------------------------------ |
+| `id`         | `string`                   | Không rỗng, ≤ 200 ký tự                                                                                                              |
+| `batchId`    | `string`                   | Không rỗng, ≤ 200 ký tự                                                                                                              |
+| `slotIndex`  | `number`                   | Số nguyên `>= 0`                                                                                                                     |
+| `title`      | `string`                   | Không rỗng, ≤ 80 ký tự                                                                                                               |
+| `segment`    | `TimeSegment`              | `startSec >= 0`, `endSec > startSec`; khi có `source` thì `endSec <= source.durationSec`                                             |
+| `status`     | `JobStatus`                | `'queued' \| 'rendering' \| 'completed' \| 'failed' \| 'cancelled'`                                                                  |
+| `progress`   | `number`                   | Số hữu hạn trong `[0, 1]`; bắt buộc `=== 1` khi `status === 'completed'`                                                             |
+| `attempts`   | `number`                   | Số nguyên `>= 0`                                                                                                                     |
+| `error`      | `string \| null`           | Chuỗi hoặc `null`; bắt buộc có nội dung khi `status === 'failed'`                                                                    |
+| `output`     | `RenderOutputMeta \| null` | Bắt buộc đầy đủ (`fileName`, `mimeType`, `sizeBytes > 0`, `durationSec > 0`, `width > 0`, `height > 0`) khi `status === 'completed'` |
+| `startedAt`  | `string \| null`           | Chuỗi ISO-8601 hợp lệ hoặc `null`                                                                                                    |
+| `finishedAt` | `string \| null`           | Chuỗi ISO-8601 hợp lệ hoặc `null`; phải `>= startedAt` khi cả hai tồn tại                                                            |
+
+Hàm kiểm định: `validateRenderJobContract(input, source?, path?)`.
+
+---
+
+## 3. Hợp đồng tổng hợp `BatchManifestContract` & Cổng khoá `ValidatedBatchManifest`
+
+`BatchManifestContract` gói trọn:
+
+- `contractVersion`: `'1.0.0'`
+- `id`: mã định danh batch
+- `createdAt`: ISO-8601
+- `source`: `SourceAssetContract`
+- `config`: `BatchConfigContract`
+- `scripts`: `VideoScriptItem[]`
+
+Khi đi qua `validateBatchManifest(input)`:
+
+1. Kiểm tra `contractVersion === CONTRACT_VERSION`, `id`, `createdAt`, `source`, `config`, và `scripts` (kèm ràng buộc chéo giữa 3 thành phần).
+2. Nếu có bất kỳ `severity: 'error'` nào → trả về `{ ok: false, issues }`.
+3. Nếu hợp lệ → đóng băng toàn bộ cây object bằng `deepFreeze()`, đăng ký tham chiếu vào `WeakSet` nội bộ và trả về `{ ok: true, value: ValidatedBatchManifest, warnings }`.
+4. Hàng đợi gọi `assertValidatedManifest(manifest)`: ném `ContractViolationError` ngay lập tức nếu manifest bị giả mạo hoặc chưa qua kiểm định.
+
+---
+
+## 4. Chính sách phiên bản (`CONTRACT_VERSION`)
+
+- `PATCH` (`1.0.x`): tinh chỉnh thông điệp lỗi hoặc nới cảnh báo, không đổi cấu trúc dữ liệu.
+- `MINOR` (`1.x.0`): thêm trường tuỳ chọn tương thích ngược.
+- `MAJOR` (`x.0.0`): đổi tên/xoá trường hoặc siết ràng buộc phá vỡ dữ liệu cũ → bắt buộc cập nhật `CONTRACT_VERSION`, `docs/DATA-CONTRACT.md`, `fixtures.ts` và khóa lưu trữ `localStorage`.

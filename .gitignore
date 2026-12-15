@@ -1,0 +1,50 @@
+# ── Dependencies ────────────────────────────────────────────
+node_modules/
+
+# ── Build / test output ─────────────────────────────────────
+dist/
+dist-ssr/
+coverage/
+*.tsbuildinfo
+.vite/
+.vitest/
+
+# ── Secrets: NEVER commit API keys ──────────────────────────
+.env
+.env.*
+*.local
+!.env.example
+
+# ── Heavy media (source & rendered videos stay local) ───────
+*.mp4
+*.MP4
+*.mov
+*.MOV
+*.avi
+*.AVI
+*.mkv
+*.MKV
+*.webm
+*.WEBM
+*.m4v
+*.wav
+*.mp3
+
+# ── Lockfiles of other package managers (npm only) ──────────
+pnpm-lock.yaml
+yarn.lock
+.pnp.*
+.yarn/
+
+# ── Logs ────────────────────────────────────────────────────
+logs/
+*.log
+npm-debug.log*
+
+# ── Editor / OS ─────────────────────────────────────────────
+.DS_Store
+Thumbs.db
+.idea/
+.vscode/*
+!.vscode/extensions.json
+*.swp
