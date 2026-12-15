@@ -159,7 +159,7 @@ async function seekTo(
 
 // ─── Canvas Rendering (Video Frame + Hook / Subtitle / Caption-CTA Overlay) ───
 
-function drawFrame(
+export function drawFrame(
   ctx: CanvasRenderingContext2D,
   video: HTMLVideoElement,
   width: number,
@@ -228,9 +228,9 @@ export function wrapText(ctx: CanvasRenderingContext2D, text: string, maxWidth: 
   return lines;
 }
 
-type Anchor = 'top' | 'center' | 'bottom';
+export type Anchor = 'top' | 'center' | 'bottom';
 
-interface TextBlockOptions {
+export interface TextBlockOptions {
   anchorY: number;
   anchor: Anchor;
   backdropStyle: OverlayBackdropStyle;
@@ -241,7 +241,7 @@ interface TextBlockOptions {
   alpha: number;
 }
 
-function drawTextBlock(
+export function drawTextBlock(
   ctx: CanvasRenderingContext2D,
   text: string,
   canvasWidth: number,

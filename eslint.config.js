@@ -15,7 +15,14 @@ import tseslint from 'typescript-eslint';
  */
 const UI_FORBIDDEN = [
   {
-    group: ['**/services/**', '**/adapters/**'],
+    group: [
+      '**/services/**',
+      '**/adapters/**',
+      '**/adapters/ttsAdapter',
+      '**/adapters/ttsAdapter.ts',
+      '**/adapters/aiVoiceCanvasAdapter',
+      '**/adapters/aiVoiceCanvasAdapter.ts',
+    ],
     message: 'UI layer must not touch services/adapters. Go through the store (state/).',
   },
   {

@@ -15,6 +15,7 @@ import {
   CONTRACT_VERSION,
   DEFAULT_BATCH_CONFIG,
   DEFAULT_OVERLAY_STYLE,
+  DEFAULT_VOICE_CONFIG,
   FRAME_RATES,
   JOB_STATUSES,
   LIMITS,
@@ -23,6 +24,7 @@ import {
   OVERLAY_POSITIONS,
   SEGMENT_STRATEGIES,
   SUPPORTED_SOURCE_MIME_TYPES,
+  TTS_VOICES,
   type BatchConfigContract,
   type BatchManifestContract,
   type JobStatus,
@@ -34,11 +36,13 @@ import {
   type SourceAssetContract,
   type SourceMimeType,
   type TimeSegment,
+  type TtsVoice,
   type ValidatedBatchManifest,
   type ValidationCode,
   type ValidationIssue,
   type ValidationResult,
   type VideoScriptItem,
+  type VoiceConfigContract,
 } from './contracts';
 
 // ─── Error Type ───────────────────────────────────────────────────────────────
@@ -253,6 +257,60 @@ export function validateSourceAssetContract(
 
 // ─── 2. BatchConfigContract ───────────────────────────────────────────────────
 
+export function validateVoiceConfig(
+  input: unknown,
+  path = 'config.voiceConfig',
+): ValidationResult<VoiceConfigContract> {
+  const c = new IssueCollector();
+  if (input === undefined) {
+    return c.result(() => ({ ...DEFAULT_VOICE_CONFIG }));
+  }
+  if (!isRecord(input)) {
+    c.error(path, 'type', 'voiceConfig phải là một object hợp lệ.');
+    return c.result(() => input as never);
+  }
+
+  const {
+    enabled = DEFAULT_VOICE_CONFIG.enabled,
+    ttsModel = DEFAULT_VOICE_CONFIG.ttsModel,
+    voice = DEFAULT_VOICE_CONFIG.voice,
+    speechRate = DEFAULT_VOICE_CONFIG.speechRate,
+    sourceAudioVolume = DEFAULT_VOICE_CONFIG.sourceAudioVolume,
+    syncDurationToVoice = DEFAULT_VOICE_CONFIG.syncDurationToVoice,
+  } = input;
+
+  if (typeof enabled !== 'boolean') {
+    c.error(`${path}.enabled`, 'type', 'voiceConfig.enabled phải là giá trị boolean.');
+  }
+  checkText(c, `${path}.ttsModel`, ttsModel, LIMITS.maxTtsModelLength, 'Model TTS', true);
+  checkEnum(c, `${path}.voice`, voice, TTS_VOICES, 'Giọng đọc AI');
+  checkNumber(
+    c,
+    `${path}.speechRate`,
+    speechRate,
+    LIMITS.minSpeechRate,
+    LIMITS.maxSpeechRate,
+    'Tốc độ đọc AI',
+  );
+  checkNumber(c, `${path}.sourceAudioVolume`, sourceAudioVolume, 0, 1, 'Âm lượng tiếng gốc video');
+  if (typeof syncDurationToVoice !== 'boolean') {
+    c.error(
+      `${path}.syncDurationToVoice`,
+      'type',
+      'voiceConfig.syncDurationToVoice phải là giá trị boolean.',
+    );
+  }
+
+  return c.result(() => ({
+    enabled: enabled as boolean,
+    ttsModel: (ttsModel as string).trim(),
+    voice: voice as TtsVoice,
+    speechRate: speechRate as number,
+    sourceAudioVolume: sourceAudioVolume as number,
+    syncDurationToVoice: syncDurationToVoice as boolean,
+  }));
+}
+
 export function validateBatchConfigContract(
   input: unknown,
   source: Pick<SourceAssetContract, 'durationSec'> | null = null,
@@ -273,6 +331,7 @@ export function validateBatchConfigContract(
     segmentStrategy,
     seed,
     showSafeZoneOverlay = DEFAULT_BATCH_CONFIG.showSafeZoneOverlay,
+    voiceConfig,
   } = input;
 
   const countOk = checkInt(
@@ -306,6 +365,9 @@ export function validateBatchConfigContract(
     c.error(`${path}.showSafeZoneOverlay`, 'type', 'showSafeZoneOverlay phải là giá trị boolean.');
   }
 
+  const voiceResult = validateVoiceConfig(voiceConfig, `${path}.voiceConfig`);
+  c.merge(voiceResult.ok ? voiceResult.warnings : voiceResult.issues);
+
   if (source && durationOk) {
     if (clipDurationSec > source.durationSec) {
       c.error(
@@ -334,6 +396,7 @@ export function validateBatchConfigContract(
     segmentStrategy: segmentStrategy as BatchConfigContract['segmentStrategy'],
     seed: seed as number,
     showSafeZoneOverlay: showSafeZoneOverlay as boolean,
+    voiceConfig: (voiceResult as Extract<typeof voiceResult, { ok: true }>).value,
   }));
 }
 

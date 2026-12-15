@@ -1,0 +1,491 @@
+import { afterEach, describe, expect, it, vi } from 'vitest';
+
+import {
+  AI_VOICE_CANVAS_ADAPTER_ID,
+  AI_VOICE_CANVAS_ADAPTER_LABEL,
+  AiVoiceCanvasAdapter,
+  buildVoiceOverlayTimeline,
+  resolveVoiceRenderDuration,
+  splitNarrationPhrases,
+} from '../../src/adapters/aiVoiceCanvasAdapter';
+import {
+  AI_BYOK_SESSION_KEY,
+  saveAiProviderConfig,
+  type AiProviderConfig,
+} from '../../src/adapters/scriptGeneratorAdapter';
+import {
+  TtsAdapterError,
+  createSilentWavBuffer,
+  estimateSpeechDurationSec,
+  measureAudioDurationSec,
+  synthesizeSpeechWithTtsAdapter,
+} from '../../src/adapters/ttsAdapter';
+import {
+  RenderAbortedError,
+  RenderAdapterError,
+  activeCues,
+  createAdapterRegistry,
+} from '../../src/adapters/videoRenderAdapter';
+import { CONTRACT_VERSION, DEFAULT_VOICE_CONFIG } from '../../src/domain/contracts';
+import {
+  FIXTURE_BATCH_CONFIG,
+  FIXTURE_SOURCE_ASSET,
+  FIXTURE_VIDEO_SCRIPTS,
+  createFixtureManifest,
+} from '../../src/domain/fixtures';
+import { parseSessionDraft, validateBatchManifest } from '../../src/domain/validators';
+import { BatchQueueEngine } from '../../src/services/batchQueueEngine';
+
+function createFakeStorage(): Storage {
+  const data = new Map<string, string>();
+  return {
+    get length() {
+      return data.size;
+    },
+    clear() {
+      data.clear();
+    },
+    getItem(key: string) {
+      return data.get(key) ?? null;
+    },
+    key(index: number) {
+      return [...data.keys()][index] ?? null;
+    },
+    removeItem(key: string) {
+      data.delete(key);
+    },
+    setItem(key: string, value: string) {
+      data.set(key, value);
+    },
+  };
+}
+
+const TEST_SECRET_KEY = 'sk-tts-super-secret-do-not-expose';
+
+const SAMPLE_BYOK_PROVIDER: AiProviderConfig = {
+  baseUrl: 'https://api.openai.com/v1/',
+  model: 'gpt-4o-mini',
+  apiKey: TEST_SECRET_KEY,
+};
+
+function makeValidatedManifest(voiceOverrides?: Partial<typeof DEFAULT_VOICE_CONFIG>) {
+  const raw = createFixtureManifest({
+    config: {
+      ...FIXTURE_BATCH_CONFIG,
+      voiceConfig: {
+        ...DEFAULT_VOICE_CONFIG,
+        enabled: true,
+        ...voiceOverrides,
+      },
+    },
+  });
+  const res = validateBatchManifest(raw);
+  if (!res.ok) {
+    throw new Error(`Fixture manifest invalid: ${res.issues.map((i) => i.message).join(', ')}`);
+  }
+  return res.value;
+}
+
+afterEach(() => {
+  vi.unstubAllGlobals();
+});
+
+describe('TASK-009: ttsAdapter & AiVoiceCanvasAdapter', () => {
+  describe('Dynamic subtitle timeline splitting & synchronization', () => {
+    it('splits bodyNarration into short phrases and distributes subtitle cues evenly across audioDurationSec', () => {
+      const slot = {
+        ...FIXTURE_VIDEO_SCRIPTS[0]!,
+        body: 'Chuẩn bị quần áo từ tối hôm trước. Đặt sẵn bữa sáng. Ngày mới nhẹ nhàng hơn.',
+      };
+
+      const phrases = splitNarrationPhrases(slot.body);
+      expect(phrases).toEqual([
+        'Chuẩn bị quần áo từ tối hôm trước.',
+        'Đặt sẵn bữa sáng.',
+        'Ngày mới nhẹ nhàng hơn.',
+      ]);
+
+      const cues = buildVoiceOverlayTimeline(slot, 9, 9);
+      const subtitleCues = cues.filter((c) => c.kind === 'subtitle');
+      expect(subtitleCues).toHaveLength(3);
+      expect(subtitleCues[0]).toMatchObject({ startSec: 0, endSec: 3, text: phrases[0] });
+      expect(subtitleCues[1]).toMatchObject({ startSec: 3, endSec: 6, text: phrases[1] });
+      expect(subtitleCues[2]).toMatchObject({ startSec: 6, endSec: 9, text: phrases[2] });
+
+      // Contiguous transition verified with activeCues()
+      expect(activeCues(subtitleCues, 0.5).map((c) => c.text)).toEqual([phrases[0]]);
+      expect(activeCues(subtitleCues, 4.2).map((c) => c.text)).toEqual([phrases[1]]);
+      expect(activeCues(subtitleCues, 7.8).map((c) => c.text)).toEqual([phrases[2]]);
+
+      // Hook and caption cues from buildOverlayTimeline are preserved
+      expect(cues.some((c) => c.kind === 'hook' && c.text === slot.hook)).toBe(true);
+      expect(cues.some((c) => c.kind === 'caption' && c.text === slot.caption)).toBe(true);
+    });
+
+    it('breaks long sentences by commas/clauses or word chunks into readable phrases', () => {
+      const longBody =
+        'Bình giữ nhiệt inox ba một sáu giữ lạnh suốt hai mươi bốn giờ, không đọng sương trên bàn làm việc, rất tiện mang theo mỗi ngày đi làm';
+      const phrases = splitNarrationPhrases(longBody, 8);
+      expect(phrases.length).toBeGreaterThanOrEqual(3);
+      for (const phrase of phrases) {
+        expect(phrase.split(/\s+/u).length).toBeLessThanOrEqual(8);
+      }
+    });
+  });
+
+  describe('Smart duration sync & safe source duration clamping', () => {
+    it('syncs render duration to audioDurationSec and signals looping when voiceover exceeds base segment', () => {
+      const plan = resolveVoiceRenderDuration({
+        segmentDurationSec: 6,
+        audioDurationSec: 11.4,
+        sourceDurationSec: 18,
+        syncDurationToVoice: true,
+      });
+      expect(plan.targetDurationSec).toBe(11.4);
+      expect(plan.shouldLoopSource).toBe(true);
+      expect(plan.loopCount).toBe(2);
+      expect(plan.clampedToSource).toBe(false);
+    });
+
+    it('clamps targetDurationSec safely to <= source.durationSec when voiceover is longer than the source video', () => {
+      const plan = resolveVoiceRenderDuration({
+        segmentDurationSec: 6,
+        audioDurationSec: 27.5,
+        sourceDurationSec: 18,
+        syncDurationToVoice: true,
+      });
+      expect(plan.targetDurationSec).toBe(18);
+      expect(plan.shouldLoopSource).toBe(true);
+      expect(plan.loopCount).toBe(3);
+      expect(plan.clampedToSource).toBe(true);
+    });
+
+    it('keeps base segment duration without looping when syncDurationToVoice is disabled', () => {
+      const plan = resolveVoiceRenderDuration({
+        segmentDurationSec: 6,
+        audioDurationSec: 12,
+        sourceDurationSec: 18,
+        syncDurationToVoice: false,
+      });
+      expect(plan.targetDurationSec).toBe(6);
+      expect(plan.shouldLoopSource).toBe(false);
+      expect(plan.loopCount).toBe(1);
+    });
+  });
+
+  describe('OpenAI-compatible TTS protocol, AudioContext measurement & offline fallback', () => {
+    it('sends POST {baseUrl}/audio/speech using BYOK sessionStorage key and measures duration via AudioContext', async () => {
+      const fakeSession = createFakeStorage();
+      saveAiProviderConfig(SAMPLE_BYOK_PROVIDER, fakeSession);
+      expect(fakeSession.getItem(AI_BYOK_SESSION_KEY)).not.toBeNull();
+
+      const closeSpy = vi.fn(async () => undefined);
+      const decodeSpy = vi.fn(async () => ({ duration: 7.42 }) as AudioBuffer);
+      class MockAudioContext {
+        decodeAudioData = decodeSpy;
+        close = closeSpy;
+      }
+      vi.stubGlobal('AudioContext', MockAudioContext);
+
+      const mp3Bytes = new Uint8Array([0x49, 0x44, 0x33, 0x03, 0x00, 0x00, 0x00, 0x00]);
+      const fetchMock = vi.fn<typeof fetch>(
+        async () =>
+          new Response(mp3Bytes, {
+            status: 200,
+            headers: { 'Content-Type': 'audio/mpeg' },
+          }),
+      );
+
+      const result = await synthesizeSpeechWithTtsAdapter({
+        input: 'Xin chào các bạn đến với video hôm nay.',
+        model: 'tts-1',
+        voice: 'nova',
+        speed: 1.05,
+        storageOverride: fakeSession,
+        fetchImpl: fetchMock,
+      });
+
+      expect(fetchMock).toHaveBeenCalledTimes(1);
+      const [url, init] = fetchMock.mock.calls[0]!;
+      expect(url).toBe('https://api.openai.com/v1/audio/speech');
+      expect(init?.method).toBe('POST');
+      expect((init?.headers as Record<string, string>).Authorization).toBe(
+        `Bearer ${TEST_SECRET_KEY}`,
+      );
+      expect(JSON.parse(String(init?.body))).toEqual({
+        model: 'tts-1',
+        input: 'Xin chào các bạn đến với video hôm nay.',
+        voice: 'nova',
+        speed: 1.05,
+        response_format: 'mp3',
+      });
+
+      expect(decodeSpy).toHaveBeenCalledTimes(1);
+      expect(closeSpy).toHaveBeenCalledTimes(1);
+      expect(result.audioDurationSec).toBe(7.42);
+      expect(result.isFallback).toBe(false);
+      expect(result.mimeType).toBe('audio/mpeg');
+      expect(result.audioData.byteLength).toBe(mp3Bytes.byteLength);
+    });
+
+    it('provides valid silent WAV bytes and word-rate duration estimation in Node/offline fallback', async () => {
+      const text = 'Một hai ba bốn năm sáu bảy tám chín mười';
+      const expected = estimateSpeechDurationSec(text, 1.05);
+      expect(expected).toBeGreaterThan(2);
+
+      const result = await synthesizeSpeechWithTtsAdapter({
+        input: text,
+        speed: 1.05,
+        voice: 'shimmer',
+      });
+
+      expect(result.isFallback).toBe(true);
+      expect(result.mimeType).toBe('audio/wav');
+      expect(result.audioDurationSec).toBe(expected);
+      expect(result.audioData.byteLength).toBeGreaterThan(44);
+
+      // Verify RIFF/WAVE header magic bytes
+      const header = new TextDecoder().decode(new Uint8Array(result.audioData, 0, 12));
+      expect(header.startsWith('RIFF')).toBe(true);
+      expect(header.slice(8, 12)).toBe('WAVE');
+
+      // measureAudioDurationSec falls back gracefully in Node without AudioContext
+      const measured = await measureAudioDurationSec(createSilentWavBuffer(2), text, 1.05);
+      expect(measured).toBe(expected);
+    });
+
+    it('maps HTTP 401/429/500 TTS errors cleanly without ever leaking the API key', async () => {
+      const fakeSession = createFakeStorage();
+      saveAiProviderConfig(SAMPLE_BYOK_PROVIDER, fakeSession);
+
+      const authFetch = vi.fn<typeof fetch>(
+        async () => new Response(`Invalid API key: ${TEST_SECRET_KEY}`, { status: 401 }),
+      );
+      await expect(
+        synthesizeSpeechWithTtsAdapter({
+          input: 'Kiểm tra lỗi xác thực.',
+          storageOverride: fakeSession,
+          fetchImpl: authFetch,
+        }),
+      ).rejects.toSatisfy((err: unknown) => {
+        return (
+          err instanceof TtsAdapterError &&
+          err.code === 'auth' &&
+          err.status === 401 &&
+          err.retryable === false &&
+          !err.message.includes(TEST_SECRET_KEY)
+        );
+      });
+
+      const rateLimitFetch = vi.fn<typeof fetch>(
+        async () => new Response('Rate limit exceeded', { status: 429 }),
+      );
+      await expect(
+        synthesizeSpeechWithTtsAdapter({
+          input: 'Kiểm tra lỗi 429.',
+          storageOverride: fakeSession,
+          fetchImpl: rateLimitFetch,
+        }),
+      ).rejects.toMatchObject({ code: 'rate-limit', status: 429, retryable: true });
+
+      const serverFetch = vi.fn<typeof fetch>(
+        async () => new Response('Internal server error', { status: 500 }),
+      );
+      await expect(
+        synthesizeSpeechWithTtsAdapter({
+          input: 'Kiểm tra lỗi 500.',
+          storageOverride: fakeSession,
+          fetchImpl: serverFetch,
+        }),
+      ).rejects.toMatchObject({ code: 'server', status: 500, retryable: true });
+    });
+
+    it('aborts cleanly via AbortSignal both pre-aborted and mid-flight', async () => {
+      const fakeSession = createFakeStorage();
+      saveAiProviderConfig(SAMPLE_BYOK_PROVIDER, fakeSession);
+
+      const preAborted = new AbortController();
+      preAborted.abort();
+      await expect(
+        synthesizeSpeechWithTtsAdapter({
+          input: 'Nội dung bị huỷ trước khi chạy.',
+          storageOverride: fakeSession,
+          signal: preAborted.signal,
+        }),
+      ).rejects.toMatchObject({ code: 'aborted', retryable: false });
+
+      const midController = new AbortController();
+      const hangingFetch = vi.fn<typeof fetch>(
+        (_url, init) =>
+          new Promise<Response>((_, reject) => {
+            init?.signal?.addEventListener(
+              'abort',
+              () => reject(new DOMException('Aborted', 'AbortError')),
+              { once: true },
+            );
+          }),
+      );
+
+      const pending = synthesizeSpeechWithTtsAdapter({
+        input: 'Nội dung bị huỷ giữa chừng.',
+        storageOverride: fakeSession,
+        signal: midController.signal,
+        fetchImpl: hangingFetch,
+      });
+      midController.abort();
+
+      await expect(pending).rejects.toMatchObject({ code: 'aborted', retryable: false });
+    });
+  });
+
+  describe('AiVoiceCanvasAdapter integration with AdapterRegistry & BatchQueueEngine', () => {
+    it('registers under "AI Voiceover + Canvas Renderer" and renders synced clips with clamped duration', async () => {
+      const registry = createAdapterRegistry();
+      const ttsMock = vi.fn(async () => ({
+        audioData: createSilentWavBuffer(12),
+        mimeType: 'audio/wav',
+        audioDurationSec: 25, // longer than 18s fixture source -> must clamp to 18s
+        isFallback: false,
+        model: 'tts-1',
+        voice: 'nova' as const,
+        speed: 1.05,
+      }));
+
+      registry.register(
+        AI_VOICE_CANVAS_ADAPTER_ID,
+        () => new AiVoiceCanvasAdapter({ ttsSynthesizer: ttsMock }),
+      );
+
+      const caps = registry.list();
+      expect(caps).toHaveLength(1);
+      expect(caps[0]?.label).toBe(AI_VOICE_CANVAS_ADAPTER_LABEL);
+      expect(caps[0]?.supportsTts).toBe(true);
+
+      const adapter = registry.get(AI_VOICE_CANVAS_ADAPTER_ID);
+      expect(await adapter.isAvailable()).toBe(true);
+
+      const manifest = makeValidatedManifest({
+        voice: 'onyx',
+        speechRate: 1.15,
+        sourceAudioVolume: 0.2,
+        syncDurationToVoice: true,
+      });
+      const sourceBlob = new Blob([new Uint8Array([0x1a, 0x45, 0xdf, 0xa3])], {
+        type: 'video/webm',
+      });
+
+      const engine = new BatchQueueEngine(adapter, { maxAttempts: 1 });
+      engine.load(manifest, sourceBlob);
+      const summary = await engine.run();
+
+      expect(summary.status).toBe('completed');
+      expect(summary.completed).toBe(3);
+      expect(summary.failed).toBe(0);
+      expect(ttsMock).toHaveBeenCalledTimes(3);
+
+      const firstJob = engine.getSnapshot().jobs[0]!;
+      // Clamped safely to source.durationSec (18s)
+      expect(firstJob.output?.durationSec).toBe(FIXTURE_SOURCE_ASSET.durationSec);
+
+      const outBlob = engine.getOutput(firstJob.id);
+      expect(outBlob).toBeDefined();
+      const rawText = await outBlob!.slice(4).text();
+      const payload = JSON.parse(rawText) as {
+        adapter: string;
+        durationPlan: { targetDurationSec: number; shouldLoopSource: boolean; loopCount: number };
+        cues: Array<{ kind: string; startSec: number; endSec: number }>;
+        voiceConfig: { voice: string; sourceAudioVolume: number };
+      };
+      expect(payload.adapter).toBe(AI_VOICE_CANVAS_ADAPTER_ID);
+      expect(payload.durationPlan.targetDurationSec).toBe(18);
+      expect(payload.durationPlan.shouldLoopSource).toBe(true);
+      expect(payload.durationPlan.loopCount).toBe(3);
+      expect(payload.voiceConfig.voice).toBe('onyx');
+      expect(payload.voiceConfig.sourceAudioVolume).toBe(0.2);
+      expect(payload.cues.filter((c) => c.kind === 'subtitle').length).toBeGreaterThanOrEqual(3);
+    });
+
+    it('surfaces TTS auth error as non-retryable RenderAdapterError without exposing API key', async () => {
+      const fakeSession = createFakeStorage();
+      saveAiProviderConfig(SAMPLE_BYOK_PROVIDER, fakeSession);
+
+      const authFetch = vi.fn<typeof fetch>(
+        async () => new Response(`Unauthorized ${TEST_SECRET_KEY}`, { status: 401 }),
+      );
+      const adapter = new AiVoiceCanvasAdapter({
+        storageOverride: fakeSession,
+        fetchImpl: authFetch,
+      });
+
+      const manifest = makeValidatedManifest();
+      const controller = new AbortController();
+
+      await expect(
+        adapter.render({
+          jobId: 'job_auth_fail',
+          manifest,
+          slot: manifest.scripts[0]!,
+          segment: { startSec: 0, endSec: 6 },
+          source: new Blob([new Uint8Array([1, 2, 3, 4])], { type: 'video/webm' }),
+          signal: controller.signal,
+          onProgress: () => undefined,
+        }),
+      ).rejects.toSatisfy((err: unknown) => {
+        return (
+          err instanceof RenderAdapterError &&
+          err.retryable === false &&
+          !err.message.includes(TEST_SECRET_KEY)
+        );
+      });
+    });
+
+    it('propagates AbortSignal mid-render as RenderAbortedError', async () => {
+      const fakeSession = createFakeStorage();
+      saveAiProviderConfig(SAMPLE_BYOK_PROVIDER, fakeSession);
+
+      const controller = new AbortController();
+      const hangingFetch = vi.fn<typeof fetch>(
+        (_url, init) =>
+          new Promise<Response>((_, reject) => {
+            init?.signal?.addEventListener(
+              'abort',
+              () => reject(new DOMException('Aborted', 'AbortError')),
+              { once: true },
+            );
+          }),
+      );
+
+      const adapter = new AiVoiceCanvasAdapter({
+        storageOverride: fakeSession,
+        fetchImpl: hangingFetch,
+      });
+      const manifest = makeValidatedManifest();
+
+      const promise = adapter.render({
+        jobId: 'job_abort',
+        manifest,
+        slot: manifest.scripts[0]!,
+        segment: { startSec: 0, endSec: 6 },
+        source: new Blob([new Uint8Array([1, 2, 3, 4])], { type: 'video/webm' }),
+        signal: controller.signal,
+        onProgress: () => undefined,
+      });
+      controller.abort();
+
+      await expect(promise).rejects.toBeInstanceOf(RenderAbortedError);
+    });
+
+    it('restores legacy localStorage session drafts without voiceConfig cleanly', () => {
+      const { voiceConfig: _omitted, ...legacyConfig } = FIXTURE_BATCH_CONFIG;
+      const restored = parseSessionDraft({
+        contractVersion: CONTRACT_VERSION,
+        savedAt: '2026-01-01T00:00:00.000Z',
+        sourceAsset: FIXTURE_SOURCE_ASSET,
+        config: legacyConfig,
+        scripts: FIXTURE_VIDEO_SCRIPTS,
+      });
+      expect(restored).not.toBeNull();
+      expect(restored?.config.voiceConfig).toEqual(DEFAULT_VOICE_CONFIG);
+    });
+  });
+});

@@ -8,6 +8,10 @@
 import { useSyncExternalStore } from 'react';
 
 import {
+  AI_VOICE_CANVAS_ADAPTER_ID,
+  AiVoiceCanvasAdapter,
+} from '../../../adapters/aiVoiceCanvasAdapter';
+import {
   BROWSER_CANVAS_ADAPTER_ID,
   BrowserCanvasAdapter,
   generateSyntheticSourceVideo,
@@ -31,6 +35,7 @@ import {
 import {
   CONTRACT_VERSION,
   DEFAULT_BATCH_CONFIG,
+  DEFAULT_VOICE_CONFIG,
   LIMITS,
   createEmptyVideoScriptItem,
   type BatchConfigContract,
@@ -44,6 +49,7 @@ import {
   type ValidationIssue,
   type ValidationResult,
   type VideoScriptItem,
+  type VoiceConfigContract,
 } from '../../../domain/contracts';
 import { createSampleScriptsCsv, parseScriptsCsv } from '../../../domain/csvScriptParser';
 import {
@@ -105,7 +111,14 @@ export interface HistoryState {
   estimate: StorageEstimate | null;
 }
 
-export { AI_TONES, AI_TONE_LABELS, type AiProviderConfig, type AiScriptBrief, type AiTone };
+export {
+  AI_TONES,
+  AI_TONE_LABELS,
+  AI_VOICE_CANVAS_ADAPTER_ID,
+  type AiProviderConfig,
+  type AiScriptBrief,
+  type AiTone,
+};
 
 export type AiApplyMode = 'overwrite' | 'fill-empty';
 
@@ -147,6 +160,7 @@ export type VideoScriptPatch = Partial<Omit<VideoScriptItem, 'slotIndex' | 'over
 const storage = createStorageService();
 const registry = createAdapterRegistry();
 registry.register(BROWSER_CANVAS_ADAPTER_ID, () => new BrowserCanvasAdapter());
+registry.register(AI_VOICE_CANVAS_ADAPTER_ID, () => new AiVoiceCanvasAdapter());
 
 let engine = new BatchQueueEngine(registry.get(BROWSER_CANVAS_ADAPTER_ID), { maxAttempts: 2 });
 let unsubscribeEngine = engine.subscribe((queue) => setState({ queue }));
@@ -252,7 +266,11 @@ const errorMessage = (err: unknown): string => (err instanceof Error ? err.messa
 
 function createInitialState(restoreDraft: boolean): BatchStudioState {
   const draft = restoreDraft ? storage.loadDraft() : null;
-  const config: BatchConfigContract = draft?.config ?? { ...DEFAULT_BATCH_CONFIG };
+  const rawConfig: BatchConfigContract = draft?.config ?? { ...DEFAULT_BATCH_CONFIG };
+  const config: BatchConfigContract = {
+    ...rawConfig,
+    voiceConfig: { ...DEFAULT_VOICE_CONFIG, ...rawConfig.voiceConfig },
+  };
   const scripts = resizeScripts(draft ? cloneScripts(draft.scripts) : [], config.videoCount);
   const source = emptySource(draft?.sourceAsset ?? null);
 
@@ -358,7 +376,10 @@ async function persistRun(
     finishedAt: summary.finishedAt,
     sourceFileName: manifest.source.fileName,
     adapterId: state.adapterId,
-    config: { ...manifest.config },
+    config: {
+      ...manifest.config,
+      voiceConfig: manifest.config.voiceConfig ? { ...manifest.config.voiceConfig } : undefined,
+    },
     summary: {
       status: summary.status,
       total: summary.total,
@@ -510,8 +531,23 @@ export const batchStudioActions = {
   // ── Batch Config & Scripts ────────────────────────────────────────────────
 
   updateConfig(patch: Partial<BatchConfigContract>): void {
-    const config: BatchConfigContract = { ...state.config, ...patch };
+    const config: BatchConfigContract = {
+      ...state.config,
+      ...patch,
+      voiceConfig: patch.voiceConfig
+        ? { ...DEFAULT_VOICE_CONFIG, ...state.config.voiceConfig, ...patch.voiceConfig }
+        : { ...DEFAULT_VOICE_CONFIG, ...state.config.voiceConfig },
+    };
     commitInputs({ config, scripts: resizeScripts(state.scripts, config.videoCount) });
+  },
+
+  updateVoiceConfig(patch: Partial<VoiceConfigContract>): void {
+    const voiceConfig: VoiceConfigContract = {
+      ...DEFAULT_VOICE_CONFIG,
+      ...state.config.voiceConfig,
+      ...patch,
+    };
+    commitInputs({ config: { ...state.config, voiceConfig } });
   },
 
   updateScript(slotIndex: number, patch: VideoScriptPatch): void {
@@ -821,11 +857,23 @@ export const batchStudioActions = {
     const adapter = registry.get(adapterId);
     engine = new BatchQueueEngine(adapter, { maxAttempts: 2 });
     unsubscribeEngine = engine.subscribe((queue) => setState({ queue }));
+    const nextConfig: BatchConfigContract = {
+      ...state.config,
+      voiceConfig: {
+        ...DEFAULT_VOICE_CONFIG,
+        ...state.config.voiceConfig,
+        enabled: adapter.capabilities.supportsTts,
+      },
+    };
     setState({
       adapterId,
+      config: nextConfig,
+      validation: computeValidation(state.source, nextConfig, state.scripts),
+      manifest: null,
       queue: engine.getSnapshot(),
       adapterAvailable: await adapter.isAvailable(),
     });
+    schedulePersist();
     return { ok: true, message: `Đã chuyển sang ${adapter.capabilities.label}.` };
   },
 

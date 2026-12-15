@@ -42,6 +42,9 @@ export type OverlayPosition = (typeof OVERLAY_POSITIONS)[number];
 export const OVERLAY_BACKDROP_STYLES = ['solid-pill', 'outline-shadow', 'subtitle-bar'] as const;
 export type OverlayBackdropStyle = (typeof OVERLAY_BACKDROP_STYLES)[number];
 
+export const TTS_VOICES = ['alloy', 'nova', 'shimmer', 'echo', 'onyx'] as const;
+export type TtsVoice = (typeof TTS_VOICES)[number];
+
 /** Safe-Zone 9:16 forbidden overlay margins (%) for TikTok / Shopee Video UI. */
 export const SAFE_ZONE_9_16 = Object.freeze({
   topPct: 15,
@@ -75,6 +78,9 @@ export const LIMITS = {
   minFontScale: 0.5,
   maxFontScale: 2,
   maxSeed: 2 ** 31 - 1,
+  maxTtsModelLength: 80,
+  minSpeechRate: 0.5,
+  maxSpeechRate: 2,
 } as const;
 
 // ─── 1. SourceAssetContract ───────────────────────────────────────────────────
@@ -93,6 +99,21 @@ export interface SourceAssetContract {
 
 // ─── 2. BatchConfigContract ───────────────────────────────────────────────────
 
+/** Optional AI TTS voiceover & audio-mix configuration for a batch run. */
+export interface VoiceConfigContract {
+  enabled: boolean;
+  /** OpenAI-compatible TTS model name (default `'tts-1'`). */
+  ttsModel: string;
+  /** Voice preset (`alloy`, `nova`, `shimmer`, `echo`, `onyx`). */
+  voice: TtsVoice;
+  /** Speech playback speed multiplier in `[LIMITS.minSpeechRate, LIMITS.maxSpeechRate]`. */
+  speechRate: number;
+  /** Original source video audio volume in `[0, 1]` (default `0.15`). */
+  sourceAudioVolume: number;
+  /** Automatically sync rendered clip duration to the measured TTS audio duration. */
+  syncDurationToVoice: boolean;
+}
+
 /** Global production configuration for one batch run. */
 export interface BatchConfigContract {
   /** Number of output videos to produce. */
@@ -107,6 +128,8 @@ export interface BatchConfigContract {
   seed: number;
   /** Preview-only toggle for the 9:16 Safe-Zone grid (15% top, 25% bottom, 15% right). */
   showSafeZoneOverlay: boolean;
+  /** Optional AI voiceover (TTS) configuration. Omitted in legacy drafts → defaults apply. */
+  voiceConfig?: VoiceConfigContract;
 }
 
 // ─── 3. VideoScriptItem ───────────────────────────────────────────────────────
@@ -274,6 +297,15 @@ export const DEFAULT_OVERLAY_STYLE: Readonly<OverlayStyle> = Object.freeze({
   backgroundOpacity: 0.55,
 });
 
+export const DEFAULT_VOICE_CONFIG: Readonly<VoiceConfigContract> = Object.freeze({
+  enabled: false,
+  ttsModel: 'tts-1',
+  voice: 'nova',
+  speechRate: 1.05,
+  sourceAudioVolume: 0.15,
+  syncDurationToVoice: true,
+});
+
 export const DEFAULT_BATCH_CONFIG: Readonly<BatchConfigContract> = Object.freeze({
   videoCount: 3,
   clipDurationSec: 6,
@@ -283,6 +315,7 @@ export const DEFAULT_BATCH_CONFIG: Readonly<BatchConfigContract> = Object.freeze
   segmentStrategy: 'evenly-spaced',
   seed: 42,
   showSafeZoneOverlay: false,
+  voiceConfig: DEFAULT_VOICE_CONFIG,
 });
 
 export function createEmptyVideoScriptItem(slotIndex: number): VideoScriptItem {

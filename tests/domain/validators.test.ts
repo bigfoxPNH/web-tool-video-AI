@@ -2,6 +2,7 @@ import { describe, expect, it } from 'vitest';
 
 import {
   CONTRACT_VERSION,
+  DEFAULT_VOICE_CONFIG,
   SAFE_ZONE_9_16,
   createEmptyVideoScriptItem,
   type ValidatedBatchManifest,
@@ -106,6 +107,37 @@ describe('DATA-CONTRACT validators', () => {
         expect(
           res.issues.some((i) => i.path === 'config.showSafeZoneOverlay' && i.code === 'type'),
         ).toBe(true);
+      }
+    });
+
+    it('supports optional voiceConfig with backward-compatible defaults and validates bounds', () => {
+      const { voiceConfig: _omitted, ...legacyConfig } = FIXTURE_BATCH_CONFIG;
+      const legacyRes = validateBatchConfigContract(legacyConfig, FIXTURE_SOURCE_ASSET);
+      expect(legacyRes.ok).toBe(true);
+      if (legacyRes.ok) {
+        expect(legacyRes.value.voiceConfig).toEqual(DEFAULT_VOICE_CONFIG);
+      }
+
+      const invalidVoice = validateBatchConfigContract({
+        ...FIXTURE_BATCH_CONFIG,
+        voiceConfig: {
+          enabled: 'yes',
+          ttsModel: '',
+          voice: 'unknown-voice',
+          speechRate: 3.5,
+          sourceAudioVolume: 1.5,
+          syncDurationToVoice: 'true',
+        },
+      });
+      expect(invalidVoice.ok).toBe(false);
+      if (!invalidVoice.ok) {
+        const paths = invalidVoice.issues.map((i) => i.path);
+        expect(paths).toContain('config.voiceConfig.enabled');
+        expect(paths).toContain('config.voiceConfig.ttsModel');
+        expect(paths).toContain('config.voiceConfig.voice');
+        expect(paths).toContain('config.voiceConfig.speechRate');
+        expect(paths).toContain('config.voiceConfig.sourceAudioVolume');
+        expect(paths).toContain('config.voiceConfig.syncDurationToVoice');
       }
     });
   });

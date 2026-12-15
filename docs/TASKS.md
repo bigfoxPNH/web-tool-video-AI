@@ -4,17 +4,17 @@ Lộ trình dự án được tổ chức theo cấu trúc **7 Core MVP + 2 Nân
 
 ## Tổng quan trạng thái
 
-| Mã Task  | Nhóm     | Tên hạng mục                                                        | Trạng thái  |
-| -------- | -------- | ------------------------------------------------------------------- | ----------- |
-| TASK-001 | Core MVP | Khởi tạo nền tảng dự án, CI & Git Hygiene                           | `[DONE]`    |
-| TASK-002 | Core MVP | Thiết kế 4 hợp đồng `DATA-CONTRACT`, Validators & Fixtures chuẩn    | `[DONE]`    |
-| TASK-003 | Core MVP | Inspection video nguồn cục bộ & màn hình `SourceSetupPage`          | `[DONE]`    |
-| TASK-004 | Core MVP | Import kịch bản hàng loạt từ CSV/Excel + tải file CSV mẫu           | `[DONE]`    |
-| TASK-005 | Core MVP | Bật/tắt lưới Safe-Zone 9:16 (TikTok/Shopee) & kiểu nền chữ overlay  | `[DONE]`    |
-| TASK-006 | Core MVP | Hàng đợi `BatchQueueEngine` & `BrowserCanvasAdapter` cục bộ         | `[DONE]`    |
-| TASK-007 | Core MVP | Lưu trữ cục bộ (`localStorage` + `IndexedDB`) & `ExportHistoryPage` | `[DONE]`    |
-| TASK-008 | Nâng cao | AI sinh biến thể kịch bản / hook hàng loạt (BYOK)                   | `[DONE]`    |
-| TASK-009 | Nâng cao | Adapter giọng đọc AI TTS & khớp phụ đề theo mốc thời gian           | `[PLANNED]` |
+| Mã Task  | Nhóm     | Tên hạng mục                                                        | Trạng thái |
+| -------- | -------- | ------------------------------------------------------------------- | ---------- |
+| TASK-001 | Core MVP | Khởi tạo nền tảng dự án, CI & Git Hygiene                           | `[DONE]`   |
+| TASK-002 | Core MVP | Thiết kế 4 hợp đồng `DATA-CONTRACT`, Validators & Fixtures chuẩn    | `[DONE]`   |
+| TASK-003 | Core MVP | Inspection video nguồn cục bộ & màn hình `SourceSetupPage`          | `[DONE]`   |
+| TASK-004 | Core MVP | Import kịch bản hàng loạt từ CSV/Excel + tải file CSV mẫu           | `[DONE]`   |
+| TASK-005 | Core MVP | Bật/tắt lưới Safe-Zone 9:16 (TikTok/Shopee) & kiểu nền chữ overlay  | `[DONE]`   |
+| TASK-006 | Core MVP | Hàng đợi `BatchQueueEngine` & `BrowserCanvasAdapter` cục bộ         | `[DONE]`   |
+| TASK-007 | Core MVP | Lưu trữ cục bộ (`localStorage` + `IndexedDB`) & `ExportHistoryPage` | `[DONE]`   |
+| TASK-008 | Nâng cao | AI sinh biến thể kịch bản / hook hàng loạt (BYOK)                   | `[DONE]`   |
+| TASK-009 | Nâng cao | Adapter giọng đọc AI TTS & khớp phụ đề theo mốc thời gian           | `[DONE]`   |
 
 ---
 
@@ -164,16 +164,22 @@ Lộ trình dự án được tổ chức theo cấu trúc **7 Core MVP + 2 Nân
 
 ---
 
-### `[PLANNED]` TASK-009 — Adapter giọng đọc AI TTS & khớp phụ đề theo mốc thời gian
+### `[DONE]` TASK-009 — Adapter giọng đọc AI TTS & khớp phụ đề theo mốc thời gian
 
-- **Đầu vào**: `ValidatedBatchManifest`, lời thoại `VideoScriptItem.body`, cấu hình giọng đọc (ngôn ngữ, tốc độ, âm lượng nhạc nền gốc) và thông tin kết nối TTS ở runtime.
-- **Đầu ra**: Adapter mới hiện thực đúng cổng `VideoRenderAdapter` (`supportsTts: true`), tổng hợp file âm thanh giọng đọc AI, đo thời lượng từng câu để căn khớp mốc phụ đề `OverlayCue[]`, và trộn audio TTS với video nguồn.
+- **Đầu vào**: `ValidatedBatchManifest`, lời thoại `VideoScriptItem.body`, cấu hình `voiceConfig` trong `BatchConfigContract` (`ttsModel`, `voice`, `speechRate`, `sourceAudioVolume`, `syncDurationToVoice`) và thông tin kết nối BYOK trong `sessionStorage` (`AI_BYOK_SESSION_KEY`).
+- **Đầu ra**:
+  - Adapter `src/adapters/ttsAdapter.ts` gọi chuẩn OpenAI-compatible `POST {baseUrl}/audio/speech` (`response_format: 'mp3'`), đo thời lượng âm thanh qua `AudioContext.decodeAudioData()`, hỗ trợ `AbortSignal` và fallback offline/Node/jsdom an toàn.
+  - Adapter `src/adapters/aiVoiceCanvasAdapter.ts` hiện thực `VideoRenderAdapter` (`supportsTts: true`), đăng ký vào `AdapterRegistry` với nhãn `"AI Voiceover + Canvas Renderer"`, tự căn thời lượng & lặp đoạn suộc mượt (kẹp an toàn ≤ `source.durationSec`), chia mốc phụ đề động nối tiếp nhau theo `audioDurationSec` (tận dụng `buildOverlayTimeline` / `activeCues` và giữ đúng `backdropStyle`), và trộn audio AI (100%) + tiếng gốc video (`sourceAudioVolume`) qua `AudioContext` → `MediaStreamAudioDestinationNode`.
+  - Cập nhật `BatchConfigContract.voiceConfig` (tương thích ngược với bản nháp `localStorage` cũ), khóa `ttsAdapter.ts` và `aiVoiceCanvasAdapter.ts` trong `eslint.config.js`, và bổ sung bảng tinh chỉnh nhanh trên `BatchRunnerPage.tsx`.
 - **File tác động**:
-  - `src/adapters/ttsVideoRenderAdapter.ts` (mới)
-  - `src/adapters/videoRenderAdapter.ts` (tái sử dụng cổng hiện có, mở rộng tuỳ chọn audio mix tương thích ngược)
-  - `src/features/video-batch/state/useBatchStudioStore.ts` (đăng ký adapter vào `AdapterRegistry`)
-  - `tests/services/ttsVideoRenderAdapter.test.ts` (mới)
+  - `src/adapters/ttsAdapter.ts`
+  - `src/adapters/aiVoiceCanvasAdapter.ts`
+  - `src/adapters/browserCanvasAdapter.ts`
+  - `src/domain/contracts.ts`, `src/domain/validators.ts`, `src/domain/fixtures.ts`, `docs/DATA-CONTRACT.md`
+  - `eslint.config.js`
+  - `src/features/video-batch/state/useBatchStudioStore.ts`, `src/features/video-batch/pages/BatchRunnerPage.tsx`
+  - `tests/adapters/aiVoiceCanvasAdapter.test.ts`, `tests/domain/validators.test.ts`
 - **Tiêu chí nghiệm thu (Acceptance Criteria)**:
-  - Cắm thêm adapter qua `AdapterRegistry` mà **không phải sửa** `BatchQueueEngine`, 4 hợp đồng lõi hay UI `BatchRunnerPage`.
-  - Phụ đề hiển thị đồng bộ theo thời lượng âm thanh TTS thực tế của từng câu.
-  - Hỗ trợ huỷ giữa chừng qua `AbortSignal` và báo lỗi rõ ràng (không lộ API key) khi quota/mạng gặp sự cố.
+  - Đăng ký adapter mới qua `AdapterRegistry` mà không sửa `BatchQueueEngine`, giữ tương thích ngược 100% với bản nháp `localStorage` cũ chưa có `voiceConfig`.
+  - Phụ đề động chia đều mốc hiển thị nối tiếp nhau theo tổng `audioDurationSec`, thời lượng render kẹp an toàn ≤ `source.durationSec` và tự lặp mượt đoạn nguồn khi giọng đọc dài hơn đoạn cắt gốc.
+  - Hỗ trợ huỷ tức thì qua `AbortSignal`, báo lỗi API TTS rõ ràng mà tuyệt đối không lộ API key, và vượt qua đủ 5 cổng chất lượng.

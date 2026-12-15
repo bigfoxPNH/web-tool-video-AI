@@ -3,9 +3,11 @@ import {
   BorderOuterOutlined,
   DownloadOutlined,
   FileDoneOutlined,
+  KeyOutlined,
   PlayCircleOutlined,
   RedoOutlined,
   SafetyCertificateOutlined,
+  SoundOutlined,
   StopOutlined,
 } from '@ant-design/icons';
 import {
@@ -17,6 +19,7 @@ import {
   Modal,
   Row,
   Select,
+  Slider,
   Space,
   Statistic,
   Switch,
@@ -25,11 +28,28 @@ import {
 } from 'antd';
 import { useEffect, useState } from 'react';
 
-import type { RenderJobContract } from '../../../domain/contracts';
+import {
+  DEFAULT_VOICE_CONFIG,
+  TTS_VOICES,
+  type RenderJobContract,
+  type TtsVoice,
+} from '../../../domain/contracts';
 import { QUEUE_STATUS_LABEL } from '../../../shared/utils/formatters';
 import JobProgressTable from '../components/JobProgressTable';
 import { SafeZone916Overlay } from '../components/SourcePreviewCard';
-import { batchStudioActions, useBatchStudioStore } from '../state/useBatchStudioStore';
+import {
+  AI_VOICE_CANVAS_ADAPTER_ID,
+  batchStudioActions,
+  useBatchStudioStore,
+} from '../state/useBatchStudioStore';
+
+const TTS_VOICE_LABELS: Record<TtsVoice, string> = {
+  alloy: 'Alloy (Trung tính · Tự nhiên)',
+  nova: 'Nova (Nữ · Sáng & Năng động)',
+  shimmer: 'Shimmer (Nữ · Ấm & Nhẹ nhàng)',
+  echo: 'Echo (Nam · Trầm rõ ràng)',
+  onyx: 'Onyx (Nam · Uy lực & Dứt khoát)',
+};
 
 export default function BatchRunnerPage() {
   const { message } = AntApp.useApp();
@@ -40,8 +60,15 @@ export default function BatchRunnerPage() {
   const adapterAvailable = useBatchStudioStore((s) => s.adapterAvailable);
   const lastSummary = useBatchStudioStore((s) => s.lastSummary);
   const showSafeZoneOverlay = useBatchStudioStore((s) => s.config.showSafeZoneOverlay);
+  const voiceConfig = useBatchStudioStore((s) => s.config.voiceConfig ?? DEFAULT_VOICE_CONFIG);
+  const hasAiApiKey = useBatchStudioStore((s) => s.ai.provider.apiKey.trim().length > 0);
+  const aiBaseUrl = useBatchStudioStore((s) => s.ai.provider.baseUrl);
 
   const [preview, setPreview] = useState<{ title: string; url: string } | null>(null);
+
+  const selectedAdapter = adapters.find((a) => a.id === adapterId);
+  const isAiVoiceAdapter =
+    adapterId === AI_VOICE_CANVAS_ADAPTER_ID || Boolean(selectedAdapter?.supportsTts);
 
   useEffect(() => {
     return () => {
@@ -144,6 +171,114 @@ export default function BatchRunnerPage() {
               title={`Chưa đạt cổng kiểm định DATA-CONTRACT (${validation.errorCount} lỗi)`}
               description="Vui lòng hoàn thiện Video nguồn, Cấu hình batch và Kịch bản hợp lệ trước khi bấm chạy."
             />
+          )}
+
+          {isAiVoiceAdapter && (
+            <Card
+              size="small"
+              type="inner"
+              title={
+                <Space wrap>
+                  <SoundOutlined />
+                  <span>Cấu hình nhanh AI Voiceover (TTS & Auto-Caption)</span>
+                  <Tag color={hasAiApiKey ? 'success' : 'warning'}>
+                    {hasAiApiKey ? 'Đã có BYOK Key trong phiên' : 'Chưa nhập BYOK Key'}
+                  </Tag>
+                </Space>
+              }
+              extra={
+                <Button
+                  size="small"
+                  icon={<KeyOutlined />}
+                  disabled={running}
+                  onClick={() => batchStudioActions.goTo('scripts')}
+                >
+                  Cấu hình BYOK Key
+                </Button>
+              }
+            >
+              <Space orientation="vertical" size="middle" style={{ width: '100%' }}>
+                {!hasAiApiKey && (
+                  <Alert
+                    type="info"
+                    showIcon
+                    title="Dùng chung kết nối OpenAI-compatible BYOK trong sessionStorage"
+                    description={`Endpoint hiện tại: ${aiBaseUrl}. Nếu chưa nhập API Key ở Bước 2 (và không chạy server local), hãy bấm "Cấu hình BYOK Key" để nhập key cho phiên này.`}
+                  />
+                )}
+                <Row gutter={[16, 16]} align="middle">
+                  <Col xs={24} sm={12} md={6}>
+                    <Typography.Text strong style={{ display: 'block', marginBottom: 6 }}>
+                      Giọng đọc AI
+                    </Typography.Text>
+                    <Select
+                      style={{ width: '100%' }}
+                      disabled={running}
+                      value={voiceConfig.voice}
+                      options={TTS_VOICES.map((voice) => ({
+                        value: voice,
+                        label: TTS_VOICE_LABELS[voice],
+                      }))}
+                      onChange={(voice) => batchStudioActions.updateVoiceConfig({ voice })}
+                    />
+                  </Col>
+
+                  <Col xs={24} sm={12} md={6}>
+                    <Typography.Text strong style={{ display: 'block', marginBottom: 6 }}>
+                      Tốc độ đọc: {voiceConfig.speechRate.toFixed(2)}x
+                    </Typography.Text>
+                    <Slider
+                      min={0.85}
+                      max={1.3}
+                      step={0.05}
+                      disabled={running}
+                      value={voiceConfig.speechRate}
+                      marks={{ 0.85: '0.85x', 1.05: '1.05x', 1.3: '1.3x' }}
+                      onChange={(speechRate) =>
+                        batchStudioActions.updateVoiceConfig({ speechRate })
+                      }
+                    />
+                  </Col>
+
+                  <Col xs={24} sm={12} md={6}>
+                    <Typography.Text strong style={{ display: 'block', marginBottom: 6 }}>
+                      Âm lượng tiếng gốc video: {Math.round(voiceConfig.sourceAudioVolume * 100)}%
+                    </Typography.Text>
+                    <Slider
+                      min={0}
+                      max={100}
+                      step={5}
+                      disabled={running}
+                      value={Math.round(voiceConfig.sourceAudioVolume * 100)}
+                      marks={{ 0: '0%', 15: '15%', 100: '100%' }}
+                      onChange={(pct) =>
+                        batchStudioActions.updateVoiceConfig({ sourceAudioVolume: pct / 100 })
+                      }
+                    />
+                  </Col>
+
+                  <Col xs={24} sm={12} md={6}>
+                    <Typography.Text strong style={{ display: 'block', marginBottom: 6 }}>
+                      Tự căn thời lượng clip theo giọng đọc
+                    </Typography.Text>
+                    <Space>
+                      <Switch
+                        disabled={running}
+                        checked={voiceConfig.syncDurationToVoice}
+                        onChange={(syncDurationToVoice) =>
+                          batchStudioActions.updateVoiceConfig({ syncDurationToVoice })
+                        }
+                      />
+                      <Typography.Text type="secondary" style={{ fontSize: 12 }}>
+                        {voiceConfig.syncDurationToVoice
+                          ? 'Khớp theo giọng đọc (tự lặp suộc, kẹp ≤ nguồn)'
+                          : 'Giữ đúng thời lượng cắt gốc'}
+                      </Typography.Text>
+                    </Space>
+                  </Col>
+                </Row>
+              </Space>
+            </Card>
           )}
 
           {running && (
