@@ -2,6 +2,7 @@ import { describe, expect, it } from 'vitest';
 
 import {
   CONTRACT_VERSION,
+  DEFAULT_BGM_CONFIG,
   DEFAULT_OVERLAY_STYLE,
   DEFAULT_VOICE_CONFIG,
   SAFE_ZONE_9_16,
@@ -138,6 +139,46 @@ describe('DATA-CONTRACT validators', () => {
         expect(paths).toContain('config.voiceConfig.speechRate');
         expect(paths).toContain('config.voiceConfig.sourceAudioVolume');
         expect(paths).toContain('config.voiceConfig.syncDurationToVoice');
+      }
+    });
+
+    it('supports backward-compatible colorGradePreset, enableSpeedRamp, and bgmConfig validation (TASK-013/014)', () => {
+      const {
+        colorGradePreset: _grade,
+        enableSpeedRamp: _ramp,
+        bgmConfig: _bgm,
+        ...legacyConfig
+      } = FIXTURE_BATCH_CONFIG;
+      const legacyRes = validateBatchConfigContract(legacyConfig, FIXTURE_SOURCE_ASSET);
+      expect(legacyRes.ok).toBe(true);
+      if (legacyRes.ok) {
+        expect(legacyRes.value.colorGradePreset).toBe('auto-rotate');
+        expect(legacyRes.value.enableSpeedRamp).toBe(true);
+        expect(legacyRes.value.bgmConfig).toEqual(DEFAULT_BGM_CONFIG);
+      }
+
+      const invalid = validateBatchConfigContract({
+        ...FIXTURE_BATCH_CONFIG,
+        colorGradePreset: 'neon-unknown',
+        enableSpeedRamp: 'yes',
+        bgmConfig: {
+          enabled: 'true',
+          fileName: '',
+          baseVolume: 1.8,
+          duckedVolume: -0.2,
+          fadeOutSec: 25,
+        },
+      });
+      expect(invalid.ok).toBe(false);
+      if (!invalid.ok) {
+        const paths = invalid.issues.map((i) => i.path);
+        expect(paths).toContain('config.colorGradePreset');
+        expect(paths).toContain('config.enableSpeedRamp');
+        expect(paths).toContain('config.bgmConfig.enabled');
+        expect(paths).toContain('config.bgmConfig.fileName');
+        expect(paths).toContain('config.bgmConfig.baseVolume');
+        expect(paths).toContain('config.bgmConfig.duckedVolume');
+        expect(paths).toContain('config.bgmConfig.fadeOutSec');
       }
     });
   });

@@ -1,4 +1,6 @@
 import {
+  CustomerServiceOutlined,
+  DeleteOutlined,
   DownloadOutlined,
   EyeOutlined,
   InboxOutlined,
@@ -32,9 +34,12 @@ import { useEffect, useState } from 'react';
 
 import {
   ASPECT_RATIOS,
+  COLOR_GRADE_PRESETS,
+  DEFAULT_BGM_CONFIG,
   DEFAULT_OVERLAY_STYLE,
   DEFAULT_VOICE_CONFIG,
   LIMITS,
+  type ColorGradePreset,
   type RenderJobContract,
 } from '../../../domain/contracts';
 import { formatBytes, formatDuration, formatResolution } from '../../../shared/utils/formatters';
@@ -49,9 +54,18 @@ const STYLE_LABELS: Record<string, string> = {
   'warm-story': 'Warm Story',
 };
 
+const COLOR_GRADE_LABELS: Record<ColorGradePreset, string> = {
+  'auto-rotate': 'Tự động xoay vòng (Auto-Rotate)',
+  'clean-bright': 'Clean Bright (Sáng trong)',
+  'warm-luxury': 'Warm Luxury (Ấm sang trọng)',
+  'viral-contrast': 'Viral Contrast (Tương phản mạnh)',
+  'film-matte': 'Film Matte (Điện ảnh dịu)',
+};
+
 export default function UnifiedStudioPage() {
   const { message } = AntApp.useApp();
   const source = useBatchStudioStore((state) => state.source);
+  const bgm = useBatchStudioStore((state) => state.bgm);
   const config = useBatchStudioStore((state) => state.config);
   const scripts = useBatchStudioStore((state) => state.scripts);
   const validation = useBatchStudioStore((state) => state.validation);
@@ -60,6 +74,9 @@ export default function UnifiedStudioPage() {
   const plans = batchStudioActions.previewEditPlans();
   const running = queue.status === 'running';
   const voiceConfig = config.voiceConfig ?? DEFAULT_VOICE_CONFIG;
+  const bgmConfig = config.bgmConfig ?? DEFAULT_BGM_CONFIG;
+  const colorGradePreset = config.colorGradePreset ?? 'auto-rotate';
+  const enableSpeedRamp = config.enableSpeedRamp ?? true;
   const subtitleOverlay = scripts[0]?.overlay ?? DEFAULT_OVERLAY_STYLE;
   const bottomMarginPct = subtitleOverlay.bottomMarginPct ?? DEFAULT_OVERLAY_STYLE.bottomMarginPct;
   const karaokeHighlight =
@@ -106,6 +123,20 @@ export default function UnifiedStudioPage() {
         .catch((error: unknown) => {
           void message.error(error instanceof Error ? error.message : 'Không đọc được file CSV.');
         });
+      return false;
+    },
+  };
+
+  const bgmUploadProps: UploadProps = {
+    accept: '.mp3,.wav,audio/mpeg,audio/wav',
+    multiple: false,
+    showUploadList: false,
+    disabled: running,
+    beforeUpload: (file) => {
+      void batchStudioActions.loadBgmFile(file).then((result) => {
+        if (result.ok) void message.success(result.message);
+        else void message.error(result.message);
+      });
       return false;
     },
   };
@@ -376,6 +407,125 @@ export default function UnifiedStudioPage() {
             </Space>
           </Col>
         </Row>
+
+        <Divider titlePlacement="start" style={{ marginBlock: 16 }}>
+          Cinema Color Grading, Speed Ramp &amp; Nhạc nền (BGM)
+        </Divider>
+        <Row gutter={[16, 12]} align="middle">
+          <Col xs={24} md={8}>
+            <Typography.Text strong>Tone màu Cinema</Typography.Text>
+            <Select<ColorGradePreset>
+              value={colorGradePreset}
+              disabled={running}
+              style={{ display: 'block', width: '100%', marginTop: 8 }}
+              options={COLOR_GRADE_PRESETS.map((preset) => ({
+                value: preset,
+                label: COLOR_GRADE_LABELS[preset],
+              }))}
+              onChange={(preset) => batchStudioActions.updateConfig({ colorGradePreset: preset })}
+            />
+          </Col>
+          <Col xs={24} md={6}>
+            <Space style={{ marginTop: 22 }}>
+              <Switch
+                checked={enableSpeedRamp}
+                disabled={running}
+                onChange={(checked) =>
+                  batchStudioActions.updateConfig({ enableSpeedRamp: checked })
+                }
+              />
+              <Typography.Text>Speed Ramp tự động</Typography.Text>
+            </Space>
+          </Col>
+          <Col xs={24} md={10}>
+            <Typography.Text strong style={{ display: 'block', marginBottom: 8 }}>
+              Nhạc nền dùng chung (.MP3 / .WAV)
+            </Typography.Text>
+            <Space wrap>
+              <Upload {...bgmUploadProps}>
+                <Button icon={<CustomerServiceOutlined />} disabled={running}>
+                  {bgm.fileName ? 'Đổi nhạc nền' : 'Chọn / thả file .mp3, .wav'}
+                </Button>
+              </Upload>
+              {bgm.fileName && (
+                <>
+                  <Tag color={bgmConfig.enabled ? 'green' : 'default'}>
+                    {bgm.fileName}
+                    {bgm.sizeBytes > 0 ? ` · ${formatBytes(bgm.sizeBytes)}` : ''}
+                  </Tag>
+                  <Switch
+                    checked={bgmConfig.enabled}
+                    disabled={running || !bgm.blob}
+                    checkedChildren="Bật BGM"
+                    unCheckedChildren="Tắt"
+                    onChange={(enabled) => batchStudioActions.updateBgmConfig({ enabled })}
+                  />
+                  <Button
+                    size="small"
+                    danger
+                    icon={<DeleteOutlined />}
+                    disabled={running}
+                    onClick={() => void batchStudioActions.clearBgmFile()}
+                  >
+                    Xóa
+                  </Button>
+                </>
+              )}
+            </Space>
+            {bgm.error && (
+              <Typography.Text type="danger" style={{ display: 'block', marginTop: 4 }}>
+                {bgm.error}
+              </Typography.Text>
+            )}
+          </Col>
+        </Row>
+
+        {bgm.fileName && (
+          <Row gutter={[16, 12]} align="middle" style={{ marginTop: 12 }}>
+            <Col xs={24} md={8}>
+              <Space style={{ width: '100%', justifyContent: 'space-between' }}>
+                <Typography.Text>Âm lượng nhạc nền</Typography.Text>
+                <Tag>{Math.round(bgmConfig.baseVolume * 100)}%</Tag>
+              </Space>
+              <Slider
+                min={0}
+                max={100}
+                step={1}
+                value={Math.round(bgmConfig.baseVolume * 100)}
+                disabled={running || !bgmConfig.enabled}
+                onChange={(val) => batchStudioActions.updateBgmConfig({ baseVolume: val / 100 })}
+              />
+            </Col>
+            <Col xs={24} md={8}>
+              <Space style={{ width: '100%', justifyContent: 'space-between' }}>
+                <Typography.Text>Mức hạ khi có lời (Ducking)</Typography.Text>
+                <Tag color="gold">{Math.round(bgmConfig.duckedVolume * 100)}%</Tag>
+              </Space>
+              <Slider
+                min={0}
+                max={60}
+                step={1}
+                value={Math.round(bgmConfig.duckedVolume * 100)}
+                disabled={running || !bgmConfig.enabled}
+                onChange={(val) => batchStudioActions.updateBgmConfig({ duckedVolume: val / 100 })}
+              />
+            </Col>
+            <Col xs={24} md={8}>
+              <Space style={{ width: '100%', justifyContent: 'space-between' }}>
+                <Typography.Text>Fade-out cuối video</Typography.Text>
+                <Tag>{bgmConfig.fadeOutSec.toFixed(1)}s</Tag>
+              </Space>
+              <Slider
+                min={0}
+                max={5}
+                step={0.5}
+                value={bgmConfig.fadeOutSec}
+                disabled={running || !bgmConfig.enabled}
+                onChange={(fadeOutSec) => batchStudioActions.updateBgmConfig({ fadeOutSec })}
+              />
+            </Col>
+          </Row>
+        )}
       </Card>
 
       <Card

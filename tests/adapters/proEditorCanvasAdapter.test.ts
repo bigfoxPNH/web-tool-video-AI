@@ -7,6 +7,7 @@ import {
 import {
   ProEditorCanvasAdapter,
   drawPlannedCaption,
+  drawTransition,
 } from '../../src/adapters/proEditorCanvasAdapter';
 import { DEFAULT_OVERLAY_STYLE } from '../../src/domain/contracts';
 import { createFixtureManifest } from '../../src/domain/fixtures';
@@ -202,5 +203,110 @@ describe('ProEditorCanvasAdapter', () => {
       DEFAULT_OVERLAY_STYLE,
     );
     expect(hookAtEnd).toBeNull();
+  });
+
+  it('renders whip-pan, zoom-blur, and light-leak transitions on canvas (TASK-013)', () => {
+    const filters: string[] = [];
+    const compositeOps: string[] = [];
+    const linearGradients: number[] = [];
+    const radialGradients: number[] = [];
+    const drawImage = vi.fn();
+    const fillRect = vi.fn();
+
+    let currentFilter = 'none';
+    let currentComposite = 'source-over';
+
+    const mockCtx = {
+      save: vi.fn(),
+      restore: vi.fn(),
+      drawImage,
+      fillRect,
+      createLinearGradient: vi.fn(() => {
+        linearGradients.push(1);
+        return { addColorStop: vi.fn() };
+      }),
+      createRadialGradient: vi.fn(() => {
+        radialGradients.push(1);
+        return { addColorStop: vi.fn() };
+      }),
+      get filter() {
+        return currentFilter;
+      },
+      set filter(val: string) {
+        currentFilter = val;
+        filters.push(val);
+      },
+      get globalCompositeOperation() {
+        return currentComposite;
+      },
+      set globalCompositeOperation(val: string) {
+        currentComposite = val;
+        compositeOps.push(val);
+      },
+      globalAlpha: 1,
+      fillStyle: '#000',
+    } as unknown as CanvasRenderingContext2D;
+
+    const prevCanvas = {} as HTMLCanvasElement;
+
+    drawTransition(mockCtx, prevCanvas, 'whip-pan', 0.5, 720, 1280);
+    expect(filters.some((f) => f.includes('blur('))).toBe(true);
+    expect(drawImage.mock.calls.length).toBeGreaterThanOrEqual(3);
+
+    filters.length = 0;
+    drawTransition(mockCtx, prevCanvas, 'zoom-blur', 0.5, 720, 1280);
+    expect(filters.some((f) => f.includes('blur('))).toBe(true);
+
+    drawTransition(mockCtx, prevCanvas, 'light-leak', 0.5, 720, 1280);
+    expect(compositeOps).toContain('screen');
+    expect(linearGradients.length).toBeGreaterThan(0);
+    expect(radialGradients.length).toBeGreaterThan(0);
+    expect(fillRect).toHaveBeenCalled();
+  });
+
+  it('includes auto-ducking & fade-out BGM mastering metadata when bgmSource is provided (TASK-014)', async () => {
+    const adapter = new ProEditorCanvasAdapter({ fallbackMode: 'always' });
+    const raw = createFixtureManifest({
+      config: {
+        ...createFixtureManifest().config,
+        bgmConfig: {
+          enabled: true,
+          fileName: 'upbeat.mp3',
+          baseVolume: 0.35,
+          duckedVolume: 0.12,
+          fadeOutSec: 1.5,
+        },
+      },
+    });
+    const editPlans = buildUniqueEditPlans({
+      sourceDurationSec: raw.source.durationSec,
+      scripts: raw.scripts,
+      seed: raw.config.seed,
+    });
+    const validated = validateBatchManifest({ ...raw, editPlans });
+    expect(validated.ok).toBe(true);
+    if (!validated.ok) return;
+
+    const result = await adapter.render({
+      jobId: 'job-bgm-test',
+      manifest: validated.value,
+      slot: validated.value.scripts[0]!,
+      segment: { startSec: 0, endSec: 6 },
+      editPlan: validated.value.editPlans?.[0],
+      source: new Blob(['fixture-mp4'], { type: 'video/mp4' }),
+      bgmSource: new Blob(['fake-mp3-data'], { type: 'audio/mpeg' }),
+      signal: new AbortController().signal,
+      onProgress: () => {},
+    });
+
+    const text = await result.blob.text();
+    const jsonStart = text.indexOf('{');
+    const payload = JSON.parse(text.slice(jsonStart)) as {
+      bgmEnabled: boolean;
+      bgmSchedule: Array<{ timeSec: number; targetGain: number; mode: string }>;
+    };
+    expect(payload.bgmEnabled).toBe(true);
+    expect(payload.bgmSchedule.length).toBeGreaterThanOrEqual(2);
+    expect(payload.bgmSchedule.at(-1)?.targetGain).toBe(0);
   });
 });

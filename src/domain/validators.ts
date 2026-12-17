@@ -13,8 +13,10 @@
 import {
   ANALYZED_SCENE_ROLE_TAGS,
   ASPECT_RATIOS,
+  COLOR_GRADE_PRESETS,
   CONTRACT_VERSION,
   DEFAULT_BATCH_CONFIG,
+  DEFAULT_BGM_CONFIG,
   DEFAULT_OVERLAY_STYLE,
   DEFAULT_VOICE_CONFIG,
   EDIT_STYLE_PRESETS,
@@ -34,6 +36,8 @@ import {
   type AnalyzedSceneRoleTag,
   type BatchConfigContract,
   type BatchManifestContract,
+  type BgmConfigContract,
+  type ColorGradePreset,
   type JobStatus,
   type OverlayBackdropStyle,
   type OverlayStyle,
@@ -335,6 +339,74 @@ export function validateVoiceConfig(
   }));
 }
 
+export function validateBgmConfig(
+  input: unknown,
+  path = 'config.bgmConfig',
+): ValidationResult<BgmConfigContract> {
+  const c = new IssueCollector();
+  if (input === undefined || input === null) {
+    return c.result(() => ({ ...DEFAULT_BGM_CONFIG }));
+  }
+  if (!isRecord(input)) {
+    c.error(path, 'type', 'bgmConfig phải là một object hợp lệ.');
+    return c.result(() => ({ ...DEFAULT_BGM_CONFIG }));
+  }
+
+  const {
+    enabled = DEFAULT_BGM_CONFIG.enabled,
+    fileName = DEFAULT_BGM_CONFIG.fileName,
+    baseVolume = DEFAULT_BGM_CONFIG.baseVolume,
+    duckedVolume = DEFAULT_BGM_CONFIG.duckedVolume,
+    fadeOutSec = DEFAULT_BGM_CONFIG.fadeOutSec,
+  } = input;
+
+  if (typeof enabled !== 'boolean') {
+    c.error(`${path}.enabled`, 'type', 'bgmConfig.enabled phải là giá trị boolean.');
+  }
+  if (fileName !== null) {
+    checkText(c, `${path}.fileName`, fileName, LIMITS.maxFileNameLength, 'Tên file nhạc nền', true);
+  }
+  const baseOk = checkNumber(
+    c,
+    `${path}.baseVolume`,
+    baseVolume,
+    0,
+    1,
+    'Âm lượng nhạc nền (baseVolume)',
+  );
+  const duckOk = checkNumber(
+    c,
+    `${path}.duckedVolume`,
+    duckedVolume,
+    0,
+    1,
+    'Mức hạ nhạc nền khi có lời (duckedVolume)',
+  );
+  if (baseOk && duckOk && duckedVolume > baseVolume) {
+    c.warn(
+      `${path}.duckedVolume`,
+      'range',
+      'Mức hạ khi có lời (duckedVolume) lớn hơn âm lượng nền — hệ thống sẽ tự kẹp bằng baseVolume.',
+    );
+  }
+  checkNumber(
+    c,
+    `${path}.fadeOutSec`,
+    fadeOutSec,
+    0,
+    LIMITS.maxBgmFadeOutSec,
+    'Thời gian fade-out nhạc nền (giây)',
+  );
+
+  return c.result(() => ({
+    enabled: enabled as boolean,
+    fileName: fileName === null ? null : (fileName as string).trim(),
+    baseVolume: baseVolume as number,
+    duckedVolume: duckedVolume as number,
+    fadeOutSec: fadeOutSec as number,
+  }));
+}
+
 export function validateBatchConfigContract(
   input: unknown,
   source: Pick<SourceAssetContract, 'durationSec'> | null = null,
@@ -355,7 +427,10 @@ export function validateBatchConfigContract(
     segmentStrategy,
     seed,
     showSafeZoneOverlay = DEFAULT_BATCH_CONFIG.showSafeZoneOverlay,
+    colorGradePreset = DEFAULT_BATCH_CONFIG.colorGradePreset ?? 'auto-rotate',
+    enableSpeedRamp = DEFAULT_BATCH_CONFIG.enableSpeedRamp ?? true,
     voiceConfig,
+    bgmConfig,
   } = input;
 
   const countOk = checkInt(
@@ -388,9 +463,22 @@ export function validateBatchConfigContract(
   if (typeof showSafeZoneOverlay !== 'boolean') {
     c.error(`${path}.showSafeZoneOverlay`, 'type', 'showSafeZoneOverlay phải là giá trị boolean.');
   }
+  checkEnum(
+    c,
+    `${path}.colorGradePreset`,
+    colorGradePreset,
+    COLOR_GRADE_PRESETS,
+    'Tone màu Cinema',
+  );
+  if (typeof enableSpeedRamp !== 'boolean') {
+    c.error(`${path}.enableSpeedRamp`, 'type', 'enableSpeedRamp phải là giá trị boolean.');
+  }
 
   const voiceResult = validateVoiceConfig(voiceConfig, `${path}.voiceConfig`);
   c.merge(voiceResult.ok ? voiceResult.warnings : voiceResult.issues);
+
+  const bgmResult = validateBgmConfig(bgmConfig, `${path}.bgmConfig`);
+  c.merge(bgmResult.ok ? bgmResult.warnings : bgmResult.issues);
 
   if (source && durationOk) {
     if (countOk && strategyOk && segmentStrategy !== 'random-seeded') {
@@ -414,7 +502,10 @@ export function validateBatchConfigContract(
     segmentStrategy: segmentStrategy as BatchConfigContract['segmentStrategy'],
     seed: seed as number,
     showSafeZoneOverlay: showSafeZoneOverlay as boolean,
+    colorGradePreset: colorGradePreset as ColorGradePreset,
+    enableSpeedRamp: enableSpeedRamp as boolean,
     voiceConfig: (voiceResult as Extract<typeof voiceResult, { ok: true }>).value,
+    bgmConfig: (bgmResult as Extract<typeof bgmResult, { ok: true }>).value,
   }));
 }
 
@@ -852,7 +943,14 @@ function validateSceneShot(
     LIMITS.maxShotDurationSec,
     'Thời lượng cảnh',
   );
-  checkNumber(c, `${path}.playbackRate`, playbackRate, 0.5, 2, 'Tốc độ phát cảnh');
+  checkNumber(
+    c,
+    `${path}.playbackRate`,
+    playbackRate,
+    LIMITS.minShotPlaybackRate,
+    LIMITS.maxShotPlaybackRate,
+    'Tốc độ phát cảnh',
+  );
   checkEnum(c, `${path}.transitionIn`, transitionIn, SHOT_TRANSITIONS, 'Kiểu chuyển cảnh');
   checkEnum(c, `${path}.motionEffect`, motionEffect, SHOT_MOTION_EFFECTS, 'Hiệu ứng chuyển động');
   if (startOk && endOk && sourceEndSec <= sourceStartSec) {
@@ -890,7 +988,15 @@ function validateEditPlans(
       c.error(path, 'type', 'Kế hoạch dựng không khớp video tương ứng.');
       return;
     }
-    const { variationId, variationSignature, stylePreset, colorFilter, shots, captions } = value;
+    const {
+      variationId,
+      variationSignature,
+      stylePreset,
+      colorGradePreset,
+      colorFilter,
+      shots,
+      captions,
+    } = value;
     checkText(c, `${path}.variationId`, variationId, LIMITS.maxIdLength, 'variationId', true);
     checkText(
       c,
@@ -901,6 +1007,15 @@ function validateEditPlans(
       true,
     );
     checkEnum(c, `${path}.stylePreset`, stylePreset, EDIT_STYLE_PRESETS, 'Phong cách dựng');
+    if (colorGradePreset !== undefined) {
+      checkEnum(
+        c,
+        `${path}.colorGradePreset`,
+        colorGradePreset,
+        COLOR_GRADE_PRESETS.filter((preset) => preset !== 'auto-rotate'),
+        'Tone màu Cinema của biến thể',
+      );
+    }
 
     let normalizedFilter: VideoEditPlanContract['colorFilter'] = {
       contrast: 1,
@@ -1001,6 +1116,11 @@ function validateEditPlans(
       variationId: variationId as string,
       variationSignature: variationSignature as string,
       stylePreset: stylePreset as VideoEditPlanContract['stylePreset'],
+      ...(colorGradePreset !== undefined
+        ? {
+            colorGradePreset: colorGradePreset as Exclude<ColorGradePreset, 'auto-rotate'>,
+          }
+        : {}),
       colorFilter: normalizedFilter,
       shots: normalizedShots,
       captions: normalizedCaptions,

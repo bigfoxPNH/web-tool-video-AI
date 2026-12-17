@@ -19,6 +19,7 @@ import type {
   BatchRunSummary,
   QueueSnapshot,
   RenderJobContract,
+  SourceAnalysisContract,
   TimeSegment,
   ValidatedBatchManifest,
 } from '../domain/contracts';
@@ -113,6 +114,8 @@ export class BatchQueueEngine {
   private snapshot: QueueSnapshot = IDLE_SNAPSHOT;
   private manifest: ValidatedBatchManifest | null = null;
   private source: Blob | null = null;
+  private bgmSource: Blob | null = null;
+  private sourceAnalysis: SourceAnalysisContract | null = null;
   private controller: AbortController | null = null;
 
   constructor(adapter: VideoRenderAdapter, options: QueueEngineOptions = {}) {
@@ -150,7 +153,11 @@ export class BatchQueueEngine {
   // ── Lifecycle commands ─────────────────────────────────────────────────────
 
   /** Loads a validated manifest and plans `RenderJobContract[]`. Rejects unvalidated manifests. */
-  load(manifest: ValidatedBatchManifest, source: Blob): QueueSnapshot {
+  load(
+    manifest: ValidatedBatchManifest,
+    source: Blob,
+    options: { bgmSource?: Blob | null; sourceAnalysis?: SourceAnalysisContract | null } = {},
+  ): QueueSnapshot {
     assertValidatedManifest(manifest);
     if (this.isRunning) {
       throw new Error('Hàng đợi đang chạy — hãy huỷ trước khi nạp batch mới.');
@@ -161,6 +168,8 @@ export class BatchQueueEngine {
 
     this.manifest = manifest;
     this.source = source;
+    this.bgmSource = options.bgmSource ?? null;
+    this.sourceAnalysis = options.sourceAnalysis ?? null;
     this.outputs.clear();
 
     const segments = planSegments(manifest);
@@ -307,6 +316,8 @@ export class BatchQueueEngine {
     this.cancel();
     this.manifest = null;
     this.source = null;
+    this.bgmSource = null;
+    this.sourceAnalysis = null;
     this.outputs.clear();
     this.emit(IDLE_SNAPSHOT);
   }
@@ -346,6 +357,8 @@ export class BatchQueueEngine {
           segment: initialJob.segment,
           editPlan: manifest.editPlans?.[slot.slotIndex],
           source,
+          bgmSource: this.bgmSource,
+          sourceAnalysis: this.sourceAnalysis,
           signal,
           onProgress: (ratio, stageLabel) => {
             const clamped = Math.min(1, Math.max(0, ratio));

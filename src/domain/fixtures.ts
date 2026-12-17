@@ -10,6 +10,7 @@
  */
 import {
   CONTRACT_VERSION,
+  DEFAULT_BGM_CONFIG,
   DEFAULT_OVERLAY_STYLE,
   DEFAULT_VOICE_CONFIG,
   type BatchConfigContract,
@@ -50,7 +51,10 @@ export const FIXTURE_BATCH_CONFIG: Readonly<BatchConfigContract> = Object.freeze
   segmentStrategy: 'evenly-spaced',
   seed: 2026,
   showSafeZoneOverlay: true,
+  colorGradePreset: 'auto-rotate',
+  enableSpeedRamp: true,
   voiceConfig: Object.freeze({ ...DEFAULT_VOICE_CONFIG }),
+  bgmConfig: Object.freeze({ ...DEFAULT_BGM_CONFIG }),
 });
 
 /** 3. Golden `VideoScriptItem[]` (contiguous `slotIndex` 0..2, fits 6s clips cleanly). */
@@ -172,6 +176,9 @@ export function createFixtureManifest(
       voiceConfig: FIXTURE_BATCH_CONFIG.voiceConfig
         ? { ...FIXTURE_BATCH_CONFIG.voiceConfig }
         : { ...DEFAULT_VOICE_CONFIG },
+      bgmConfig: FIXTURE_BATCH_CONFIG.bgmConfig
+        ? { ...FIXTURE_BATCH_CONFIG.bgmConfig }
+        : { ...DEFAULT_BGM_CONFIG },
     },
     scripts: FIXTURE_VIDEO_SCRIPTS.map((slot) => ({ ...slot, overlay: { ...slot.overlay } })),
     ...overrides,

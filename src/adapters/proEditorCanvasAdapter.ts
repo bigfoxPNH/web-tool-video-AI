@@ -1,11 +1,21 @@
 import {
+  DEFAULT_BGM_CONFIG,
   DEFAULT_OVERLAY_STYLE,
   DEFAULT_VOICE_CONFIG,
+  LIMITS,
   type OverlayStyle,
   type PlannedCaptionContract,
   type SceneShotContract,
   type VideoEditPlanContract,
 } from '../domain/contracts';
+import {
+  buildBgmGainSchedule,
+  createMasteringAudioGraph,
+  decodeBgmBlob,
+  detectSpeechDuckingWindows,
+  resolveEffectiveBgmConfig,
+  type MasteringAudioGraphHandle,
+} from '../services/audioMasteringService';
 import {
   drawBottomKaraokeSubtitle,
   drawTextBlock,
@@ -97,7 +107,10 @@ function planForRequest(req: RenderRequest): VideoEditPlanContract {
         sourceStartSec: req.segment.startSec,
         sourceEndSec: Math.min(req.manifest.source.durationSec, req.segment.startSec + sourceSpan),
         durationSec,
-        playbackRate: Math.max(0.5, Math.min(2, sourceSpan / durationSec)),
+        playbackRate: Math.max(
+          LIMITS.minShotPlaybackRate,
+          Math.min(LIMITS.maxShotPlaybackRate, sourceSpan / durationSec),
+        ),
         transitionIn: 'crossfade',
         motionEffect: 'static-punch',
       },
@@ -238,7 +251,13 @@ export function drawPlannedCaption(
   });
 }
 
-function drawTransition(
+/**
+ * Draws a 0.35s cinema transition between shots (TASK-013):
+ * supports `crossfade`, `zoom-punch`, `slide-left`, `slide-up`, `flash-cut`,
+ * plus pro FX `whip-pan` (horizontal motion blur), `zoom-blur` (radial zoom blur),
+ * and `light-leak` (warm amber/gold light sweep).
+ */
+export function drawTransition(
   ctx: CanvasRenderingContext2D,
   previous: HTMLCanvasElement,
   transition: SceneShotContract['transitionIn'],
@@ -247,6 +266,9 @@ function drawTransition(
   height: number,
 ): void {
   const clamped = Math.min(1, Math.max(0, progress));
+  const eased =
+    clamped < 0.5 ? 4 * clamped * clamped * clamped : 1 - Math.pow(-2 * clamped + 2, 3) / 2;
+
   ctx.save();
   if (transition === 'crossfade') {
     ctx.globalAlpha = 1 - clamped;
@@ -265,6 +287,72 @@ function drawTransition(
     ctx.drawImage(previous, -width * clamped, 0, width, height);
   } else if (transition === 'slide-up') {
     ctx.drawImage(previous, 0, -height * clamped, width, height);
+  } else if (transition === 'whip-pan') {
+    const offset = -width * eased;
+    const blurPx = Math.round(Math.sin(clamped * Math.PI) * 14);
+    ctx.filter = blurPx > 0 ? `blur(${blurPx}px)` : 'none';
+    ctx.globalAlpha = Math.max(0, 1 - eased * 0.92);
+    ctx.drawImage(previous, offset, 0, width, height);
+    // Horizontal directional smear echo for high-speed whip pan feel.
+    ctx.globalAlpha = Math.sin(clamped * Math.PI) * 0.38;
+    ctx.drawImage(previous, offset - width * 0.08, 0, width, height);
+    ctx.drawImage(previous, offset + width * 0.06, 0, width, height);
+  } else if (transition === 'zoom-blur') {
+    const scale = 1 + eased * 0.42;
+    const blurPx = Math.round(Math.sin(clamped * Math.PI) * 16);
+    ctx.filter = blurPx > 0 ? `blur(${blurPx}px)` : 'none';
+    ctx.globalAlpha = Math.max(0, 1 - eased);
+    ctx.drawImage(
+      previous,
+      (width - width * scale) / 2,
+      (height - height * scale) / 2,
+      width * scale,
+      height * scale,
+    );
+    // Secondary outer radial halo for stronger zoom-blur depth.
+    const haloScale = 1 + eased * 0.56;
+    ctx.globalAlpha = Math.sin(clamped * Math.PI) * 0.28;
+    ctx.drawImage(
+      previous,
+      (width - width * haloScale) / 2,
+      (height - height * haloScale) / 2,
+      width * haloScale,
+      height * haloScale,
+    );
+  } else if (transition === 'light-leak') {
+    ctx.globalAlpha = Math.max(0, 1 - eased);
+    ctx.drawImage(previous, 0, 0, width, height);
+
+    const intensity = Math.sin(clamped * Math.PI);
+    const sweepX = width * (clamped * 1.4 - 0.2);
+    ctx.globalCompositeOperation = 'screen';
+    ctx.globalAlpha = Math.min(1, intensity * 0.92);
+    const leakGradient = ctx.createLinearGradient(
+      sweepX - width * 0.45,
+      0,
+      sweepX + width * 0.45,
+      height,
+    );
+    leakGradient.addColorStop(0, 'rgba(255, 110, 20, 0)');
+    leakGradient.addColorStop(0.35, 'rgba(255, 138, 32, 0.72)');
+    leakGradient.addColorStop(0.55, 'rgba(255, 214, 92, 0.95)');
+    leakGradient.addColorStop(0.75, 'rgba(255, 152, 48, 0.55)');
+    leakGradient.addColorStop(1, 'rgba(255, 110, 20, 0)');
+    ctx.fillStyle = leakGradient;
+    ctx.fillRect(0, 0, width, height);
+
+    const flare = ctx.createRadialGradient(
+      sweepX,
+      height * 0.35,
+      width * 0.04,
+      sweepX,
+      height * 0.35,
+      Math.max(width, height) * 0.55,
+    );
+    flare.addColorStop(0, 'rgba(255, 244, 196, 0.85)');
+    flare.addColorStop(1, 'rgba(255, 140, 24, 0)');
+    ctx.fillStyle = flare;
+    ctx.fillRect(0, 0, width, height);
   } else {
     ctx.fillStyle = `rgba(255,255,255,${Math.max(0, 1 - clamped * 4)})`;
     ctx.fillRect(0, 0, width, height);
@@ -280,16 +368,39 @@ function createFallbackResult(
 ): RenderResult {
   const durationSec = plan.shots.reduce((sum, shot) => sum + shot.durationSec, 0);
   const mimeType = req.manifest.config.outputFormat === 'mp4' ? 'video/mp4' : 'video/webm';
+  const bgmConfig = resolveEffectiveBgmConfig(req.manifest.config.bgmConfig ?? DEFAULT_BGM_CONFIG);
+  const voiceConfig = { ...DEFAULT_VOICE_CONFIG, ...req.manifest.config.voiceConfig };
+  const duckingWindows =
+    bgmConfig.enabled && req.bgmSource
+      ? detectSpeechDuckingWindows({
+          targetDurationSec: durationSec,
+          hasTtsVoice: voiceConfig.enabled,
+          captions: plan.captions,
+          shots: plan.shots,
+          sourceAnalysis: req.sourceAnalysis,
+        })
+      : [];
+  const bgmSchedule =
+    bgmConfig.enabled && req.bgmSource
+      ? buildBgmGainSchedule({
+          targetDurationSec: durationSec,
+          bgmConfig,
+          duckingWindows,
+        })
+      : [];
   const descriptor = JSON.stringify({
     fallback: true,
     adapter: PRO_EDITOR_CANVAS_ADAPTER_ID,
     jobId: req.jobId,
     variationId: plan.variationId,
     variationSignature: plan.variationSignature,
+    colorGradePreset: plan.colorGradePreset,
     shots: plan.shots,
     captions: plan.captions,
     durationSec,
     sourceBytes: req.source.size,
+    bgmEnabled: bgmConfig.enabled && Boolean(req.bgmSource),
+    bgmSchedule,
   });
   const header =
     mimeType === 'video/mp4'
@@ -429,7 +540,11 @@ export class ProEditorCanvasAdapter implements VideoRenderAdapter {
         }
       };
       let ttsBuffer: AudioBuffer | null = null;
+      let bgmBuffer: AudioBuffer | null = null;
+      let masteringGraph: MasteringAudioGraphHandle | null = null;
       const voiceConfig = { ...DEFAULT_VOICE_CONFIG, ...manifest.config.voiceConfig };
+      const bgmConfig = resolveEffectiveBgmConfig(manifest.config.bgmConfig ?? DEFAULT_BGM_CONFIG);
+
       if (voiceConfig.enabled && slot.contentText.trim()) {
         onProgress(0.08, 'Đang tổng hợp giọng đọc AI');
         const tts = await synthesizeSpeechWithTtsAdapter({
@@ -445,30 +560,57 @@ export class ProEditorCanvasAdapter implements VideoRenderAdapter {
           ttsBuffer = await audioContext.decodeAudioData(tts.audioData.slice(0));
         }
       }
-      if (typeof AudioContext !== 'undefined' && (voiceConfig.enabled || tracks.length > 0)) {
+
+      if (bgmConfig.enabled && req.bgmSource && typeof AudioContext !== 'undefined') {
+        onProgress(0.09, 'Đang giải mã nhạc nền & lập lịch Auto-Ducking');
+        audioContext ??= new AudioContext();
+        addAudioContextCleanup();
+        const decodedBgm = await decodeBgmBlob(req.bgmSource, audioContext);
+        bgmBuffer = decodedBgm.buffer;
+      }
+
+      if (
+        typeof AudioContext !== 'undefined' &&
+        (voiceConfig.enabled || Boolean(bgmBuffer) || tracks.length > 0)
+      ) {
         try {
           audioContext ??= new AudioContext();
           addAudioContextCleanup();
           const destination = audioContext.createMediaStreamDestination();
           const sourceAudio = audioContext.createMediaElementSource(video);
-          const sourceGain = audioContext.createGain();
-          sourceGain.gain.value = voiceConfig.enabled ? voiceConfig.sourceAudioVolume : 1;
-          sourceAudio.connect(sourceGain).connect(destination);
+          const duckingWindows = detectSpeechDuckingWindows({
+            targetDurationSec: durationSec,
+            hasTtsVoice: Boolean(ttsBuffer),
+            ttsDurationSec: ttsBuffer?.duration,
+            captions: plan.captions,
+            shots: plan.shots,
+            sourceAnalysis: req.sourceAnalysis,
+          });
+          masteringGraph = createMasteringAudioGraph({
+            audioContext,
+            destination,
+            targetDurationSec: durationSec,
+            bgmConfig,
+            bgmBuffer,
+            duckingWindows,
+            sourceAudioNode: sourceAudio,
+            sourceVolume: voiceConfig.enabled ? voiceConfig.sourceAudioVolume : 1,
+            ttsBuffer,
+            ttsPlaybackRate: voiceConfig.speechRate,
+          });
+          disposers.push(() => masteringGraph?.stop());
           tracks.push(...destination.stream.getAudioTracks());
           video.muted = false;
-          if (ttsBuffer) {
-            const voiceSource = audioContext.createBufferSource();
-            voiceSource.buffer = ttsBuffer;
-            voiceSource.playbackRate.value = voiceConfig.speechRate;
-            voiceSource.connect(destination);
-            voiceSource.start();
-          }
           await audioContext.resume();
+          masteringGraph.start(audioContext.currentTime);
         } catch (error) {
-          throw new RenderAdapterError('Không thể trộn âm thanh nguồn và giọng đọc TTS.', {
-            cause: error,
-            retryable: false,
-          });
+          throw new RenderAdapterError(
+            'Không thể trộn âm thanh nguồn, nhạc nền và giọng đọc TTS.',
+            {
+              cause: error,
+              retryable: false,
+            },
+          );
         }
       }
       const activeRecorder = new MediaRecorder(stream, {
@@ -486,8 +628,12 @@ export class ProEditorCanvasAdapter implements VideoRenderAdapter {
       for (let shotIndex = 0; shotIndex < plan.shots.length; shotIndex += 1) {
         throwIfAborted(signal);
         const shot = plan.shots[shotIndex]!;
+        const effectiveRate = Math.max(
+          LIMITS.minShotPlaybackRate,
+          Math.min(LIMITS.maxShotPlaybackRate, shot.playbackRate),
+        );
         await seekVideo(video, shot.sourceStartSec, signal, this.options.mediaTimeoutMs);
-        video.playbackRate = shot.playbackRate;
+        video.playbackRate = effectiveRate;
         await video.play();
         const shotStart = performance.now();
         await new Promise<void>((resolve, reject) => {
@@ -502,6 +648,13 @@ export class ProEditorCanvasAdapter implements VideoRenderAdapter {
               return;
             }
             const elapsed = Math.min(shot.durationSec, (now - shotStart) / 1000);
+            // Smoothly loop inside the shot's source bounds if speed-ramped playback finishes early.
+            if (
+              elapsed < shot.durationSec - 0.04 &&
+              video.currentTime >= shot.sourceEndSec - 0.03
+            ) {
+              video.currentTime = shot.sourceStartSec;
+            }
             drawShot(
               ctx,
               video,

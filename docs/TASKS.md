@@ -18,8 +18,8 @@ Lộ trình dự án được tổ chức theo cấu trúc **7 Core MVP + 2 Nân
 | TASK-010 | Core v2.0    | Core Pro Auto-Editor: planner độc bản, dựng đa cảnh & studio thống nhất                                   | `[DONE]`    |
 | TASK-011 | Phase v2.1–3 | Deep Source Video Analyzer (quét chuyển cảnh, độ nét, năng lượng chuyển động & đỉnh âm thanh từ suộc MP4) | `[DONE]`    |
 | TASK-012 | Phase v2.1–3 | Bottom-Locked CapCut Subtitle Engine (khóa phụ đề dưới cùng, tối đa 2 dòng, karaoke highlight & cách đáy) | `[DONE]`    |
-| TASK-013 | Phase v2.1–3 | Cinema Color Grading, Speed Ramp & Whip FX                                                                | `[PLANNED]` |
-| TASK-014 | Phase v2.1–3 | Nhạc nền (BGM) & Auto-Ducking Audio Mastering                                                             | `[PLANNED]` |
+| TASK-013 | Phase v2.1–3 | Cinema Color Grading, Speed Ramp & Whip FX                                                                | `[DONE]`    |
+| TASK-014 | Phase v2.1–3 | Nhạc nền (BGM) & Auto-Ducking Audio Mastering                                                             | `[DONE]`    |
 | TASK-015 | Phase v2.1–3 | Brand Kit Watermark, CTA End-Card & Visual Shot Timeline                                                  | `[PLANNED]` |
 | TASK-016 | Phase v2.1–3 | Production Turbo (Batch ZIP Export, Screen Wake Lock & WebCodecs)                                         | `[PLANNED]` |
 
@@ -250,15 +250,24 @@ Lộ trình dự án được tổ chức theo cấu trúc **7 Core MVP + 2 Nân
 
 ---
 
-### `[PLANNED]` TASK-013 — Cinema Color Grading, Speed Ramp & Whip FX
+### `[DONE]` TASK-013 — Cinema Color Grading, Speed Ramp & Whip FX
 
-- **Mục tiêu**: Bổ sung bộ preset LUT màu điện ảnh (`Teal & Orange`, `Warm Film`, `Clean Commercial`, `Moody Contrast`), đường cong speed-ramp mượt vào/ra giữa các shot và hiệu ứng chuyển cảnh Whip Pan / Zoom Blur chuyên nghiệp trên Canvas.
+- **Đầu vào**: `BatchConfigContract.colorGradePreset`, `enableSpeedRamp`, `SourceAnalysisContract` từ `TASK-011` và kế hoạch dựng `VideoEditPlanContract`.
+- **Đầu ra**:
+  - Mở rộng `BatchConfigContract` (`colorGradePreset`, `enableSpeedRamp`) và `SceneShotContract` (`playbackRate` trong `0.75–1.4`, 3 chuyển cảnh pro `whip-pan`, `zoom-blur`, `light-leak`) trong `src/domain/contracts.ts`, `validators.ts`, `fixtures.ts`, `docs/DATA-CONTRACT.md` (tương thích ngược bản nháp cũ).
+  - Nâng cấp `src/services/smartEditPlanner.ts`: gán tốc độ theo `roleTag` (`0.85x` cho `detail-closeup`, `1.2x`–`1.25x` cho `b-roll`, `1.0x` cho `hook-candidate`/`action-highlight`), xoay vòng 4 preset màu Cinema (`clean-bright`, `warm-luxury`, `viral-contrast`, `film-matte`) và 3 hiệu ứng chuyển cảnh mới giữa `N` video.
+  - Nâng cấp `src/adapters/proEditorCanvasAdapter.ts`: áp dụng `video.playbackRate` theo từng shot khớp đúng `targetDurationSec` và vẽ 3 chuyển cảnh `whip-pan` (motion blur ngang), `zoom-blur` (mờ phóng tỏa tâm), `light-leak` (vệt sáng cam/vàng ấm) trong `0.35s`.
+  - Bổ sung chọn `Tone màu Cinema` và công tắc `Speed Ramp tự động` trên `UnifiedStudioPage.tsx`.
 
 ---
 
-### `[PLANNED]` TASK-014 — Nhạc nền (BGM) & Auto-Ducking Audio Mastering
+### `[DONE]` TASK-014 — Nhạc nền (BGM) & Auto-Ducking Audio Mastering
 
-- **Mục tiêu**: Cho phép nạp nhạc nền `.mp3`/`.wav` cục bộ ngay trên trình duyệt, tự động căn vòng lặp theo thời lượng video và thực hiện Auto-Ducking (tự hạ âm lượng nhạc nền khi giọng đọc AI TTS hoặc tiếng gốc đang nói) qua Web Audio API.
+- **Đầu vào**: File nhạc nền cục bộ `.mp3`/`.wav`, `BatchConfigContract.bgmConfig` (`enabled`, `fileName`, `baseVolume`, `duckedVolume`, `fadeOutSec`), giọng đọc TTS (nếu có) và năng lượng âm thanh từ `SourceAnalysisContract`.
+- **Đầu ra**:
+  - Tạo pure/browser service `src/services/audioMasteringService.ts` (bị khóa cấm tầng UI import trực tiếp trong `eslint.config.js`): giải mã `.mp3`/`.wav` qua `AudioContext.decodeAudioData()` (có fallback an toàn trên Node/jsdom), tự động lặp mượt nhạc nền khi video dài hơn nhạc (`computeBgmLoopSegments`), lập lịch Auto-Ducking 0.25s + fade-out tuyến tính cuối video (`detectSpeechDuckingWindows`, `buildBgmGainSchedule`) và dựng mạch trộn `DynamicsCompressorNode` (`createMasteringAudioGraph`).
+  - Lưu tạm file nhạc nền trong bộ nhớ phiên/IndexedDB qua `storageService.ts` (không commit media lên Git), truyền xuống `BatchQueueEngine` → `ProEditorCanvasAdapter`, kèm giao diện kéo thả nhạc nền & chỉnh `Âm lượng nhạc nền`, `Mức hạ khi có lời (Ducking)`, `Fade-out cuối video` trên `UnifiedStudioPage.tsx`.
+  - Unit test đầy đủ trong `tests/services/audioMasteringService.test.ts` và mở rộng `tests/services/smartEditPlanner.test.ts`, `tests/adapters/proEditorCanvasAdapter.test.ts`.
 
 ---
 

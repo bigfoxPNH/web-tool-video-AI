@@ -11,9 +11,10 @@
 import type {
   AspectRatio,
   OutputFormat,
-  VideoEditPlanContract,
+  SourceAnalysisContract,
   TimeSegment,
   ValidatedBatchManifest,
+  VideoEditPlanContract,
   VideoScriptItem,
 } from '../domain/contracts';
 
@@ -25,6 +26,10 @@ export interface RenderRequest {
   editPlan?: Readonly<VideoEditPlanContract>;
   /** Raw source video bytes (`File` or `Blob`) — stays local in Phase 1. */
   source: Blob;
+  /** Optional local `.mp3`/`.wav` background music Blob shared across the batch (TASK-014). */
+  bgmSource?: Blob | null;
+  /** Optional source analysis result used for audio auto-ducking windows (TASK-014). */
+  sourceAnalysis?: SourceAnalysisContract | null;
   signal: AbortSignal;
   /** Progress callback with ratio in [0, 1]. */
   onProgress: (ratio: number, stageLabel?: string) => void;

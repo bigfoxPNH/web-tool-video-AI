@@ -5,13 +5,78 @@ import {
   SHOT_MOTION_EFFECTS,
   SHOT_TRANSITIONS,
   type AnalyzedSceneContract,
+  type AnalyzedSceneRoleTag,
+  type ColorGradePreset,
   type EditStylePreset,
   type PlannedCaptionContract,
   type SceneShotContract,
+  type ShotTransition,
   type SourceAnalysisContract,
   type VideoEditPlanContract,
   type VideoScriptItem,
 } from '../domain/contracts';
+
+export type ConcreteColorGradePreset = Exclude<ColorGradePreset, 'auto-rotate'>;
+
+export const CONCRETE_COLOR_GRADE_PRESETS: readonly ConcreteColorGradePreset[] = [
+  'clean-bright',
+  'warm-luxury',
+  'viral-contrast',
+  'film-matte',
+] as const;
+
+export const CINEMA_COLOR_GRADES: Readonly<
+  Record<ConcreteColorGradePreset, VideoEditPlanContract['colorFilter']>
+> = Object.freeze({
+  'clean-bright': { contrast: 1.06, saturate: 1.1, brightness: 1.08, sepia: 0, tone: 'neutral' },
+  'warm-luxury': { contrast: 1.12, saturate: 1.16, brightness: 1.02, sepia: 0.18, tone: 'warm' },
+  'viral-contrast': { contrast: 1.24, saturate: 1.34, brightness: 1.01, sepia: 0, tone: 'neutral' },
+  'film-matte': { contrast: 0.96, saturate: 0.88, brightness: 1.04, sepia: 0.14, tone: 'cool' },
+});
+
+const PRO_TRANSITION_CYCLE: readonly ShotTransition[] = [
+  'whip-pan',
+  'zoom-blur',
+  'light-leak',
+  'zoom-punch',
+  'crossfade',
+  'slide-left',
+  'slide-up',
+  'flash-cut',
+];
+
+/**
+ * Resolves the role-based Speed Ramp playback rate for a shot (TASK-013):
+ *  - `detail-closeup`   → `0.85x` slow-motion emphasis on product details
+ *  - `b-roll`           → `1.2x` / `1.25x` energetic transitional pacing
+ *  - `hook-candidate` / `action-highlight` → `1.0x` natural speaking/action pace
+ */
+export function resolveShotPlaybackRate(
+  roleTag: AnalyzedSceneRoleTag | null,
+  enableSpeedRamp: boolean,
+  shotIndex: number,
+): number {
+  if (!enableSpeedRamp || !roleTag) return 1;
+  const rate =
+    roleTag === 'detail-closeup'
+      ? 0.85
+      : roleTag === 'b-roll'
+        ? shotIndex % 2 === 0
+          ? 1.2
+          : 1.25
+        : 1;
+  return Math.max(LIMITS.minShotPlaybackRate, Math.min(LIMITS.maxShotPlaybackRate, rate));
+}
+
+export function resolveColorGradeForVariation(
+  preset: ColorGradePreset | undefined,
+  variationIndex: number,
+): ConcreteColorGradePreset {
+  if (!preset || preset === 'auto-rotate') {
+    return CONCRETE_COLOR_GRADE_PRESETS[variationIndex % CONCRETE_COLOR_GRADE_PRESETS.length]!;
+  }
+  return preset;
+}
 
 export interface AnalyzedScriptContent {
   hook: string;
@@ -155,7 +220,10 @@ function selectSourceRegion(
   return {
     startSec: round3(startSec),
     endSec: round3(startSec + sourceSpan),
-    playbackRate: round3(sourceSpan / outputDurationSec),
+    playbackRate: Math.max(
+      LIMITS.minShotPlaybackRate,
+      Math.min(LIMITS.maxShotPlaybackRate, round3(sourceSpan / outputDurationSec)),
+    ),
   };
 }
 
@@ -164,6 +232,7 @@ function createShots(
   sourceDurationSec: number,
   variationIndex: number,
   variationCount: number,
+  enableSpeedRamp: boolean,
   random: () => number,
 ): SceneShotContract[] {
   const shotCount = Math.max(1, Math.ceil(script.targetDurationSec / LIMITS.maxShotDurationSec));
@@ -192,29 +261,32 @@ function createShots(
       variationCount,
       random,
     );
+    const playbackRate = enableSpeedRamp
+      ? Math.max(
+          LIMITS.minShotPlaybackRate,
+          Math.min(LIMITS.maxShotPlaybackRate, source.playbackRate),
+        )
+      : 1;
+    const transitionPool =
+      SHOT_TRANSITIONS.length === PRO_TRANSITION_CYCLE.length
+        ? PRO_TRANSITION_CYCLE
+        : SHOT_TRANSITIONS;
     return {
       sourceStartSec: source.startSec,
       sourceEndSec: source.endSec,
       durationSec,
-      playbackRate: Math.max(0.5, Math.min(2, source.playbackRate)),
-      transitionIn: SHOT_TRANSITIONS[(variationIndex + index * 2) % SHOT_TRANSITIONS.length]!,
+      playbackRate,
+      transitionIn: transitionPool[(variationIndex + index * 2) % transitionPool.length]!,
       motionEffect: SHOT_MOTION_EFFECTS[(variationIndex * 3 + index) % SHOT_MOTION_EFFECTS.length]!,
     };
   });
 }
 
-const STYLE_FILTERS: ReadonlyArray<VideoEditPlanContract['colorFilter']> = [
-  { contrast: 1.12, saturate: 1.24, brightness: 1.02, sepia: 0, tone: 'neutral' },
-  { contrast: 1.06, saturate: 0.9, brightness: 1.04, sepia: 0.08, tone: 'cool' },
-  { contrast: 1.2, saturate: 1.35, brightness: 1, sepia: 0, tone: 'warm' },
-  { contrast: 1.02, saturate: 0.92, brightness: 1.03, sepia: 0, tone: 'neutral' },
-  { contrast: 1.08, saturate: 1.08, brightness: 1.04, sepia: 0.16, tone: 'warm' },
-];
-
 function selectSegmentFromScene(params: {
   scene: AnalyzedSceneContract;
   sourceDurationSec: number;
   outputDurationSec: number;
+  targetPlaybackRate: number;
   audioPeaks: readonly number[];
   staggerRatio: number;
   random: () => number;
@@ -224,19 +296,21 @@ function selectSegmentFromScene(params: {
     scene,
     sourceDurationSec,
     outputDurationSec,
+    targetPlaybackRate,
     audioPeaks,
     staggerRatio,
-    random,
     avoidStarts,
   } = params;
   const sceneStart = Math.max(0, Math.min(sourceDurationSec - 0.1, scene.startSec));
   const sceneEnd = Math.max(sceneStart + 0.1, Math.min(sourceDurationSec, scene.endSec));
   const availableSpan = Math.max(0.1, sceneEnd - sceneStart);
 
-  const desiredSpan = Math.max(
-    Math.min(availableSpan, outputDurationSec * 0.55),
-    Math.min(availableSpan, outputDurationSec * (0.82 + random() * 0.16)),
+  const clampedRate = Math.max(
+    LIMITS.minShotPlaybackRate,
+    Math.min(LIMITS.maxShotPlaybackRate, round3(targetPlaybackRate)),
   );
+  // Match required source span to outputDurationSec * playbackRate so speed-ramped shots stay in sync.
+  const desiredSpan = outputDurationSec * clampedRate;
   const sourceSpan = Math.max(0.1, Math.min(availableSpan, desiredSpan));
   const maxLocalOffset = Math.max(0, availableSpan - sourceSpan);
 
@@ -266,13 +340,11 @@ function selectSegmentFromScene(params: {
 
   startSec = Math.max(sceneStart, Math.min(sceneEnd - 0.08, startSec));
   const endSec = Math.min(sceneEnd, Math.max(startSec + 0.08, startSec + sourceSpan));
-  const actualSpan = Math.max(0.08, endSec - startSec);
-  const playbackRate = Math.max(0.5, Math.min(2, round3(actualSpan / outputDurationSec)));
 
   return {
     startSec: round3(startSec),
     endSec: round3(endSec),
-    playbackRate,
+    playbackRate: clampedRate,
   };
 }
 
@@ -284,6 +356,7 @@ function createAnalyzedShots(params: {
   audioPeaks: readonly number[];
   variationIndex: number;
   variationCount: number;
+  enableSpeedRamp: boolean;
   usedOpeningStarts: Set<number>;
   random: () => number;
 }): SceneShotContract[] {
@@ -295,6 +368,7 @@ function createAnalyzedShots(params: {
     audioPeaks,
     variationIndex,
     variationCount,
+    enableSpeedRamp,
     usedOpeningStarts,
     random,
   } = params;
@@ -325,10 +399,12 @@ function createAnalyzedShots(params: {
         : roundedShotDuration;
     const scene = orderedScenes[index % orderedScenes.length]!;
     const staggerRatio = index === 0 ? openingStagger : random();
+    const targetPlaybackRate = resolveShotPlaybackRate(scene.roleTag, enableSpeedRamp, index);
     const segment = selectSegmentFromScene({
       scene,
       sourceDurationSec,
       outputDurationSec: durationSec,
+      targetPlaybackRate,
       audioPeaks,
       staggerRatio,
       random,
@@ -342,7 +418,8 @@ function createAnalyzedShots(params: {
       sourceEndSec: segment.endSec,
       durationSec,
       playbackRate: segment.playbackRate,
-      transitionIn: SHOT_TRANSITIONS[(variationIndex + index * 2) % SHOT_TRANSITIONS.length]!,
+      transitionIn:
+        PRO_TRANSITION_CYCLE[(variationIndex + index * 2) % PRO_TRANSITION_CYCLE.length]!,
       motionEffect: SHOT_MOTION_EFFECTS[(variationIndex * 3 + index) % SHOT_MOTION_EFFECTS.length]!,
     };
   });
@@ -353,10 +430,13 @@ export function buildUniqueEditPlans(params: {
   scripts: readonly VideoScriptItem[];
   seed?: number;
   sourceAnalysis?: SourceAnalysisContract | null;
+  colorGradePreset?: ColorGradePreset;
+  enableSpeedRamp?: boolean;
 }): VideoEditPlanContract[] {
   const random = createRandom(params.seed ?? 42);
   const signatures = new Set<string>();
   const usedOpeningStarts = new Set<number>();
+  const enableSpeedRamp = params.enableSpeedRamp ?? true;
 
   const analyzedScenes = params.sourceAnalysis?.scenes ?? [];
   const hasAnalysis = analyzedScenes.length > 0;
@@ -376,6 +456,9 @@ export function buildUniqueEditPlans(params: {
   return params.scripts.map((script, variationIndex) => {
     const stylePreset: EditStylePreset =
       EDIT_STYLE_PRESETS[variationIndex % EDIT_STYLE_PRESETS.length]!;
+    const resolvedGrade = resolveColorGradeForVariation(params.colorGradePreset, variationIndex);
+    const colorFilter = { ...CINEMA_COLOR_GRADES[resolvedGrade] };
+
     const buildShotsForAttempt = (attemptIndex: number): SceneShotContract[] =>
       hasAnalysis
         ? createAnalyzedShots({
@@ -386,6 +469,7 @@ export function buildUniqueEditPlans(params: {
             audioPeaks,
             variationIndex: variationIndex + attemptIndex * params.scripts.length,
             variationCount: params.scripts.length,
+            enableSpeedRamp,
             usedOpeningStarts,
             random,
           })
@@ -394,6 +478,7 @@ export function buildUniqueEditPlans(params: {
             params.sourceDurationSec,
             variationIndex + attemptIndex * params.scripts.length,
             params.scripts.length,
+            enableSpeedRamp,
             random,
           );
 
@@ -405,7 +490,8 @@ export function buildUniqueEditPlans(params: {
         opening: shots[0]?.sourceStartSec,
         shots,
         stylePreset,
-        filter: STYLE_FILTERS[variationIndex % STYLE_FILTERS.length],
+        colorGradePreset: resolvedGrade,
+        filter: colorFilter,
       });
       variationSignature = hashSignature(candidate);
       if (!signatures.has(variationSignature)) break;
@@ -417,7 +503,8 @@ export function buildUniqueEditPlans(params: {
       variationId: `variation-${variationIndex + 1}-${variationSignature}`,
       variationSignature,
       stylePreset,
-      colorFilter: { ...STYLE_FILTERS[variationIndex % STYLE_FILTERS.length]! },
+      colorGradePreset: resolvedGrade,
+      colorFilter,
       shots,
       captions: makeCaptions(script, script.targetDurationSec, variationIndex),
     };

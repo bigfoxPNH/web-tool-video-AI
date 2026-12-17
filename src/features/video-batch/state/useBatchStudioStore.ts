@@ -39,6 +39,7 @@ import {
 import {
   CONTRACT_VERSION,
   DEFAULT_BATCH_CONFIG,
+  DEFAULT_BGM_CONFIG,
   DEFAULT_OVERLAY_STYLE,
   DEFAULT_VOICE_CONFIG,
   LIMITS,
@@ -46,6 +47,7 @@ import {
   type BatchConfigContract,
   type BatchManifestContract,
   type BatchRunSummary,
+  type BgmConfigContract,
   type ExportHistoryEntry,
   type OverlayStyle,
   type QueueSnapshot,
@@ -72,6 +74,7 @@ import {
   validateSourceAssetContract,
   validateVideoScriptList,
 } from '../../../domain/validators';
+import { isSupportedBgmFile } from '../../../services/audioMasteringService';
 import { BatchQueueEngine } from '../../../services/batchQueueEngine';
 import { captureThumbnail, inspectSourceFile } from '../../../services/mediaInspector';
 import { buildUniqueEditPlans } from '../../../services/smartEditPlanner';
@@ -145,9 +148,17 @@ export interface AiGeneratorState {
   error: string | null;
 }
 
+export interface BgmAssetState {
+  blob: Blob | null;
+  fileName: string | null;
+  sizeBytes: number;
+  error: string | null;
+}
+
 export interface BatchStudioState {
   step: StudioStep;
   source: SourceState;
+  bgm: BgmAssetState;
   config: BatchConfigContract;
   scripts: VideoScriptItem[];
   validation: ValidationState;
@@ -291,8 +302,12 @@ function createInitialState(restoreDraft: boolean): BatchStudioState {
   const draft = restoreDraft ? storage.loadDraft() : null;
   const rawConfig: BatchConfigContract = draft?.config ?? { ...DEFAULT_BATCH_CONFIG };
   const config: BatchConfigContract = {
+    ...DEFAULT_BATCH_CONFIG,
     ...rawConfig,
+    colorGradePreset: rawConfig.colorGradePreset ?? DEFAULT_BATCH_CONFIG.colorGradePreset,
+    enableSpeedRamp: rawConfig.enableSpeedRamp ?? DEFAULT_BATCH_CONFIG.enableSpeedRamp,
     voiceConfig: { ...DEFAULT_VOICE_CONFIG, ...rawConfig.voiceConfig },
+    bgmConfig: { ...DEFAULT_BGM_CONFIG, ...rawConfig.bgmConfig },
   };
   const scripts = resizeScripts(draft ? cloneScripts(draft.scripts) : [], config.videoCount);
   const source = emptySource(draft?.sourceAsset ?? null);
@@ -300,6 +315,12 @@ function createInitialState(restoreDraft: boolean): BatchStudioState {
   return {
     step: 'source',
     source,
+    bgm: {
+      blob: null,
+      fileName: config.bgmConfig?.fileName ?? null,
+      sizeBytes: 0,
+      error: null,
+    },
     config,
     scripts,
     validation: computeValidation(source, config, scripts),
@@ -382,6 +403,21 @@ if (typeof window !== 'undefined') {
   window.addEventListener('beforeunload', (event) => {
     if (engine.isRunning) event.preventDefault();
   });
+
+  void storage
+    .getBgmBlob()
+    .then((stored) => {
+      if (!stored) return;
+      setState({
+        bgm: {
+          blob: stored.blob,
+          fileName: stored.fileName,
+          sizeBytes: stored.blob.size,
+          error: null,
+        },
+      });
+    })
+    .catch(() => undefined);
 }
 
 // ─── Persistence & Queue Runners ──────────────────────────────────────────────
@@ -402,6 +438,7 @@ async function persistRun(
     config: {
       ...manifest.config,
       voiceConfig: manifest.config.voiceConfig ? { ...manifest.config.voiceConfig } : undefined,
+      bgmConfig: manifest.config.bgmConfig ? { ...manifest.config.bgmConfig } : undefined,
     },
     summary: {
       status: summary.status,
@@ -641,6 +678,9 @@ export const batchStudioActions = {
       voiceConfig: patch.voiceConfig
         ? { ...DEFAULT_VOICE_CONFIG, ...state.config.voiceConfig, ...patch.voiceConfig }
         : { ...DEFAULT_VOICE_CONFIG, ...state.config.voiceConfig },
+      bgmConfig: patch.bgmConfig
+        ? { ...DEFAULT_BGM_CONFIG, ...state.config.bgmConfig, ...patch.bgmConfig }
+        : { ...DEFAULT_BGM_CONFIG, ...state.config.bgmConfig },
     };
     commitInputs({ config, scripts: resizeScripts(state.scripts, config.videoCount) });
   },
@@ -652,6 +692,47 @@ export const batchStudioActions = {
       ...patch,
     };
     commitInputs({ config: { ...state.config, voiceConfig } });
+  },
+
+  updateBgmConfig(patch: Partial<BgmConfigContract>): void {
+    const bgmConfig: BgmConfigContract = {
+      ...DEFAULT_BGM_CONFIG,
+      ...state.config.bgmConfig,
+      ...patch,
+    };
+    commitInputs({ config: { ...state.config, bgmConfig } });
+  },
+
+  async loadBgmFile(file: File): Promise<ActionResult> {
+    if (!isSupportedBgmFile({ name: file.name, type: file.type })) {
+      const msg = 'Chỉ hỗ trợ file nhạc nền định dạng .mp3 hoặc .wav.';
+      setState({ bgm: { ...state.bgm, error: msg } });
+      return { ok: false, message: msg };
+    }
+    if (file.size === 0) {
+      const msg = 'File nhạc nền đang bị rỗng.';
+      setState({ bgm: { ...state.bgm, error: msg } });
+      return { ok: false, message: msg };
+    }
+    await storage.saveBgmBlob(file, file.name);
+    setState({
+      bgm: {
+        blob: file,
+        fileName: file.name,
+        sizeBytes: file.size,
+        error: null,
+      },
+    });
+    batchStudioActions.updateBgmConfig({ enabled: true, fileName: file.name });
+    return { ok: true, message: `Đã nạp nhạc nền "${file.name}".` };
+  },
+
+  async clearBgmFile(): Promise<void> {
+    await storage.clearBgmBlob();
+    setState({
+      bgm: { blob: null, fileName: null, sizeBytes: 0, error: null },
+    });
+    batchStudioActions.updateBgmConfig({ enabled: false, fileName: null });
   },
 
   updateScript(slotIndex: number, patch: VideoScriptPatch): void {
@@ -675,6 +756,8 @@ export const batchStudioActions = {
       scripts: state.scripts,
       seed: state.config.seed,
       sourceAnalysis: state.source.analysis,
+      colorGradePreset: state.config.colorGradePreset,
+      enableSpeedRamp: state.config.enableSpeedRamp,
     });
   },
 
@@ -939,6 +1022,8 @@ export const batchStudioActions = {
       scripts,
       seed: state.config.seed,
       sourceAnalysis: state.source.analysis,
+      colorGradePreset: state.config.colorGradePreset,
+      enableSpeedRamp: state.config.enableSpeedRamp,
     });
     const raw: BatchManifestContract = {
       contractVersion: CONTRACT_VERSION,
@@ -968,7 +1053,10 @@ export const batchStudioActions = {
       };
     }
     try {
-      engine.load(prepared.value, state.source.file);
+      engine.load(prepared.value, state.source.file, {
+        bgmSource: state.bgm.blob,
+        sourceAnalysis: state.source.analysis,
+      });
       setState({ step: 'run' });
       return await executeQueue(prepared.value);
     } catch (err) {

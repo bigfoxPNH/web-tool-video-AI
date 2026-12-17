@@ -61,12 +61,24 @@ export const EDIT_STYLE_PRESETS = [
 ] as const;
 export type EditStylePreset = (typeof EDIT_STYLE_PRESETS)[number];
 
+export const COLOR_GRADE_PRESETS = [
+  'clean-bright',
+  'warm-luxury',
+  'viral-contrast',
+  'film-matte',
+  'auto-rotate',
+] as const;
+export type ColorGradePreset = (typeof COLOR_GRADE_PRESETS)[number];
+
 export const SHOT_TRANSITIONS = [
   'crossfade',
   'zoom-punch',
   'slide-left',
   'slide-up',
   'flash-cut',
+  'whip-pan',
+  'zoom-blur',
+  'light-leak',
 ] as const;
 export type ShotTransition = (typeof SHOT_TRANSITIONS)[number];
 
@@ -111,6 +123,8 @@ export const LIMITS = {
   maxBodyLength: 2000,
   minShotDurationSec: 2,
   maxShotDurationSec: 4.5,
+  minShotPlaybackRate: 0.75,
+  maxShotPlaybackRate: 1.4,
   minFontScale: 0.5,
   maxFontScale: 2,
   minBottomMarginPct: 4,
@@ -119,6 +133,7 @@ export const LIMITS = {
   maxTtsModelLength: 80,
   minSpeechRate: 0.5,
   maxSpeechRate: 2,
+  maxBgmFadeOutSec: 10,
 } as const;
 
 // ─── 1. SourceAssetContract ───────────────────────────────────────────────────
@@ -187,6 +202,19 @@ export interface VoiceConfigContract {
   syncDurationToVoice: boolean;
 }
 
+/** Optional background music (BGM) & auto-ducking mastering configuration (TASK-014). */
+export interface BgmConfigContract {
+  enabled: boolean;
+  /** Display name of the local `.mp3`/`.wav` BGM track stored in session/IndexedDB. */
+  fileName: string | null;
+  /** Normal BGM volume in `[0, 1]` (default `0.35`). */
+  baseVolume: number;
+  /** Ducked BGM volume during speech / high source audio energy in `[0, 1]` (default `0.12`). */
+  duckedVolume: number;
+  /** Smooth fade-out duration at the end of the clip, in seconds (default `1.5`). */
+  fadeOutSec: number;
+}
+
 /** Global production configuration for one batch run. */
 export interface BatchConfigContract {
   /** Number of output videos to produce. */
@@ -201,8 +229,14 @@ export interface BatchConfigContract {
   seed: number;
   /** Preview-only toggle for the 9:16 Safe-Zone grid (15% top, 25% bottom, 15% right). */
   showSafeZoneOverlay: boolean;
+  /** Cinema color grading preset (TASK-013). Omitted in legacy drafts → `'auto-rotate'`. */
+  colorGradePreset?: ColorGradePreset;
+  /** Enables automatic role-based speed ramping per shot (TASK-013, default `true`). */
+  enableSpeedRamp?: boolean;
   /** Optional AI voiceover (TTS) configuration. Omitted in legacy drafts → defaults apply. */
   voiceConfig?: VoiceConfigContract;
+  /** Optional background music & auto-ducking mastering config (TASK-014). */
+  bgmConfig?: BgmConfigContract;
 }
 
 // ─── 3. VideoScriptItem ───────────────────────────────────────────────────────
@@ -268,6 +302,8 @@ export interface VideoEditPlanContract {
   variationId: string;
   variationSignature: string;
   stylePreset: EditStylePreset;
+  /** Resolved concrete cinema color grade applied to this variation (TASK-013). */
+  colorGradePreset?: Exclude<ColorGradePreset, 'auto-rotate'>;
   colorFilter: {
     contrast: number;
     saturate: number;
@@ -431,6 +467,14 @@ export const DEFAULT_VOICE_CONFIG: Readonly<VoiceConfigContract> = Object.freeze
   syncDurationToVoice: true,
 });
 
+export const DEFAULT_BGM_CONFIG: Readonly<BgmConfigContract> = Object.freeze({
+  enabled: false,
+  fileName: null,
+  baseVolume: 0.35,
+  duckedVolume: 0.12,
+  fadeOutSec: 1.5,
+});
+
 export const DEFAULT_BATCH_CONFIG: Readonly<BatchConfigContract> = Object.freeze({
   videoCount: 3,
   clipDurationSec: 6,
@@ -440,7 +484,10 @@ export const DEFAULT_BATCH_CONFIG: Readonly<BatchConfigContract> = Object.freeze
   segmentStrategy: 'evenly-spaced',
   seed: 42,
   showSafeZoneOverlay: false,
+  colorGradePreset: 'auto-rotate',
+  enableSpeedRamp: true,
   voiceConfig: DEFAULT_VOICE_CONFIG,
+  bgmConfig: DEFAULT_BGM_CONFIG,
 });
 
 export function createEmptyVideoScriptItem(slotIndex: number): VideoScriptItem {

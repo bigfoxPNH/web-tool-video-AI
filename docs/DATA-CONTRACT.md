@@ -8,25 +8,29 @@ Tài liệu này mô tả chính xác 4 hợp đồng dữ liệu cốt lõi và
 
 ## 1. Giới hạn hệ thống (`LIMITS`)
 
-| Tham số                         | Giá trị                            | Ý nghĩa                                                  |
-| ------------------------------- | ---------------------------------- | -------------------------------------------------------- |
-| `videoCount`                    | `1` – `50` (số nguyên)             | Số video đầu ra trong 01 batch                           |
-| `clipDurationSec`               | `3` – `180` giây                   | Giá trị mặc định/migration cho thời lượng riêng          |
-| `targetDurationSec`             | `3` – `180` giây                   | Thời lượng riêng của từng video                          |
-| `source.durationSec`            | `3` – `7200` giây (tối đa 2 giờ)   | Thời lượng video suộc gốc                                |
-| `source.sizeBytes`              | `1 B` – `4 GiB`                    | Dung lượng file video suộc gốc                           |
-| `source.width` / `height`       | `144 px` – `16384 px`              | Độ phân giải video nguồn                                 |
-| `title.length`                  | Bắt buộc, tối đa `80` ký tự        | Tiêu đề nhận diện slot/file xuất                         |
-| `hook.length`                   | Tối đa `90` ký tự                  | Câu hook mở đầu                                          |
-| `body.length`                   | Tối đa `2000` ký tự                | Lời thoại / kịch bản chi tiết                            |
-| `caption.length`                | Tối đa `220` ký tự                 | Chú thích / CTA hiển thị xuyên suốt                      |
-| `overlay.fontScale`             | `0.5` – `2.0`                      | Hệ số kích thước chữ overlay                             |
-| `overlay.bottomMarginPct`       | `4` – `28` (%)                     | Khoảng cách từ đáy khung hình lên phụ đề (mặc định `8%`) |
-| `overlay.backgroundOpacity`     | `0` – `1`                          | Độ mờ khung nền chữ                                      |
-| `config.seed`                   | `0` – `2147483647` (số nguyên)     | Hạt giống cho chiến lược `random-seeded`                 |
-| `voiceConfig.ttsModel`          | Bắt buộc khi có, tối đa `80` ký tự | Tên model TTS (mặc định `'tts-1'`)                       |
-| `voiceConfig.speechRate`        | `0.5` – `2.0`                      | Tốc độ đọc giọng AI (UI: `0.85x`–`1.3x`)                 |
-| `voiceConfig.sourceAudioVolume` | `0` – `1`                          | Tỷ lệ âm lượng tiếng gốc video (`0.15`)                  |
+| Tham số                         | Giá trị                            | Ý nghĩa                                                   |
+| ------------------------------- | ---------------------------------- | --------------------------------------------------------- |
+| `videoCount`                    | `1` – `50` (số nguyên)             | Số video đầu ra trong 01 batch                            |
+| `clipDurationSec`               | `3` – `180` giây                   | Giá trị mặc định/migration cho thời lượng riêng           |
+| `targetDurationSec`             | `3` – `180` giây                   | Thời lượng riêng của từng video                           |
+| `source.durationSec`            | `3` – `7200` giây (tối đa 2 giờ)   | Thời lượng video suộc gốc                                 |
+| `source.sizeBytes`              | `1 B` – `4 GiB`                    | Dung lượng file video suộc gốc                            |
+| `source.width` / `height`       | `144 px` – `16384 px`              | Độ phân giải video nguồn                                  |
+| `title.length`                  | Bắt buộc, tối đa `80` ký tự        | Tiêu đề nhận diện slot/file xuất                          |
+| `hook.length`                   | Tối đa `90` ký tự                  | Câu hook mở đầu                                           |
+| `body.length`                   | Tối đa `2000` ký tự                | Lời thoại / kịch bản chi tiết                             |
+| `caption.length`                | Tối đa `220` ký tự                 | Chú thích / CTA hiển thị xuyên suốt                       |
+| `overlay.fontScale`             | `0.5` – `2.0`                      | Hệ số kích thước chữ overlay                              |
+| `overlay.bottomMarginPct`       | `4` – `28` (%)                     | Khoảng cách từ đáy khung hình lên phụ đề (mặc định `8%`)  |
+| `overlay.backgroundOpacity`     | `0` – `1`                          | Độ mờ khung nền chữ                                       |
+| `config.seed`                   | `0` – `2147483647` (số nguyên)     | Hạt giống cho chiến lược `random-seeded`                  |
+| `voiceConfig.ttsModel`          | Bắt buộc khi có, tối đa `80` ký tự | Tên model TTS (mặc định `'tts-1'`)                        |
+| `voiceConfig.speechRate`        | `0.5` – `2.0`                      | Tốc độ đọc giọng AI (UI: `0.85x`–`1.3x`)                  |
+| `voiceConfig.sourceAudioVolume` | `0` – `1`                          | Tỷ lệ âm lượng tiếng gốc video (`0.15`)                   |
+| `shot.playbackRate`             | `0.75` – `1.4`                     | Tốc độ phát Speed Ramp của từng shot (TASK-013)           |
+| `bgmConfig.baseVolume`          | `0` – `1`                          | Âm lượng nhạc nền mặc định (`0.35`)                       |
+| `bgmConfig.duckedVolume`        | `0` – `1`                          | Mức hạ âm lượng nhạc nền khi có lời (`0.12`)              |
+| `bgmConfig.fadeOutSec`          | `0` – `10` giây                    | Thời lượng giảm âm tuyến tính cuối video (mặc định `1.5`) |
 
 ---
 
@@ -73,17 +77,20 @@ Hàm kiểm định: `validateSourceAnalysisContract(input, path?)`.
 
 ### 2.2. `BatchConfigContract` — Cấu hình lô sản xuất
 
-| Trường                | Kiểu                  | Ràng buộc bắt buộc                                                                                         |
-| --------------------- | --------------------- | ---------------------------------------------------------------------------------------------------------- |
-| `videoCount`          | `number`              | Số nguyên trong `[1, 50]`                                                                                  |
-| `clipDurationSec`     | `number`              | Số hữu hạn trong `[3, 180]`; mặc định cho slot cũ, không giới hạn bởi thời lượng nguồn                     |
-| `outputFormat`        | `OutputFormat`        | `'webm' \| 'mp4'`                                                                                          |
-| `aspectRatio`         | `AspectRatio`         | `'9:16' \| '16:9' \| '1:1'`                                                                                |
-| `fps`                 | `FrameRate`           | `24 \| 30`                                                                                                 |
-| `segmentStrategy`     | `SegmentStrategy`     | `'sequential' \| 'evenly-spaced' \| 'random-seeded'`                                                       |
-| `seed`                | `number`              | Số nguyên trong `[0, 2147483647]`                                                                          |
-| `showSafeZoneOverlay` | `boolean`             | Bật/tắt lưới Safe-Zone 9:16 trên màn hình xem trước (15% trên, 25% dưới, 15% phải)                         |
-| `voiceConfig?`        | `VoiceConfigContract` | Tuỳ chọn (tương thích ngược với bản nháp cũ chưa có trường này): cấu hình giọng đọc AI TTS & trộn âm thanh |
+| Trường                | Kiểu                  | Ràng buộc bắt buộc                                                                                                          |
+| --------------------- | --------------------- | --------------------------------------------------------------------------------------------------------------------------- |
+| `videoCount`          | `number`              | Số nguyên trong `[1, 50]`                                                                                                   |
+| `clipDurationSec`     | `number`              | Số hữu hạn trong `[3, 180]`; mặc định cho slot cũ, không giới hạn bởi thời lượng nguồn                                      |
+| `outputFormat`        | `OutputFormat`        | `'webm' \| 'mp4'`                                                                                                           |
+| `aspectRatio`         | `AspectRatio`         | `'9:16' \| '16:9' \| '1:1'`                                                                                                 |
+| `fps`                 | `FrameRate`           | `24 \| 30`                                                                                                                  |
+| `segmentStrategy`     | `SegmentStrategy`     | `'sequential' \| 'evenly-spaced' \| 'random-seeded'`                                                                        |
+| `seed`                | `number`              | Số nguyên trong `[0, 2147483647]`                                                                                           |
+| `showSafeZoneOverlay` | `boolean`             | Bật/tắt lưới Safe-Zone 9:16 trên màn hình xem trước (15% trên, 25% dưới, 15% phải)                                          |
+| `colorGradePreset?`   | `ColorGradePreset`    | Tuỳ chọn (mặc định `'auto-rotate'`): `'clean-bright' \| 'warm-luxury' \| 'viral-contrast' \| 'film-matte' \| 'auto-rotate'` |
+| `enableSpeedRamp?`    | `boolean`             | Tuỳ chọn (mặc định `true`): bật/tắt tự động chỉnh tốc độ theo `roleTag` của cảnh                                            |
+| `voiceConfig?`        | `VoiceConfigContract` | Tuỳ chọn (tương thích ngược với bản nháp cũ chưa có trường này): cấu hình giọng đọc AI TTS & trộn âm thanh                  |
+| `bgmConfig?`          | `BgmConfigContract`   | Tuỳ chọn (tương thích ngược): cấu hình nhạc nền `.mp3`/`.wav` & Auto-Ducking Audio Mastering (TASK-014)                     |
 
 **Chi tiết `VoiceConfigContract` (tuỳ chọn trong `BatchConfigContract`)**:
 
@@ -95,6 +102,16 @@ Hàm kiểm định: `validateSourceAnalysisContract(input, path?)`.
 | `speechRate`          | `number`   | `1.05`    | Số hữu hạn trong `[0.5, 2.0]` (UI cho chọn nhanh `0.85x` – `1.3x`)          |
 | `sourceAudioVolume`   | `number`   | `0.15`    | Số hữu hạn trong `[0, 1]` (mức âm lượng tiếng gốc video khi trộn audio)     |
 | `syncDurationToVoice` | `boolean`  | `true`    | Tự căn thời lượng clip theo `audioDurationSec` (kẹp ≤ `source.durationSec`) |
+
+**Chi tiết `BgmConfigContract` (tuỳ chọn trong `BatchConfigContract` — TASK-014)**:
+
+| Trường         | Kiểu             | Mặc định | Ràng buộc bắt buộc                                                       |
+| -------------- | ---------------- | -------- | ------------------------------------------------------------------------ |
+| `enabled`      | `boolean`        | `false`  | Bật/tắt trộn nhạc nền cục bộ                                             |
+| `fileName`     | `string \| null` | `null`   | Tên hiển thị file `.mp3`/`.wav` đang nạp trong phiên/IndexedDB           |
+| `baseVolume`   | `number`         | `0.35`   | Âm lượng nền bình thường trong `[0, 1]`                                  |
+| `duckedVolume` | `number`         | `0.12`   | Âm lượng hạ mượt (0.25s) khi có giọng đọc TTS hoặc biên độ tiếng gốc cao |
+| `fadeOutSec`   | `number`         | `1.5`    | Thời gian `linearRampToValueAtTime(0)` cuối video trong `[0, 10]` giây   |
 
 **Cảnh báo (`warning`, không chặn chạy)**:
 
@@ -133,7 +150,7 @@ Mỗi script có một kế hoạch dựng độc lập, được tạo bởi `s
 - `variationId` và `variationSignature` nhận diện tổ hợp cảnh/hiệu ứng tất định, duy nhất trong batch.
 - `stylePreset`: `dynamic-fast`, `cinematic-smooth`, `viral-punch`, `clean-minimal` hoặc `warm-story`.
 - `colorFilter`: hệ số `contrast`, `saturate`, `brightness`, `sepia` và `tone` (`warm`, `cool`, `neutral`).
-- `shots`: các cảnh 2–4.5 giây đầu ra; mỗi cảnh khai báo mốc MP4 nguồn, tốc độ phát, `transitionIn` và `motionEffect`. Tổng `durationSec` phải bằng `VideoScriptItem.targetDurationSec` (sai số tối đa 0.001 giây). Có thể lặp/đổi tốc độ cảnh nguồn hợp lệ khi đầu ra dài hơn nguồn.
+- `shots`: các cảnh 2–4.5 giây đầu ra; mỗi cảnh khai báo mốc MP4 nguồn, tốc độ phát Speed Ramp (`playbackRate` trong `0.75–1.4`), `transitionIn` (gồm `crossfade`, `zoom-punch`, `slide-left`, `slide-up`, `flash-cut`, `whip-pan`, `zoom-blur`, `light-leak`) và `motionEffect`. Tổng `durationSec` phải bằng `VideoScriptItem.targetDurationSec` (sai số tối đa 0.001 giây). Có thể lặp/đổi tốc độ cảnh nguồn hợp lệ khi đầu ra dài hơn nguồn.
 - `captions`: câu Hook/Thân bài/CTA có khoảng thời gian trong clip và kiểu nền chữ.
 
 Manifest v2 được tạo trong state store với `editPlans` đầy đủ; validator kiểm tra số lượng, mốc nguồn, enum, thời lượng từng cảnh và tổng thời lượng. Hợp đồng manifest cũ không có `editPlans` vẫn được parser chấp nhận, nhưng queue sản xuất mới luôn tạo kế hoạch trước khi nạp.

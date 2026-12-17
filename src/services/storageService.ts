@@ -18,6 +18,8 @@ const MAX_HISTORY_ENTRIES = 50;
 const DB_NAME = 'ai-video-batch-studio';
 const DB_VERSION = 1;
 const STORE_OUTPUTS = 'outputs';
+const SESSION_BGM_KEY = '__session_bgm__';
+const SESSION_BGM_HISTORY_ID = '__session_assets__';
 
 interface StoredOutputRecord {
   jobId: string;
@@ -40,6 +42,9 @@ export interface StorageService {
   getOutputBlob(jobId: string): Promise<Blob | null>;
   deleteHistory(historyId: string): Promise<void>;
   clearHistory(): Promise<void>;
+  saveBgmBlob(blob: Blob, fileName: string): Promise<void>;
+  getBgmBlob(): Promise<{ blob: Blob; fileName: string } | null>;
+  clearBgmBlob(): Promise<void>;
   estimate(): Promise<StorageEstimate | null>;
 }
 
@@ -260,13 +265,70 @@ export function createStorageService(deps: StorageDeps = {}): StorageService {
     async clearHistory() {
       if (local) local.removeItem(HISTORY_STORAGE_KEY);
       memoryHistoryJson = null;
-      memoryOutputs.clear();
+      for (const [key] of memoryOutputs) {
+        if (key !== SESSION_BGM_KEY) memoryOutputs.delete(key);
+      }
 
       const conn = getOutputsDb();
       if (!conn) return;
       try {
+        const db = await conn;
+        const bgmRecord = (await awaitRequest(
+          db.transaction(STORE_OUTPUTS).objectStore(STORE_OUTPUTS).get(SESSION_BGM_KEY),
+        )) as StoredOutputRecord | undefined;
+        const tx = db.transaction(STORE_OUTPUTS, 'readwrite');
+        const store = tx.objectStore(STORE_OUTPUTS);
+        store.clear();
+        if (bgmRecord) store.put(bgmRecord);
+        await awaitTransaction(tx);
+      } catch {
+        /* ignore cleanup failure */
+      }
+    },
+
+    async saveBgmBlob(blob, fileName) {
+      const record: StoredOutputRecord = {
+        jobId: SESSION_BGM_KEY,
+        historyId: SESSION_BGM_HISTORY_ID,
+        fileName,
+        blob,
+      };
+      memoryOutputs.set(SESSION_BGM_KEY, record);
+      const conn = getOutputsDb();
+      if (!conn) return;
+      try {
         const tx = (await conn).transaction(STORE_OUTPUTS, 'readwrite');
-        tx.objectStore(STORE_OUTPUTS).clear();
+        tx.objectStore(STORE_OUTPUTS).put(record);
+        await awaitTransaction(tx);
+      } catch {
+        /* fallback already stored in memoryOutputs */
+      }
+    },
+
+    async getBgmBlob() {
+      const cached = memoryOutputs.get(SESSION_BGM_KEY);
+      if (cached) return { blob: cached.blob, fileName: cached.fileName };
+      const conn = getOutputsDb();
+      if (!conn) return null;
+      try {
+        const row = (await awaitRequest(
+          (await conn).transaction(STORE_OUTPUTS).objectStore(STORE_OUTPUTS).get(SESSION_BGM_KEY),
+        )) as StoredOutputRecord | undefined;
+        if (!row) return null;
+        memoryOutputs.set(SESSION_BGM_KEY, row);
+        return { blob: row.blob, fileName: row.fileName };
+      } catch {
+        return null;
+      }
+    },
+
+    async clearBgmBlob() {
+      memoryOutputs.delete(SESSION_BGM_KEY);
+      const conn = getOutputsDb();
+      if (!conn) return;
+      try {
+        const tx = (await conn).transaction(STORE_OUTPUTS, 'readwrite');
+        tx.objectStore(STORE_OUTPUTS).delete(SESSION_BGM_KEY);
         await awaitTransaction(tx);
       } catch {
         /* ignore cleanup failure */
