@@ -190,15 +190,15 @@ Hàm kiểm định: `validateProductBrief(input, path?)`. Nhãn tiếng Việt 
 
 Lưu bền vững trong `SessionDraft.productBrief` (tương thích ngược hoàn toàn với bản nháp cũ chưa có trường này):
 
-| Trường             | Kiểu                       | Mặc định                         | Ràng buộc bắt buộc                                                                 |
-| ------------------ | -------------------------- | -------------------------------- | ---------------------------------------------------------------------------------- |
-| `productName`      | `string`                   | `''`                             | Bắt buộc không rỗng khi sinh kịch bản, ≤ `120` ký tự                               |
-| `targetAudience`   | `string`                   | `''`                             | Tuỳ chọn, ≤ `200` ký tự                                                            |
-| `uspList`          | `[string, string, string]` | `['', '', '']`                   | Tuple 3 điểm mạnh (mỗi mục ≤ `200` ký tự), bắt buộc có **ít nhất 1 USP không rỗng** |
-| `offerCta`         | `string`                   | `''`                             | Tuỳ chọn, ≤ `220` ký tự                                                            |
-| `toneStyle`        | `ProductToneStyle`         | `'energetic-tiktok'`             | `'energetic-tiktok' \| 'expert-review' \| 'luxury-minimal'`                        |
-| `autoRotateVoices` | `boolean`                  | `true`                           | Tự xoay vòng 6 giọng Nam/Nữ (`voiceOverride`) không trùng giữa 2 video liền kề     |
-| `selectedAngles`   | `MarketingAngle[]`         | Đủ 6 góc trong `MARKETING_ANGLES` | Danh sách góc bán hàng xoay vòng; nếu rỗng hệ thống dùng đủ 6 góc                 |
+| Trường             | Kiểu                       | Mặc định                          | Ràng buộc bắt buộc                                                                  |
+| ------------------ | -------------------------- | --------------------------------- | ----------------------------------------------------------------------------------- |
+| `productName`      | `string`                   | `''`                              | Bắt buộc không rỗng khi sinh kịch bản, ≤ `120` ký tự                                |
+| `targetAudience`   | `string`                   | `''`                              | Tuỳ chọn, ≤ `200` ký tự                                                             |
+| `uspList`          | `[string, string, string]` | `['', '', '']`                    | Tuple 3 điểm mạnh (mỗi mục ≤ `200` ký tự), bắt buộc có **ít nhất 1 USP không rỗng** |
+| `offerCta`         | `string`                   | `''`                              | Tuỳ chọn, ≤ `220` ký tự                                                             |
+| `toneStyle`        | `ProductToneStyle`         | `'energetic-tiktok'`              | `'energetic-tiktok' \| 'expert-review' \| 'luxury-minimal'`                         |
+| `autoRotateVoices` | `boolean`                  | `true`                            | Tự xoay vòng 6 giọng Nam/Nữ (`voiceOverride`) không trùng giữa 2 video liền kề      |
+| `selectedAngles`   | `MarketingAngle[]`         | Đủ 6 góc trong `MARKETING_ANGLES` | Danh sách góc bán hàng xoay vòng; nếu rỗng hệ thống dùng đủ 6 góc                   |
 
 Hàm kiểm định: `validateProductBrief(input, path?)`. Nhãn tiếng Việt xuất từ `src/domain/formatters.ts` (`MARKETING_ANGLE_LABELS`).
 
