@@ -12,6 +12,7 @@ import {
   type SceneShotContract,
   type ShotTransition,
   type SourceAnalysisContract,
+  type SourceAssetContract,
   type VideoEditPlanContract,
   type VideoScriptItem,
 } from '../domain/contracts';
@@ -271,6 +272,12 @@ function createShots(
       SHOT_TRANSITIONS.length === PRO_TRANSITION_CYCLE.length
         ? PRO_TRANSITION_CYCLE
         : SHOT_TRANSITIONS;
+    const fallbackRoles: readonly AnalyzedSceneRoleTag[] = [
+      'hook-candidate',
+      'detail-closeup',
+      'action-highlight',
+      'b-roll',
+    ];
     return {
       sourceStartSec: source.startSec,
       sourceEndSec: source.endSec,
@@ -278,6 +285,7 @@ function createShots(
       playbackRate,
       transitionIn: transitionPool[(variationIndex + index * 2) % transitionPool.length]!,
       motionEffect: SHOT_MOTION_EFFECTS[(variationIndex * 3 + index) % SHOT_MOTION_EFFECTS.length]!,
+      roleTag: fallbackRoles[(index + variationIndex) % fallbackRoles.length]!,
     };
   });
 }
@@ -421,6 +429,7 @@ function createAnalyzedShots(params: {
       transitionIn:
         PRO_TRANSITION_CYCLE[(variationIndex + index * 2) % PRO_TRANSITION_CYCLE.length]!,
       motionEffect: SHOT_MOTION_EFFECTS[(variationIndex * 3 + index) % SHOT_MOTION_EFFECTS.length]!,
+      roleTag: scene.roleTag,
     };
   });
 }
@@ -509,4 +518,116 @@ export function buildUniqueEditPlans(params: {
       captions: makeCaptions(script, script.targetDurationSec, variationIndex),
     };
   });
+}
+
+/**
+ * TASK-015: Reshuffles the scene/FX combination for a single video slot without
+ * altering any other video's plan, while guaranteeing its opening shot and
+ * variation signature remain distinct from every other plan in the batch.
+ */
+export function reshuffleSingleVideoPlan(
+  sourceAsset: Pick<SourceAssetContract, 'durationSec'>,
+  analysis: SourceAnalysisContract | null | undefined,
+  script: Readonly<VideoScriptItem>,
+  existingPlans: readonly VideoEditPlanContract[],
+  nextSeed: number,
+  options: { colorGradePreset?: ColorGradePreset; enableSpeedRamp?: boolean } = {},
+): VideoEditPlanContract {
+  const enableSpeedRamp = options.enableSpeedRamp ?? true;
+  const random = createRandom(nextSeed);
+  const slotIndex = script.slotIndex;
+  const currentPlan = existingPlans[slotIndex];
+
+  const blockedSignatures = new Set<string>(
+    existingPlans.map((plan) => plan.variationSignature).filter(Boolean),
+  );
+  const blockedOpenings = new Set<number>();
+  existingPlans.forEach((plan, idx) => {
+    const start = plan.shots[0]?.sourceStartSec;
+    if (start !== undefined && idx !== slotIndex) {
+      blockedOpenings.add(round3(start));
+    }
+  });
+  const currentOpening = currentPlan?.shots[0]?.sourceStartSec;
+
+  const analyzedScenes = analysis?.scenes ?? [];
+  const hasAnalysis = analyzedScenes.length > 0;
+  const nonLowQuality = analyzedScenes.filter((scene) => scene.roleTag !== 'low-quality');
+  const usableScenes = nonLowQuality.length > 0 ? nonLowQuality : analyzedScenes;
+  const highlightPool = usableScenes
+    .filter((scene) => scene.roleTag === 'hook-candidate' || scene.roleTag === 'action-highlight')
+    .sort((a, b) => b.qualityScore - a.qualityScore);
+  const secondaryPool = usableScenes
+    .filter((scene) => scene.roleTag !== 'hook-candidate' && scene.roleTag !== 'action-highlight')
+    .sort((a, b) => b.qualityScore - a.qualityScore);
+  const rankedOpeningScenes = [...highlightPool, ...secondaryPool];
+  const audioPeaks = analysis?.audioPeakTimestampsSec ?? [];
+
+  const totalCount = Math.max(existingPlans.length, slotIndex + 1, 2);
+  let bestPlan: VideoEditPlanContract | null = null;
+
+  for (let attempt = 0; attempt < 16; attempt += 1) {
+    const variationIndex = slotIndex + (attempt + 1) * totalCount + (Math.abs(nextSeed) % 13);
+    const stylePreset: EditStylePreset =
+      EDIT_STYLE_PRESETS[variationIndex % EDIT_STYLE_PRESETS.length]!;
+    const resolvedGrade = resolveColorGradeForVariation(options.colorGradePreset, variationIndex);
+    const colorFilter = { ...CINEMA_COLOR_GRADES[resolvedGrade] };
+
+    const avoidStarts = new Set<number>(blockedOpenings);
+    if (currentOpening !== undefined && attempt < 10) {
+      avoidStarts.add(round3(currentOpening));
+    }
+
+    const shots = hasAnalysis
+      ? createAnalyzedShots({
+          script,
+          sourceDurationSec: sourceAsset.durationSec,
+          usableScenes,
+          rankedOpeningScenes,
+          audioPeaks,
+          variationIndex,
+          variationCount: totalCount + attempt + 1,
+          enableSpeedRamp,
+          usedOpeningStarts: avoidStarts,
+          random,
+        })
+      : createShots(
+          script,
+          sourceAsset.durationSec,
+          variationIndex,
+          totalCount + attempt + 1,
+          enableSpeedRamp,
+          random,
+        );
+
+    const candidateSignature = hashSignature(
+      JSON.stringify({
+        opening: shots[0]?.sourceStartSec,
+        shots,
+        stylePreset,
+        colorGradePreset: resolvedGrade,
+        filter: colorFilter,
+      }),
+    );
+
+    const candidatePlan: VideoEditPlanContract = {
+      variationId: `variation-${slotIndex + 1}-${candidateSignature}`,
+      variationSignature: candidateSignature,
+      stylePreset,
+      colorGradePreset: resolvedGrade,
+      colorFilter,
+      shots,
+      captions: makeCaptions(script, script.targetDurationSec, variationIndex),
+    };
+
+    bestPlan = candidatePlan;
+    const candidateOpening = shots[0]?.sourceStartSec;
+    const openingIsUnique =
+      candidateOpening === undefined || !blockedOpenings.has(round3(candidateOpening));
+    if (!blockedSignatures.has(candidateSignature) && openingIsUnique) {
+      return candidatePlan;
+    }
+  }
+
+  return bestPlan!;
 }

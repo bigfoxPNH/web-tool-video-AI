@@ -3,6 +3,7 @@ import { describe, expect, it } from 'vitest';
 import {
   CONTRACT_VERSION,
   DEFAULT_BGM_CONFIG,
+  DEFAULT_BRAND_KIT,
   DEFAULT_OVERLAY_STYLE,
   DEFAULT_VOICE_CONFIG,
   SAFE_ZONE_9_16,
@@ -179,6 +180,41 @@ describe('DATA-CONTRACT validators', () => {
         expect(paths).toContain('config.bgmConfig.baseVolume');
         expect(paths).toContain('config.bgmConfig.duckedVolume');
         expect(paths).toContain('config.bgmConfig.fadeOutSec');
+      }
+    });
+
+    it('backfills BrandKitContract for legacy drafts and validates watermark & end-card bounds (TASK-015)', () => {
+      const { brandKit: _omitted, ...legacyConfig } = FIXTURE_BATCH_CONFIG;
+      const legacyRes = validateBatchConfigContract(legacyConfig, FIXTURE_SOURCE_ASSET);
+      expect(legacyRes.ok).toBe(true);
+      if (legacyRes.ok) {
+        expect(legacyRes.value.brandKit).toEqual(DEFAULT_BRAND_KIT);
+      }
+
+      const invalid = validateBatchConfigContract({
+        ...FIXTURE_BATCH_CONFIG,
+        brandKit: {
+          logoEnabled: true,
+          logoFileName: 'logo.png',
+          logoPosition: 'center-invalid',
+          logoOpacity: 0.01,
+          logoScalePct: 50,
+          endCardEnabled: true,
+          endCardDurationSec: 5.5,
+          endCardHeadline: '   ',
+          endCardSubtext: 'sub',
+          endCardAccentColor: 'red',
+        },
+      });
+      expect(invalid.ok).toBe(false);
+      if (!invalid.ok) {
+        const paths = invalid.issues.map((i) => i.path);
+        expect(paths).toContain('config.brandKit.logoPosition');
+        expect(paths).toContain('config.brandKit.logoOpacity');
+        expect(paths).toContain('config.brandKit.logoScalePct');
+        expect(paths).toContain('config.brandKit.endCardDurationSec');
+        expect(paths).toContain('config.brandKit.endCardHeadline');
+        expect(paths).toContain('config.brandKit.endCardAccentColor');
       }
     });
   });

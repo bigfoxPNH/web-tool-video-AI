@@ -37,9 +37,14 @@ import {
   type AdapterCapabilities,
 } from '../../../adapters/videoRenderAdapter';
 import {
+  WEBCODECS_TURBO_ADAPTER_ID,
+  WebCodecsTurboAdapter,
+} from '../../../adapters/webCodecsAdapter';
+import {
   CONTRACT_VERSION,
   DEFAULT_BATCH_CONFIG,
   DEFAULT_BGM_CONFIG,
+  DEFAULT_BRAND_KIT,
   DEFAULT_OVERLAY_STYLE,
   DEFAULT_VOICE_CONFIG,
   LIMITS,
@@ -48,6 +53,7 @@ import {
   type BatchManifestContract,
   type BatchRunSummary,
   type BgmConfigContract,
+  type BrandKitContract,
   type ExportHistoryEntry,
   type OverlayStyle,
   type QueueSnapshot,
@@ -77,7 +83,7 @@ import {
 import { isSupportedBgmFile } from '../../../services/audioMasteringService';
 import { BatchQueueEngine } from '../../../services/batchQueueEngine';
 import { captureThumbnail, inspectSourceFile } from '../../../services/mediaInspector';
-import { buildUniqueEditPlans } from '../../../services/smartEditPlanner';
+import { buildUniqueEditPlans, reshuffleSingleVideoPlan } from '../../../services/smartEditPlanner';
 import {
   SourceAnalysisAbortedError,
   analyzeSourceVideo,
@@ -87,6 +93,8 @@ import {
   downloadBlob,
   type StorageEstimate,
 } from '../../../services/storageService';
+import { subscribeVisibilityChange } from '../../../services/wakeLockService';
+import { buildBatchZipBlob } from '../../../services/zipExportService';
 
 // ─── State Types ──────────────────────────────────────────────────────────────
 
@@ -155,12 +163,23 @@ export interface BgmAssetState {
   error: string | null;
 }
 
+export interface LogoAssetState {
+  blob: Blob | null;
+  fileName: string | null;
+  previewUrl: string | null;
+  sizeBytes: number;
+  error: string | null;
+}
+
 export interface BatchStudioState {
   step: StudioStep;
   source: SourceState;
   bgm: BgmAssetState;
+  logo: LogoAssetState;
   config: BatchConfigContract;
   scripts: VideoScriptItem[];
+  /** Per-slot reshuffled edit plans (TASK-015) so 1-click reshuffle leaves other slots untouched. */
+  planOverrides: Record<number, VideoEditPlanContract>;
   validation: ValidationState;
   manifest: ValidatedBatchManifest | null;
   queue: QueueSnapshot;
@@ -171,6 +190,10 @@ export interface BatchStudioState {
   history: HistoryState;
   ai: AiGeneratorState;
   draftSavedAt: string | null;
+  /** True when the user switched away from the tab while a batch render was running (TASK-016). */
+  tabHiddenDuringRun: boolean;
+  /** True while packing completed outputs into a .ZIP archive (TASK-016). */
+  zipExporting: boolean;
 }
 
 export interface ActionResult {
@@ -188,12 +211,14 @@ export type VideoScriptPatch = Partial<Omit<VideoScriptItem, 'slotIndex' | 'over
 const storage = createStorageService();
 const registry = createAdapterRegistry();
 registry.register(PRO_EDITOR_CANVAS_ADAPTER_ID, () => new ProEditorCanvasAdapter());
+registry.register(WEBCODECS_TURBO_ADAPTER_ID, () => new WebCodecsTurboAdapter());
 registry.register(BROWSER_CANVAS_ADAPTER_ID, () => new BrowserCanvasAdapter());
 registry.register(AI_VOICE_CANVAS_ADAPTER_ID, () => new AiVoiceCanvasAdapter());
 
 let engine = new BatchQueueEngine(registry.get(PRO_EDITOR_CANVAS_ADAPTER_ID), { maxAttempts: 2 });
 let unsubscribeEngine = engine.subscribe((queue) => setState({ queue }));
 let sourceToken = 0;
+let reshuffleNonce = 1;
 let persistTimer: ReturnType<typeof setTimeout> | null = null;
 let aiAbortController: AbortController | null = null;
 let analysisAbortController: AbortController | null = null;
@@ -308,6 +333,7 @@ function createInitialState(restoreDraft: boolean): BatchStudioState {
     enableSpeedRamp: rawConfig.enableSpeedRamp ?? DEFAULT_BATCH_CONFIG.enableSpeedRamp,
     voiceConfig: { ...DEFAULT_VOICE_CONFIG, ...rawConfig.voiceConfig },
     bgmConfig: { ...DEFAULT_BGM_CONFIG, ...rawConfig.bgmConfig },
+    brandKit: { ...DEFAULT_BRAND_KIT, ...rawConfig.brandKit },
   };
   const scripts = resizeScripts(draft ? cloneScripts(draft.scripts) : [], config.videoCount);
   const source = emptySource(draft?.sourceAsset ?? null);
@@ -321,8 +347,16 @@ function createInitialState(restoreDraft: boolean): BatchStudioState {
       sizeBytes: 0,
       error: null,
     },
+    logo: {
+      blob: null,
+      fileName: config.brandKit?.logoFileName ?? null,
+      previewUrl: null,
+      sizeBytes: 0,
+      error: null,
+    },
     config,
     scripts,
+    planOverrides: {},
     validation: computeValidation(source, config, scripts),
     manifest: null,
     queue: engine.getSnapshot(),
@@ -337,6 +371,8 @@ function createInitialState(restoreDraft: boolean): BatchStudioState {
       error: null,
     },
     draftSavedAt: draft?.savedAt ?? null,
+    tabHiddenDuringRun: false,
+    zipExporting: false,
   };
 }
 
@@ -404,6 +440,14 @@ if (typeof window !== 'undefined') {
     if (engine.isRunning) event.preventDefault();
   });
 
+  subscribeVisibilityChange((hidden) => {
+    if (engine.isRunning && hidden) {
+      setState({ tabHiddenDuringRun: true });
+    } else if (!hidden && state.tabHiddenDuringRun) {
+      setState({ tabHiddenDuringRun: false });
+    }
+  });
+
   void storage
     .getBgmBlob()
     .then((stored) => {
@@ -412,6 +456,25 @@ if (typeof window !== 'undefined') {
         bgm: {
           blob: stored.blob,
           fileName: stored.fileName,
+          sizeBytes: stored.blob.size,
+          error: null,
+        },
+      });
+    })
+    .catch(() => undefined);
+
+  void storage
+    .getLogoBlob()
+    .then((stored) => {
+      if (!stored) return;
+      setState({
+        logo: {
+          blob: stored.blob,
+          fileName: stored.fileName,
+          previewUrl:
+            typeof URL !== 'undefined' && typeof URL.createObjectURL === 'function'
+              ? URL.createObjectURL(stored.blob)
+              : null,
           sizeBytes: stored.blob.size,
           error: null,
         },
@@ -439,6 +502,7 @@ async function persistRun(
       ...manifest.config,
       voiceConfig: manifest.config.voiceConfig ? { ...manifest.config.voiceConfig } : undefined,
       bgmConfig: manifest.config.bgmConfig ? { ...manifest.config.bgmConfig } : undefined,
+      brandKit: manifest.config.brandKit ? { ...manifest.config.brandKit } : undefined,
     },
     summary: {
       status: summary.status,
@@ -467,9 +531,9 @@ async function persistRun(
 }
 
 async function executeQueue(manifest: ValidatedBatchManifest): Promise<ActionResult> {
-  setState({ lastSummary: null });
+  setState({ lastSummary: null, tabHiddenDuringRun: false });
   const summary = await engine.run();
-  setState({ lastSummary: summary });
+  setState({ lastSummary: summary, tabHiddenDuringRun: false });
   const storageWarning = await persistRun(manifest, summary);
 
   const summaryText =
@@ -520,6 +584,7 @@ export const batchStudioActions = {
     commitInputs({
       source: { ...emptySource(previous.pendingReselect), status: 'inspecting', file },
     });
+    setState({ planOverrides: {} });
 
     try {
       const rawMeta = await inspectSourceFile(file);
@@ -681,8 +746,72 @@ export const batchStudioActions = {
       bgmConfig: patch.bgmConfig
         ? { ...DEFAULT_BGM_CONFIG, ...state.config.bgmConfig, ...patch.bgmConfig }
         : { ...DEFAULT_BGM_CONFIG, ...state.config.bgmConfig },
+      brandKit: patch.brandKit
+        ? { ...DEFAULT_BRAND_KIT, ...state.config.brandKit, ...patch.brandKit }
+        : { ...DEFAULT_BRAND_KIT, ...state.config.brandKit },
     };
-    commitInputs({ config, scripts: resizeScripts(state.scripts, config.videoCount) });
+    const nextScripts = resizeScripts(state.scripts, config.videoCount);
+    const shouldClearOverrides =
+      patch.videoCount !== undefined ||
+      patch.colorGradePreset !== undefined ||
+      patch.enableSpeedRamp !== undefined ||
+      patch.seed !== undefined;
+    commitInputs({ config, scripts: nextScripts });
+    if (shouldClearOverrides) {
+      setState({ planOverrides: {} });
+    }
+  },
+
+  updateBrandKit(patch: Partial<BrandKitContract>): void {
+    const brandKit: BrandKitContract = {
+      ...DEFAULT_BRAND_KIT,
+      ...state.config.brandKit,
+      ...patch,
+    };
+    commitInputs({ config: { ...state.config, brandKit } });
+  },
+
+  async loadLogoFile(file: File): Promise<ActionResult> {
+    const lowerName = file.name.toLowerCase();
+    const lowerType = file.type.toLowerCase();
+    const validExt = lowerName.endsWith('.png') || lowerName.endsWith('.webp');
+    const validMime = !lowerType || lowerType === 'image/png' || lowerType === 'image/webp';
+    if (!validExt || !validMime) {
+      const msg = 'Logo Watermark chỉ hỗ trợ định dạng ảnh .png hoặc .webp (nền trong suốt).';
+      setState({ logo: { ...state.logo, error: msg } });
+      return { ok: false, message: msg };
+    }
+    if (file.size === 0) {
+      const msg = 'File ảnh logo đang bị rỗng.';
+      setState({ logo: { ...state.logo, error: msg } });
+      return { ok: false, message: msg };
+    }
+    if (state.logo.previewUrl) URL.revokeObjectURL(state.logo.previewUrl);
+    await storage.saveLogoBlob(file, file.name);
+    const previewUrl =
+      typeof URL !== 'undefined' && typeof URL.createObjectURL === 'function'
+        ? URL.createObjectURL(file)
+        : null;
+    setState({
+      logo: {
+        blob: file,
+        fileName: file.name,
+        previewUrl,
+        sizeBytes: file.size,
+        error: null,
+      },
+    });
+    batchStudioActions.updateBrandKit({ logoEnabled: true, logoFileName: file.name });
+    return { ok: true, message: `Đã nạp Logo "${file.name}" vào Brand Kit.` };
+  },
+
+  async clearLogoFile(): Promise<void> {
+    if (state.logo.previewUrl) URL.revokeObjectURL(state.logo.previewUrl);
+    await storage.clearLogoBlob();
+    setState({
+      logo: { blob: null, fileName: null, previewUrl: null, sizeBytes: 0, error: null },
+    });
+    batchStudioActions.updateBrandKit({ logoEnabled: false, logoFileName: null });
   },
 
   updateVoiceConfig(patch: Partial<VoiceConfigContract>): void {
@@ -751,7 +880,7 @@ export const batchStudioActions = {
 
   previewEditPlans(): VideoEditPlanContract[] {
     if (!state.source.asset || state.scripts.length === 0) return [];
-    return buildUniqueEditPlans({
+    const basePlans = buildUniqueEditPlans({
       sourceDurationSec: state.source.asset.durationSec,
       scripts: state.scripts,
       seed: state.config.seed,
@@ -759,6 +888,49 @@ export const batchStudioActions = {
       colorGradePreset: state.config.colorGradePreset,
       enableSpeedRamp: state.config.enableSpeedRamp,
     });
+    return basePlans.map((plan, index) => {
+      const override = state.planOverrides[index];
+      const script = state.scripts[index];
+      if (!override || !script) return plan;
+      const overrideDuration = override.shots.reduce((sum, s) => sum + s.durationSec, 0);
+      if (Math.abs(overrideDuration - script.targetDurationSec) > 0.001) return plan;
+      return override;
+    });
+  },
+
+  reshuffleVideoPlan(slotIndex: number): ActionResult {
+    if (!state.source.asset) {
+      return { ok: false, message: 'Hãy nạp video MP4 nguồn trước khi đổi tổ hợp cảnh.' };
+    }
+    const script = state.scripts[slotIndex];
+    if (!script) {
+      return { ok: false, message: `Không tìm thấy video #${slotIndex + 1}.` };
+    }
+    const currentPlans = batchStudioActions.previewEditPlans();
+    reshuffleNonce += 1;
+    const nextSeed = state.config.seed + reshuffleNonce * 97 + slotIndex * 31;
+    const reshuffled = reshuffleSingleVideoPlan(
+      state.source.asset,
+      state.source.analysis,
+      script,
+      currentPlans,
+      nextSeed,
+      {
+        colorGradePreset: state.config.colorGradePreset,
+        enableSpeedRamp: state.config.enableSpeedRamp,
+      },
+    );
+    setState({
+      planOverrides: {
+        ...state.planOverrides,
+        [slotIndex]: reshuffled,
+      },
+      manifest: null,
+    });
+    return {
+      ok: true,
+      message: `Đã đổi tổ hợp cảnh mới cho Video #${slotIndex + 1} (${reshuffled.shots.length} cảnh).`,
+    };
   },
 
   applyOverlayToAll(overlay: OverlayStyle): void {
@@ -1017,13 +1189,21 @@ export const batchStudioActions = {
         script.contentText.trim() ||
         [script.hook, script.body, script.caption].filter(Boolean).join(' ').trim(),
     }));
-    const editPlans = buildUniqueEditPlans({
+    const basePlans = buildUniqueEditPlans({
       sourceDurationSec: state.source.asset.durationSec,
       scripts,
       seed: state.config.seed,
       sourceAnalysis: state.source.analysis,
       colorGradePreset: state.config.colorGradePreset,
       enableSpeedRamp: state.config.enableSpeedRamp,
+    });
+    const editPlans = basePlans.map((plan, index) => {
+      const override = state.planOverrides[index];
+      const script = scripts[index];
+      if (!override || !script) return plan;
+      const overrideDuration = override.shots.reduce((sum, s) => sum + s.durationSec, 0);
+      if (Math.abs(overrideDuration - script.targetDurationSec) > 0.001) return plan;
+      return override;
     });
     const raw: BatchManifestContract = {
       contractVersion: CONTRACT_VERSION,
@@ -1055,6 +1235,7 @@ export const batchStudioActions = {
     try {
       engine.load(prepared.value, state.source.file, {
         bgmSource: state.bgm.blob,
+        logoSource: state.logo.blob,
         sourceAnalysis: state.source.analysis,
       });
       setState({ step: 'run' });
@@ -1154,6 +1335,101 @@ export const batchStudioActions = {
           ? `Đã gửi ${completed.length} video tới trình tải xuống.`
           : 'Chưa có video hoàn tất nào để tải.',
     };
+  },
+
+  async downloadCurrentBatchZip(): Promise<ActionResult> {
+    if (state.zipExporting) {
+      return { ok: false, message: 'Đang đóng gói file ZIP…' };
+    }
+    const completed = state.queue.jobs.filter((job) => job.status === 'completed' && job.output);
+    if (completed.length === 0) {
+      return { ok: false, message: 'Chưa có video hoàn tất nào để đóng gói ZIP.' };
+    }
+    setState({ zipExporting: true });
+    try {
+      const files: Array<{ fileName: string; blob: Blob }> = [];
+      for (const job of completed) {
+        const blob = await batchStudioActions.getOutputBlob(job.id);
+        if (blob && job.output) {
+          files.push({ fileName: job.output.fileName, blob });
+        }
+      }
+      if (files.length === 0) {
+        return { ok: false, message: 'Không tìm thấy dữ liệu video trong bộ nhớ trình duyệt.' };
+      }
+      const manifestPayload = state.manifest ?? {
+        contractVersion: CONTRACT_VERSION,
+        exportedAt: new Date().toISOString(),
+        source: state.source.asset ?? state.source.pendingReselect,
+        config: state.config,
+        scripts: state.scripts,
+      };
+      const zip = await buildBatchZipBlob({
+        manifestJson: JSON.stringify(manifestPayload, null, 2),
+        files,
+      });
+      downloadBlob(zip.blob, zip.fileName);
+      return {
+        ok: true,
+        message: `Đã tải gói ${zip.fileName} (${zip.fileCount} video + batch-manifest.json).`,
+      };
+    } catch (err) {
+      return { ok: false, message: `Lỗi đóng gói ZIP: ${errorMessage(err)}` };
+    } finally {
+      setState({ zipExporting: false });
+    }
+  },
+
+  async downloadHistoryEntryZip(entry: ExportHistoryEntry): Promise<ActionResult> {
+    if (state.zipExporting) {
+      return { ok: false, message: 'Đang đóng gói file ZIP…' };
+    }
+    const completed = entry.jobs.filter((job) => job.status === 'completed' && job.output);
+    if (completed.length === 0) {
+      return { ok: false, message: 'Lô lịch sử này không có video hoàn tất để đóng gói.' };
+    }
+    setState({ zipExporting: true });
+    try {
+      const files: Array<{ fileName: string; blob: Blob }> = [];
+      for (const job of completed) {
+        const blob = await batchStudioActions.getOutputBlob(job.id);
+        if (blob && job.output) {
+          files.push({ fileName: job.output.fileName, blob });
+        }
+      }
+      if (files.length === 0) {
+        return {
+          ok: false,
+          message: 'Video của lô này không còn trong bộ nhớ trình duyệt (IndexedDB).',
+        };
+      }
+      const manifestJson = JSON.stringify(
+        {
+          contractVersion: entry.contractVersion,
+          exportedAt: new Date().toISOString(),
+          batchId: entry.batchId,
+          createdAt: entry.createdAt,
+          finishedAt: entry.finishedAt,
+          sourceFileName: entry.sourceFileName,
+          adapterId: entry.adapterId,
+          config: entry.config,
+          summary: entry.summary,
+          jobs: entry.jobs,
+        },
+        null,
+        2,
+      );
+      const zip = await buildBatchZipBlob({ manifestJson, files });
+      downloadBlob(zip.blob, zip.fileName);
+      return {
+        ok: true,
+        message: `Đã tải gói ${zip.fileName} (${zip.fileCount} video + batch-manifest.json).`,
+      };
+    } catch (err) {
+      return { ok: false, message: `Lỗi đóng gói ZIP: ${errorMessage(err)}` };
+    } finally {
+      setState({ zipExporting: false });
+    }
   },
 
   /** Exports `batch-manifest.json` for a history entry or for the current validated/draft batch. */

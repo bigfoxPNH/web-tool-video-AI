@@ -1,8 +1,12 @@
 import {
   DEFAULT_BGM_CONFIG,
+  DEFAULT_BRAND_KIT,
   DEFAULT_OVERLAY_STYLE,
   DEFAULT_VOICE_CONFIG,
   LIMITS,
+  SAFE_ZONE_9_16,
+  type BrandKitContract,
+  type LogoPosition,
   type OverlayStyle,
   type PlannedCaptionContract,
   type SceneShotContract,
@@ -119,6 +123,218 @@ function planForRequest(req: RenderRequest): VideoEditPlanContract {
   };
 }
 
+export interface WatermarkRect {
+  x: number;
+  y: number;
+  width: number;
+  height: number;
+}
+
+/**
+ * Computes Safe-Zone-aware placement for the brand watermark logo (TASK-015).
+ * On vertical 9:16 frames, automatically stays clear of TikTok/Shopee top (15%),
+ * bottom (25%), and right (15%) UI overlays.
+ */
+export function computeWatermarkRect(params: {
+  canvasWidth: number;
+  canvasHeight: number;
+  logoWidth: number;
+  logoHeight: number;
+  position: LogoPosition;
+  scalePct: number;
+}): WatermarkRect {
+  const { canvasWidth, canvasHeight, logoWidth, logoHeight, position, scalePct } = params;
+  const clampedScale = Math.min(LIMITS.maxLogoScalePct, Math.max(LIMITS.minLogoScalePct, scalePct));
+  const drawWidth = Math.round(canvasWidth * (clampedScale / 100));
+  const aspect = logoWidth > 0 && logoHeight > 0 ? logoHeight / logoWidth : 1;
+  const drawHeight = Math.max(16, Math.round(drawWidth * aspect));
+
+  const isVertical916 = canvasHeight > canvasWidth * 1.3;
+  const padLeft = Math.round(canvasWidth * 0.045);
+  const padRight = Math.round(
+    canvasWidth * (isVertical916 ? (SAFE_ZONE_9_16.rightPct + 3) / 100 : 0.045),
+  );
+  const padTop = Math.round(
+    canvasHeight * (isVertical916 ? (SAFE_ZONE_9_16.topPct + 2) / 100 : 0.045),
+  );
+  const padBottom = Math.round(
+    canvasHeight * (isVertical916 ? (SAFE_ZONE_9_16.bottomPct + 3) / 100 : 0.05),
+  );
+
+  const x =
+    position === 'top-right' || position === 'bottom-right'
+      ? Math.max(padLeft, canvasWidth - padRight - drawWidth)
+      : padLeft;
+  const y =
+    position === 'bottom-left' || position === 'bottom-right'
+      ? Math.max(padTop, canvasHeight - padBottom - drawHeight)
+      : padTop;
+
+  return { x, y, width: drawWidth, height: drawHeight };
+}
+
+/** Draws the brand watermark logo onto the canvas frame with Safe-Zone awareness. */
+export function drawWatermarkLogo(
+  ctx: CanvasRenderingContext2D,
+  logoImage: CanvasImageSource & { width: number; height: number },
+  canvasWidth: number,
+  canvasHeight: number,
+  brandKit: Readonly<BrandKitContract>,
+): WatermarkRect | null {
+  if (!brandKit.logoEnabled) return null;
+  const rect = computeWatermarkRect({
+    canvasWidth,
+    canvasHeight,
+    logoWidth: logoImage.width || 128,
+    logoHeight: logoImage.height || 128,
+    position: brandKit.logoPosition,
+    scalePct: brandKit.logoScalePct,
+  });
+
+  ctx.save();
+  ctx.globalAlpha = Math.min(
+    LIMITS.maxLogoOpacity,
+    Math.max(LIMITS.minLogoOpacity, brandKit.logoOpacity),
+  );
+  ctx.shadowColor = 'rgba(0, 0, 0, 0.35)';
+  ctx.shadowBlur = 8;
+  ctx.drawImage(logoImage, rect.x, rect.y, rect.width, rect.height);
+  ctx.restore();
+  return rect;
+}
+
+/**
+ * Draws the luxury dark frosted CTA End-Card over the final `endCardDurationSec`
+ * seconds of the video (TASK-015).
+ */
+export function drawCtaEndCard(
+  ctx: CanvasRenderingContext2D,
+  canvasWidth: number,
+  canvasHeight: number,
+  elapsedInEndCardSec: number,
+  endCardDurationSec: number,
+  brandKit: Readonly<BrandKitContract>,
+  logoImage?: (CanvasImageSource & { width: number; height: number }) | null,
+): boolean {
+  if (!brandKit.endCardEnabled || elapsedInEndCardSec < 0 || endCardDurationSec <= 0) {
+    return false;
+  }
+
+  const fadeIn = Math.min(1, Math.max(0, elapsedInEndCardSec / 0.35));
+  const pulse = 1 + Math.sin(elapsedInEndCardSec * Math.PI * 2.2) * 0.025;
+
+  ctx.save();
+  ctx.globalAlpha = fadeIn;
+
+  // Dark frosted luxury backdrop + subtle radial spotlight
+  ctx.fillStyle = 'rgba(10, 12, 20, 0.78)';
+  ctx.fillRect(0, 0, canvasWidth, canvasHeight);
+
+  const glow = ctx.createRadialGradient(
+    canvasWidth / 2,
+    canvasHeight * 0.45,
+    canvasWidth * 0.05,
+    canvasWidth / 2,
+    canvasHeight * 0.45,
+    Math.max(canvasWidth, canvasHeight) * 0.6,
+  );
+  glow.addColorStop(0, 'rgba(255, 255, 255, 0.14)');
+  glow.addColorStop(1, 'rgba(0, 0, 0, 0.45)');
+  ctx.fillStyle = glow;
+  ctx.fillRect(0, 0, canvasWidth, canvasHeight);
+
+  // Optional centered brand logo above CTA headline
+  let cursorY = canvasHeight * 0.38;
+  if (logoImage && brandKit.logoEnabled) {
+    const logoW = Math.round(canvasWidth * 0.22);
+    const ratio = logoImage.width > 0 ? logoImage.height / logoImage.width : 1;
+    const logoH = Math.max(24, Math.round(logoW * ratio));
+    ctx.drawImage(logoImage, (canvasWidth - logoW) / 2, cursorY - logoH - 28, logoW, logoH);
+    cursorY += 16;
+  }
+
+  // Bold CTA Headline
+  const headlinePx = Math.round(canvasHeight * 0.042);
+  drawTextBlock(ctx, brandKit.endCardHeadline || DEFAULT_BRAND_KIT.endCardHeadline, canvasWidth, {
+    anchor: 'center',
+    anchorY: cursorY,
+    backdropStyle: 'outline-shadow',
+    fontPx: headlinePx,
+    bold: true,
+    color: '#ffffff',
+    backgroundOpacity: 0,
+    alpha: fadeIn,
+  });
+
+  // Subtext below headline
+  if (brandKit.endCardSubtext.trim()) {
+    drawTextBlock(ctx, brandKit.endCardSubtext, canvasWidth, {
+      anchor: 'center',
+      anchorY: cursorY + headlinePx * 1.9,
+      backdropStyle: 'outline-shadow',
+      fontPx: Math.round(canvasHeight * 0.026),
+      bold: false,
+      color: '#e6e8f0',
+      backgroundOpacity: 0,
+      alpha: fadeIn * 0.92,
+    });
+  }
+
+  // Highlighted CTA Pill Button
+  const buttonW = Math.round(canvasWidth * 0.62);
+  const buttonH = Math.round(canvasHeight * 0.068);
+  const buttonCenterY = cursorY + headlinePx * 3.8;
+  ctx.save();
+  ctx.translate(canvasWidth / 2, buttonCenterY);
+  ctx.scale(pulse, pulse);
+  ctx.fillStyle = brandKit.endCardAccentColor || DEFAULT_BRAND_KIT.endCardAccentColor;
+  ctx.shadowColor = 'rgba(0, 0, 0, 0.55)';
+  ctx.shadowBlur = 18;
+  ctx.beginPath();
+  if (typeof ctx.roundRect === 'function') {
+    ctx.roundRect(-buttonW / 2, -buttonH / 2, buttonW, buttonH, buttonH / 2);
+  } else {
+    ctx.rect(-buttonW / 2, -buttonH / 2, buttonW, buttonH);
+  }
+  ctx.fill();
+
+  ctx.shadowBlur = 0;
+  ctx.fillStyle = '#ffffff';
+  ctx.textAlign = 'center';
+  ctx.textBaseline = 'middle';
+  ctx.font = `800 ${Math.round(buttonH * 0.38)}px system-ui, -apple-system, "Segoe UI", Roboto, sans-serif`;
+  ctx.fillText('XEM NGAY', 0, 0);
+  ctx.restore();
+
+  ctx.restore();
+  return true;
+}
+
+async function loadLogoBitmap(logoBlob: Blob): Promise<{
+  image: CanvasImageSource & { width: number; height: number };
+  dispose: () => void;
+} | null> {
+  if (typeof createImageBitmap === 'function') {
+    try {
+      const bitmap = await createImageBitmap(logoBlob);
+      return { image: bitmap, dispose: () => bitmap.close() };
+    } catch {
+      /* fall through to HTMLImageElement */
+    }
+  }
+  if (typeof Image === 'undefined' || typeof URL.createObjectURL !== 'function') return null;
+  const url = URL.createObjectURL(logoBlob);
+  return new Promise((resolve) => {
+    const img = new Image();
+    img.onload = () => resolve({ image: img, dispose: () => URL.revokeObjectURL(url) });
+    img.onerror = () => {
+      URL.revokeObjectURL(url);
+      resolve(null);
+    };
+    img.src = url;
+  });
+}
+
 function drawShot(
   ctx: CanvasRenderingContext2D,
   video: HTMLVideoElement,
@@ -127,8 +343,11 @@ function drawShot(
   shot: SceneShotContract,
   elapsedSec: number,
   timelineSec: number,
+  totalDurationSec: number,
   plan: VideoEditPlanContract,
   overlay: Readonly<OverlayStyle>,
+  brandKit: Readonly<BrandKitContract>,
+  logoImage: (CanvasImageSource & { width: number; height: number }) | null,
 ): void {
   ctx.fillStyle = '#000';
   ctx.fillRect(0, 0, width, height);
@@ -189,6 +408,23 @@ function drawShot(
   vignette.addColorStop(1, 'rgba(0,0,0,0.28)');
   ctx.fillStyle = vignette;
   ctx.fillRect(0, 0, width, height);
+
+  if (logoImage && brandKit.logoEnabled) {
+    drawWatermarkLogo(ctx, logoImage, width, height, brandKit);
+  }
+
+  const endCardStartSec = Math.max(0, totalDurationSec - brandKit.endCardDurationSec);
+  if (brandKit.endCardEnabled && timelineSec >= endCardStartSec) {
+    drawCtaEndCard(
+      ctx,
+      width,
+      height,
+      timelineSec - endCardStartSec,
+      brandKit.endCardDurationSec,
+      brandKit,
+      logoImage,
+    );
+  }
 }
 
 /**
@@ -369,6 +605,7 @@ function createFallbackResult(
   const durationSec = plan.shots.reduce((sum, shot) => sum + shot.durationSec, 0);
   const mimeType = req.manifest.config.outputFormat === 'mp4' ? 'video/mp4' : 'video/webm';
   const bgmConfig = resolveEffectiveBgmConfig(req.manifest.config.bgmConfig ?? DEFAULT_BGM_CONFIG);
+  const brandKit: BrandKitContract = { ...DEFAULT_BRAND_KIT, ...req.manifest.config.brandKit };
   const voiceConfig = { ...DEFAULT_VOICE_CONFIG, ...req.manifest.config.voiceConfig };
   const duckingWindows =
     bgmConfig.enabled && req.bgmSource
@@ -401,6 +638,12 @@ function createFallbackResult(
     sourceBytes: req.source.size,
     bgmEnabled: bgmConfig.enabled && Boolean(req.bgmSource),
     bgmSchedule,
+    brandKit: {
+      logoEnabled: brandKit.logoEnabled && Boolean(req.logoSource),
+      logoPosition: brandKit.logoPosition,
+      endCardEnabled: brandKit.endCardEnabled,
+      endCardDurationSec: brandKit.endCardDurationSec,
+    },
   });
   const header =
     mimeType === 'video/mp4'
@@ -613,6 +856,16 @@ export class ProEditorCanvasAdapter implements VideoRenderAdapter {
           );
         }
       }
+      const brandKit: BrandKitContract = { ...DEFAULT_BRAND_KIT, ...manifest.config.brandKit };
+      let logoImage: (CanvasImageSource & { width: number; height: number }) | null = null;
+      if (brandKit.logoEnabled && req.logoSource) {
+        const loadedLogo = await loadLogoBitmap(req.logoSource);
+        if (loadedLogo) {
+          logoImage = loadedLogo.image;
+          disposers.push(loadedLogo.dispose);
+        }
+      }
+
       const activeRecorder = new MediaRecorder(stream, {
         mimeType,
         videoBitsPerSecond: this.options.videoBitsPerSecond,
@@ -663,8 +916,11 @@ export class ProEditorCanvasAdapter implements VideoRenderAdapter {
               shot,
               elapsed,
               outputElapsed + elapsed,
+              durationSec,
               plan,
               slot.overlay,
+              brandKit,
+              logoImage,
             );
             if (shotIndex > 0 && elapsed < 0.35) {
               drawTransition(ctx, previousFrame, shot.transitionIn, elapsed / 0.35, width, height);

@@ -6,10 +6,18 @@ import {
 } from '../../src/adapters/browserCanvasAdapter';
 import {
   ProEditorCanvasAdapter,
+  computeWatermarkRect,
+  drawCtaEndCard,
   drawPlannedCaption,
   drawTransition,
+  drawWatermarkLogo,
 } from '../../src/adapters/proEditorCanvasAdapter';
-import { DEFAULT_OVERLAY_STYLE } from '../../src/domain/contracts';
+import {
+  WEBCODECS_TURBO_ADAPTER_LABEL,
+  WebCodecsTurboAdapter,
+  isWebCodecsSupported,
+} from '../../src/adapters/webCodecsAdapter';
+import { DEFAULT_BRAND_KIT, DEFAULT_OVERLAY_STYLE } from '../../src/domain/contracts';
 import { createFixtureManifest } from '../../src/domain/fixtures';
 import { validateBatchManifest } from '../../src/domain/validators';
 import { buildUniqueEditPlans } from '../../src/services/smartEditPlanner';
@@ -308,5 +316,125 @@ describe('ProEditorCanvasAdapter', () => {
     expect(payload.bgmEnabled).toBe(true);
     expect(payload.bgmSchedule.length).toBeGreaterThanOrEqual(2);
     expect(payload.bgmSchedule.at(-1)?.targetGain).toBe(0);
+  });
+
+  it('places Safe-Zone-aware Watermark Logo and draws CTA End-Card on canvas (TASK-015)', () => {
+    const drawImage = vi.fn();
+    const fillRect = vi.fn();
+    const fillText = vi.fn();
+    const fill = vi.fn();
+    const alphas: number[] = [];
+    const fillStyles: string[] = [];
+
+    let currentAlpha = 1;
+    let currentFill = '#000';
+
+    const mockCtx = {
+      save: vi.fn(),
+      restore: vi.fn(),
+      drawImage,
+      fillRect,
+      fillText,
+      strokeText: vi.fn(),
+      fill,
+      beginPath: vi.fn(),
+      roundRect: vi.fn(),
+      rect: vi.fn(),
+      translate: vi.fn(),
+      scale: vi.fn(),
+      measureText: vi.fn((text: string) => ({ width: text.length * 18 })),
+      createRadialGradient: vi.fn(() => ({ addColorStop: vi.fn() })),
+      get globalAlpha() {
+        return currentAlpha;
+      },
+      set globalAlpha(val: number) {
+        currentAlpha = val;
+        alphas.push(val);
+      },
+      get fillStyle() {
+        return currentFill;
+      },
+      set fillStyle(val: string) {
+        currentFill = val;
+        fillStyles.push(val);
+      },
+      font: '',
+      textAlign: 'center',
+      textBaseline: 'middle',
+      lineWidth: 2,
+      lineJoin: 'round',
+      strokeStyle: '#000',
+      shadowColor: '#000',
+      shadowBlur: 0,
+      shadowOffsetY: 0,
+    } as unknown as CanvasRenderingContext2D;
+
+    const topRightRect = computeWatermarkRect({
+      canvasWidth: 720,
+      canvasHeight: 1280,
+      logoWidth: 200,
+      logoHeight: 100,
+      position: 'top-right',
+      scalePct: 14,
+    });
+    expect(topRightRect.y).toBeGreaterThanOrEqual(1280 * 0.15);
+    expect(topRightRect.x + topRightRect.width).toBeLessThanOrEqual(720 * 0.85);
+
+    const fakeLogo = { width: 200, height: 100 } as unknown as CanvasImageSource & {
+      width: number;
+      height: number;
+    };
+    const drawnRect = drawWatermarkLogo(mockCtx, fakeLogo, 720, 1280, {
+      ...DEFAULT_BRAND_KIT,
+      logoEnabled: true,
+      logoPosition: 'bottom-left',
+      logoOpacity: 0.75,
+      logoScalePct: 14,
+    });
+    expect(drawnRect).not.toBeNull();
+    expect(drawnRect!.y + drawnRect!.height).toBeLessThanOrEqual(1280 * 0.75);
+    expect(alphas).toContain(0.75);
+    expect(drawImage).toHaveBeenCalled();
+
+    const endCardDrawn = drawCtaEndCard(
+      mockCtx,
+      720,
+      1280,
+      0.8,
+      2.0,
+      {
+        ...DEFAULT_BRAND_KIT,
+        endCardEnabled: true,
+        endCardHeadline: 'Ưu đãi 50% hôm nay!',
+        endCardSubtext: 'Bấm vào giỏ hàng bên dưới',
+        endCardAccentColor: '#FA8C16',
+      },
+      fakeLogo,
+    );
+    expect(endCardDrawn).toBe(true);
+    expect(fillStyles).toContain('#FA8C16');
+    expect(fillText).toHaveBeenCalled();
+
+    expect(
+      drawCtaEndCard(mockCtx, 720, 1280, 0.5, 2.0, { ...DEFAULT_BRAND_KIT, endCardEnabled: false }),
+    ).toBe(false);
+  });
+
+  it('registers WebCodecsTurboAdapter and seamlessly falls back to ProEditorCanvasAdapter (TASK-016)', async () => {
+    expect(typeof isWebCodecsSupported()).toBe('boolean');
+    const turbo = new WebCodecsTurboAdapter({ fallbackMode: 'always', forceFallback: true });
+    expect(turbo.capabilities.label).toBe(WEBCODECS_TURBO_ADAPTER_LABEL);
+    expect(await turbo.isAvailable()).toBe(true);
+
+    const req = createRequest();
+    const res = await turbo.render(req);
+    expect(res.durationSec).toBe(req.slot.targetDurationSec);
+    expect(res.blob.size).toBeGreaterThan(0);
+
+    const aborted = new AbortController();
+    aborted.abort();
+    await expect(turbo.render({ ...req, signal: aborted.signal })).rejects.toMatchObject({
+      name: 'RenderAbortedError',
+    });
   });
 });

@@ -3,8 +3,11 @@ import {
   DeleteOutlined,
   DownloadOutlined,
   EyeOutlined,
+  FileZipOutlined,
   InboxOutlined,
+  PictureOutlined,
   PlayCircleOutlined,
+  ReloadOutlined,
   RobotOutlined,
   StopOutlined,
   UploadOutlined,
@@ -26,6 +29,7 @@ import {
   Space,
   Switch,
   Tag,
+  Tooltip,
   Typography,
   Upload,
 } from 'antd';
@@ -36,10 +40,14 @@ import {
   ASPECT_RATIOS,
   COLOR_GRADE_PRESETS,
   DEFAULT_BGM_CONFIG,
+  DEFAULT_BRAND_KIT,
   DEFAULT_OVERLAY_STYLE,
   DEFAULT_VOICE_CONFIG,
   LIMITS,
+  LOGO_POSITIONS,
+  type AnalyzedSceneRoleTag,
   type ColorGradePreset,
+  type LogoPosition,
   type RenderJobContract,
 } from '../../../domain/contracts';
 import { formatBytes, formatDuration, formatResolution } from '../../../shared/utils/formatters';
@@ -62,21 +70,43 @@ const COLOR_GRADE_LABELS: Record<ColorGradePreset, string> = {
   'film-matte': 'Film Matte (Điện ảnh dịu)',
 };
 
+const LOGO_POSITION_LABELS: Record<LogoPosition, string> = {
+  'top-left': 'Góc trên trái',
+  'top-right': 'Góc trên phải',
+  'bottom-left': 'Góc dưới trái',
+  'bottom-right': 'Góc dưới phải',
+};
+
+const ROLE_TAG_META: Record<AnalyzedSceneRoleTag, { label: string; color: string }> = {
+  'hook-candidate': { label: 'Hook Highlight', color: '#fa8c16' },
+  'action-highlight': { label: 'Action Highlight', color: '#722ed1' },
+  'detail-closeup': { label: 'Cận cảnh (Slow)', color: '#13c2c2' },
+  'b-roll': { label: 'B-Roll (Nhanh)', color: '#52c41a' },
+  'low-quality': { label: 'Chất lượng thấp', color: '#8c8c8c' },
+};
+
 export default function UnifiedStudioPage() {
   const { message } = AntApp.useApp();
   const source = useBatchStudioStore((state) => state.source);
   const bgm = useBatchStudioStore((state) => state.bgm);
+  const logo = useBatchStudioStore((state) => state.logo);
   const config = useBatchStudioStore((state) => state.config);
   const scripts = useBatchStudioStore((state) => state.scripts);
   const validation = useBatchStudioStore((state) => state.validation);
   const queue = useBatchStudioStore((state) => state.queue);
   const ai = useBatchStudioStore((state) => state.ai);
+  const tabHiddenDuringRun = useBatchStudioStore((state) => state.tabHiddenDuringRun);
+  const zipExporting = useBatchStudioStore((state) => state.zipExporting);
   const plans = batchStudioActions.previewEditPlans();
   const running = queue.status === 'running';
   const voiceConfig = config.voiceConfig ?? DEFAULT_VOICE_CONFIG;
   const bgmConfig = config.bgmConfig ?? DEFAULT_BGM_CONFIG;
+  const brandKit = { ...DEFAULT_BRAND_KIT, ...config.brandKit };
   const colorGradePreset = config.colorGradePreset ?? 'auto-rotate';
   const enableSpeedRamp = config.enableSpeedRamp ?? true;
+  const completedJobCount = queue.jobs.filter(
+    (job) => job.status === 'completed' && job.output,
+  ).length;
   const subtitleOverlay = scripts[0]?.overlay ?? DEFAULT_OVERLAY_STYLE;
   const bottomMarginPct = subtitleOverlay.bottomMarginPct ?? DEFAULT_OVERLAY_STYLE.bottomMarginPct;
   const karaokeHighlight =
@@ -134,6 +164,20 @@ export default function UnifiedStudioPage() {
     disabled: running,
     beforeUpload: (file) => {
       void batchStudioActions.loadBgmFile(file).then((result) => {
+        if (result.ok) void message.success(result.message);
+        else void message.error(result.message);
+      });
+      return false;
+    },
+  };
+
+  const logoUploadProps: UploadProps = {
+    accept: '.png,.webp,image/png,image/webp',
+    multiple: false,
+    showUploadList: false,
+    disabled: running,
+    beforeUpload: (file) => {
+      void batchStudioActions.loadLogoFile(file).then((result) => {
         if (result.ok) void message.success(result.message);
         else void message.error(result.message);
       });
@@ -526,6 +570,189 @@ export default function UnifiedStudioPage() {
             </Col>
           </Row>
         )}
+
+        <Divider titlePlacement="start" style={{ marginBlock: 16 }}>
+          Brand Kit Watermark &amp; CTA End-Card
+        </Divider>
+        <Row gutter={[16, 12]} align="middle">
+          <Col xs={24} md={12}>
+            <Typography.Text strong style={{ display: 'block', marginBottom: 8 }}>
+              Logo Watermark (.PNG / .WebP — lưu trong IndexedDB)
+            </Typography.Text>
+            <Space wrap align="center">
+              <Upload {...logoUploadProps}>
+                <Button icon={<PictureOutlined />} disabled={running}>
+                  {logo.fileName ? 'Đổi Logo' : 'Nạp Logo PNG/WebP'}
+                </Button>
+              </Upload>
+              {logo.previewUrl && (
+                <img
+                  src={logo.previewUrl}
+                  alt="Logo preview"
+                  style={{
+                    height: 30,
+                    maxWidth: 80,
+                    objectFit: 'contain',
+                    background: '#141414',
+                    padding: 3,
+                    borderRadius: 4,
+                  }}
+                />
+              )}
+              {logo.fileName && (
+                <>
+                  <Tag color={brandKit.logoEnabled ? 'blue' : 'default'}>{logo.fileName}</Tag>
+                  <Switch
+                    checked={brandKit.logoEnabled}
+                    disabled={running || !logo.blob}
+                    checkedChildren="Bật"
+                    unCheckedChildren="Tắt"
+                    onChange={(logoEnabled) => batchStudioActions.updateBrandKit({ logoEnabled })}
+                  />
+                  <Button
+                    size="small"
+                    danger
+                    icon={<DeleteOutlined />}
+                    disabled={running}
+                    onClick={() => void batchStudioActions.clearLogoFile()}
+                  >
+                    Xóa
+                  </Button>
+                </>
+              )}
+            </Space>
+            {logo.error && (
+              <Typography.Text type="danger" style={{ display: 'block', marginTop: 4 }}>
+                {logo.error}
+              </Typography.Text>
+            )}
+          </Col>
+          <Col xs={24} md={12}>
+            <Space style={{ marginBottom: 8 }}>
+              <Switch
+                checked={brandKit.endCardEnabled}
+                disabled={running}
+                onChange={(endCardEnabled) => batchStudioActions.updateBrandKit({ endCardEnabled })}
+              />
+              <Typography.Text strong>Cảnh kết CTA End-Card cuối video</Typography.Text>
+              {brandKit.endCardEnabled && (
+                <Tag color="volcano">{brandKit.endCardDurationSec.toFixed(1)}s cuối</Tag>
+              )}
+            </Space>
+            {brandKit.endCardEnabled && (
+              <Row gutter={[8, 8]}>
+                <Col xs={24} sm={12}>
+                  <Input
+                    size="small"
+                    value={brandKit.endCardHeadline}
+                    maxLength={LIMITS.maxEndCardHeadlineLength}
+                    disabled={running}
+                    placeholder="Tiêu đề CTA nổi bật"
+                    onChange={(e) =>
+                      batchStudioActions.updateBrandKit({ endCardHeadline: e.target.value })
+                    }
+                  />
+                </Col>
+                <Col xs={24} sm={12}>
+                  <Input
+                    size="small"
+                    value={brandKit.endCardSubtext}
+                    maxLength={LIMITS.maxEndCardSubtextLength}
+                    disabled={running}
+                    placeholder="Mô tả phụ kêu gọi hành động"
+                    onChange={(e) =>
+                      batchStudioActions.updateBrandKit({ endCardSubtext: e.target.value })
+                    }
+                  />
+                </Col>
+                <Col xs={14}>
+                  <Slider
+                    min={LIMITS.minEndCardDurationSec}
+                    max={LIMITS.maxEndCardDurationSec}
+                    step={0.1}
+                    value={brandKit.endCardDurationSec}
+                    disabled={running}
+                    onChange={(endCardDurationSec) =>
+                      batchStudioActions.updateBrandKit({ endCardDurationSec })
+                    }
+                  />
+                </Col>
+                <Col xs={10}>
+                  <Space size={4}>
+                    {['#FF4D4F', '#FA8C16', '#1677FF', '#52C41A'].map((color) => (
+                      <Button
+                        key={color}
+                        size="small"
+                        disabled={running}
+                        style={{
+                          width: 24,
+                          minWidth: 24,
+                          padding: 0,
+                          background: color,
+                          border:
+                            brandKit.endCardAccentColor.toLowerCase() === color.toLowerCase()
+                              ? '2px solid #000'
+                              : '1px solid #d9d9d9',
+                        }}
+                        aria-label={`Chọn màu CTA ${color}`}
+                        onClick={() =>
+                          batchStudioActions.updateBrandKit({ endCardAccentColor: color })
+                        }
+                      />
+                    ))}
+                  </Space>
+                </Col>
+              </Row>
+            )}
+          </Col>
+        </Row>
+
+        {logo.fileName && (
+          <Row gutter={[16, 12]} align="middle" style={{ marginTop: 10 }}>
+            <Col xs={24} md={8}>
+              <Typography.Text>Vị trí Logo (tự né Safe-Zone 9:16)</Typography.Text>
+              <Select<LogoPosition>
+                size="small"
+                value={brandKit.logoPosition}
+                disabled={running || !brandKit.logoEnabled}
+                style={{ display: 'block', width: '100%', marginTop: 6 }}
+                options={LOGO_POSITIONS.map((pos) => ({
+                  value: pos,
+                  label: LOGO_POSITION_LABELS[pos],
+                }))}
+                onChange={(logoPosition) => batchStudioActions.updateBrandKit({ logoPosition })}
+              />
+            </Col>
+            <Col xs={24} md={8}>
+              <Space style={{ width: '100%', justifyContent: 'space-between' }}>
+                <Typography.Text>Độ mờ Logo</Typography.Text>
+                <Tag>{Math.round(brandKit.logoOpacity * 100)}%</Tag>
+              </Space>
+              <Slider
+                min={10}
+                max={100}
+                step={5}
+                value={Math.round(brandKit.logoOpacity * 100)}
+                disabled={running || !brandKit.logoEnabled}
+                onChange={(val) => batchStudioActions.updateBrandKit({ logoOpacity: val / 100 })}
+              />
+            </Col>
+            <Col xs={24} md={8}>
+              <Space style={{ width: '100%', justifyContent: 'space-between' }}>
+                <Typography.Text>Kích thước Logo</Typography.Text>
+                <Tag>{brandKit.logoScalePct}% chiều rộng</Tag>
+              </Space>
+              <Slider
+                min={LIMITS.minLogoScalePct}
+                max={LIMITS.maxLogoScalePct}
+                step={1}
+                value={brandKit.logoScalePct}
+                disabled={running || !brandKit.logoEnabled}
+                onChange={(logoScalePct) => batchStudioActions.updateBrandKit({ logoScalePct })}
+              />
+            </Col>
+          </Row>
+        )}
       </Card>
 
       <Card
@@ -588,14 +815,28 @@ export default function UnifiedStudioPage() {
                   </Space>
                 }
                 extra={
-                  plan ? (
-                    <Tag color="purple">
-                      {STYLE_LABELS[plan.stylePreset]} · {plan.shots[0]?.transitionIn} ·{' '}
-                      {plan.shots.length} cảnh cắt
-                    </Tag>
-                  ) : (
-                    <Tag>Phong cách edit độc bản</Tag>
-                  )
+                  <Space wrap size="small">
+                    {plan ? (
+                      <Tag color="purple">
+                        {STYLE_LABELS[plan.stylePreset]} · {plan.shots[0]?.transitionIn} ·{' '}
+                        {plan.shots.length} cảnh cắt
+                      </Tag>
+                    ) : (
+                      <Tag>Phong cách edit độc bản</Tag>
+                    )}
+                    <Button
+                      size="small"
+                      icon={<ReloadOutlined />}
+                      disabled={running || !source.asset}
+                      onClick={() => {
+                        const res = batchStudioActions.reshuffleVideoPlan(script.slotIndex);
+                        if (res.ok) void message.success(res.message);
+                        else void message.warning(res.message);
+                      }}
+                    >
+                      Đổi tổ hợp cảnh
+                    </Button>
+                  </Space>
                 }
               >
                 <Row gutter={16}>
@@ -649,6 +890,74 @@ export default function UnifiedStudioPage() {
                     />
                   </Col>
                 </Row>
+                {plan && plan.shots.length > 0 && (
+                  <div style={{ marginTop: 12 }}>
+                    <Space
+                      style={{ width: '100%', justifyContent: 'space-between', marginBottom: 4 }}
+                    >
+                      <Typography.Text type="secondary" style={{ fontSize: 12 }}>
+                        Visual Shot Timeline ({plan.shots.length} cảnh ·{' '}
+                        {plan.colorGradePreset
+                          ? COLOR_GRADE_LABELS[plan.colorGradePreset]
+                          : STYLE_LABELS[plan.stylePreset]}
+                        )
+                      </Typography.Text>
+                      <Typography.Text type="secondary" style={{ fontSize: 11 }}>
+                        Rê chuột vào từng đoạn để xem mốc cắt &amp; tốc độ
+                      </Typography.Text>
+                    </Space>
+                    <div
+                      aria-label={`Visual Shot Timeline cho Video #${script.slotIndex + 1}`}
+                      style={{
+                        display: 'flex',
+                        gap: 3,
+                        height: 22,
+                        width: '100%',
+                        borderRadius: 6,
+                        overflow: 'hidden',
+                        background: '#f5f5f5',
+                        padding: 2,
+                      }}
+                    >
+                      {plan.shots.map((shot, shotIdx) => {
+                        const role = shot.roleTag ?? 'b-roll';
+                        const meta = ROLE_TAG_META[role];
+                        const widthPct =
+                          duration > 0
+                            ? (shot.durationSec / duration) * 100
+                            : 100 / plan.shots.length;
+                        return (
+                          <Tooltip
+                            key={`${script.slotIndex}-shot-${shotIdx}`}
+                            title={`Cảnh #${shotIdx + 1} (${meta.label}) • Nguồn ${shot.sourceStartSec.toFixed(1)}s–${shot.sourceEndSec.toFixed(1)}s • Tốc độ ${shot.playbackRate}x • Chuyển cảnh: ${shot.transitionIn}`}
+                          >
+                            <div
+                              style={{
+                                width: `${widthPct}%`,
+                                minWidth: 16,
+                                height: '100%',
+                                background: meta.color,
+                                borderRadius: 4,
+                                color: '#fff',
+                                fontSize: 10,
+                                fontWeight: 700,
+                                display: 'flex',
+                                alignItems: 'center',
+                                justifyContent: 'center',
+                                cursor: 'default',
+                                whiteSpace: 'nowrap',
+                                overflow: 'hidden',
+                                paddingInline: 4,
+                              }}
+                            >
+                              #{shotIdx + 1} · {shot.playbackRate}x
+                            </div>
+                          </Tooltip>
+                        );
+                      })}
+                    </div>
+                  </div>
+                )}
                 {(!hasContent ||
                   duration < 3 ||
                   issues.some((issue) => issue.severity === 'error')) && (
@@ -694,7 +1003,31 @@ export default function UnifiedStudioPage() {
           >
             Dừng toàn bộ
           </Button>
+          {completedJobCount > 0 && (
+            <Button
+              type="default"
+              icon={<FileZipOutlined />}
+              loading={zipExporting}
+              disabled={running || zipExporting}
+              onClick={() =>
+                void batchStudioActions.downloadCurrentBatchZip().then((res) => {
+                  if (res.ok) void message.success(res.message);
+                  else void message.error(res.message);
+                })
+              }
+            >
+              Tải toàn bộ lô (.ZIP) ({completedJobCount})
+            </Button>
+          )}
         </Space>
+        {tabHiddenDuringRun && running && (
+          <Alert
+            type="warning"
+            showIcon
+            title="Phát hiện bạn vừa chuyển sang tab khác khi đang dựng video — hãy giữ tab này hiển thị để trình duyệt không bóp tốc độ khung hình."
+            style={{ marginBottom: 16 }}
+          />
+        )}
         {!validation.canQueue && (
           <Alert
             type="warning"

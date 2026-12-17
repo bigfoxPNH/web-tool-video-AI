@@ -11,6 +11,7 @@
 import {
   CONTRACT_VERSION,
   DEFAULT_BGM_CONFIG,
+  DEFAULT_BRAND_KIT,
   DEFAULT_OVERLAY_STYLE,
   DEFAULT_VOICE_CONFIG,
   type BatchConfigContract,
@@ -55,6 +56,7 @@ export const FIXTURE_BATCH_CONFIG: Readonly<BatchConfigContract> = Object.freeze
   enableSpeedRamp: true,
   voiceConfig: Object.freeze({ ...DEFAULT_VOICE_CONFIG }),
   bgmConfig: Object.freeze({ ...DEFAULT_BGM_CONFIG }),
+  brandKit: Object.freeze({ ...DEFAULT_BRAND_KIT }),
 });
 
 /** 3. Golden `VideoScriptItem[]` (contiguous `slotIndex` 0..2, fits 6s clips cleanly). */
@@ -179,6 +181,9 @@ export function createFixtureManifest(
       bgmConfig: FIXTURE_BATCH_CONFIG.bgmConfig
         ? { ...FIXTURE_BATCH_CONFIG.bgmConfig }
         : { ...DEFAULT_BGM_CONFIG },
+      brandKit: FIXTURE_BATCH_CONFIG.brandKit
+        ? { ...FIXTURE_BATCH_CONFIG.brandKit }
+        : { ...DEFAULT_BRAND_KIT },
     },
     scripts: FIXTURE_VIDEO_SCRIPTS.map((slot) => ({ ...slot, overlay: { ...slot.overlay } })),
     ...overrides,

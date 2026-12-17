@@ -1,11 +1,33 @@
-# AI Video Batch Studio
+# `web-tool-video-AI` — AI Video Batch Studio (`v3.0.0`)
 
-Web Tool sản xuất video ngắn hàng loạt từ **01 video suộc gốc**, chạy **100% cục bộ trên trình duyệt** (Zero Backend, Local-First) theo kiến trúc **Client-Side Modular & Contract-Driven**.
+Web Tool sản xuất video ngắn hàng loạt chuyên nghiệp từ **01 video suộc gốc `.mp4`**, chạy **100% cục bộ trên trình duyệt** (Zero Backend, Local-First) theo kiến trúc **Client-Side Modular & Contract-Driven**.
+
+- **Live Demo (GitHub Pages)**: https://bigfoxpnh.github.io/web-tool-video-AI/
+
+## Deploy tự động lên GitHub Pages
+
+Workflow [.github/workflows/deploy-pages.yml](./.github/workflows/deploy-pages.yml) tự động build (`npm ci` → `npm run build`) và phát hành thư mục `dist/` mỗi khi push vào nhánh `main` (hoặc chạy tay qua **Actions → Deploy to GitHub Pages → Run workflow**).
+
+Để kích hoạt lần đầu trên GitHub:
+
+1. Mở **Settings → Pages** của repository `web-tool-video-AI`.
+2. Ở mục **Build and deployment → Source**, chọn **GitHub Actions**.
+3. Push lên nhánh `main` (hoặc kích hoạt `workflow_dispatch`) — ứng dụng sẽ có mặt tại https://bigfoxpnh.github.io/web-tool-video-AI/.
+
+## Tính năng nổi bật (v3.0.0 — Hoàn tất 16/16 Task)
+
+- **Deep Source Video Analyzer (`TASK-011`)**: Quét offscreen `96×54` phát hiện chuyển cảnh thật, chấm điểm độ sáng/độ nét/chuyển động, tự động lọc cảnh tối/mờ (`low-quality`) và nhận diện đỉnh âm thanh cắt đúng nhịp.
+- **Smart Auto-Edit Planner (`TASK-010`, `TASK-013`, `TASK-015`)**: Tự lập tổ hợp cảnh độc bản không trùng lặp cho `N` video, hỗ trợ **Cinema Color Grading** (`Clean Bright`, `Warm Luxury`, `Viral Contrast`, `Film Matte`, `Auto-Rotate`), **Speed Ramp tự động** (`0.85x` cận cảnh, `1.2x`–`1.25x` B-roll, `1.0x` hành động), **Visual Shot Timeline** và nút **Đổi tổ hợp cảnh** 1 chạm cho từng video.
+- **Bottom-Locked CapCut Subtitle Engine (`TASK-012`)**: Khóa phụ đề dưới cùng (`bottomMarginPct` `4%–28%`, preset _Sát đáy 8%_ / _Né Safe-Zone 22%_), tối đa 2 dòng ngắn, hiệu ứng **Karaoke highlight từng từ** kèm pop-in sắc nét.
+- **Cinema FX, Brand Kit & CTA End-Card (`TASK-013`, `TASK-015`)**: 3 chuyển cảnh pro trên Canvas (`whip-pan`, `zoom-blur`, `light-leak`), đóng dấu **Watermark Logo** PNG/WebP tự né Safe-Zone 9:16 (lưu cục bộ trên IndexedDB) và cảnh kết **CTA End-Card**.
+- **BGM & Auto-Ducking Audio Mastering (`TASK-014`)**: Trộn nhạc nền `.mp3`/`.wav` cục bộ, lặp mượt theo thời lượng video, nén âm chống vỡ tiếng (`DynamicsCompressorNode`), tự hạ âm mượt `0.25s` khi có giọng đọc AI TTS / tiếng gốc cao và fade-out cuối video.
+- **AI BYOK & Voiceover (`TASK-008`, `TASK-009`)**: Sinh biến thể kịch bản/hook & giọng đọc AI TTS chuẩn OpenAI-compatible (API Key chỉ lưu tạm trong `sessionStorage`).
+- **Production Turbo (`TASK-016`)**: Đóng gói tải 1 chạm **Batch `.ZIP`** chuẩn PKZIP thuần TypeScript (Store mode + CRC32 kèm `batch-manifest.json`), chống ngủ màn hình (**Screen Wake Lock**) + cảnh báo rời tab khi render, và **WebCodecs Turbo Renderer (Experimental)** tự động fallback liền mạch.
 
 ## Công nghệ cốt lõi
 
 - **React 19** + **TypeScript (`strict`)**
-- **Ant Design 6** (giao diện tiếng Việt)
+- **Ant Design 6** (giao diện tiếng Việt thống nhất)
 - **Vite 8** + **Vitest** + **ESLint 10** + **Prettier**
 - Trình quản lý gói: **chỉ dùng `npm`** (`package-lock.json`), chuẩn xuống dòng **`LF`**
 
@@ -17,7 +39,7 @@ npm install
 npm run dev
 ```
 
-Mở trình duyệt tại URL Vite hiển thị, bấm **Dùng dữ liệu mẫu** ở Bước 1 để trình duyệt tự sinh video suộc mẫu + nạp 3 kịch bản chuẩn, kiểm định `DATA-CONTRACT` và chạy thử toàn bộ hàng đợi mà không cần chuẩn bị file video trước.
+Mở trình duyệt tại URL Vite hiển thị, kéo thả file `.mp4` gốc hoặc bấm **Dùng video MP4 mẫu** để kiểm thử toàn bộ luồng phân tích suộc gốc, lập Visual Shot Timeline, dựng video đa cảnh và tải gói `.ZIP`.
 
 ## 5 lệnh kiểm tra chuẩn
 
@@ -33,16 +55,16 @@ npm run build
 
 ```text
 src/
-├── domain/          # 4 hợp đồng DATA-CONTRACT, bộ kiểm định thuần TS & fixtures chuẩn
-├── adapters/        # Cổng VideoRenderAdapter & BrowserCanvasAdapter (Canvas + MediaRecorder)
-├── services/        # mediaInspector, batchQueueEngine, storageService (localStorage + IndexedDB)
+├── domain/          # Hợp đồng DATA-CONTRACT (Source, Config, Script, Job, Analysis, BrandKit), validators & fixtures
+├── adapters/        # VideoRenderAdapter, ProEditorCanvasAdapter, WebCodecsTurboAdapter, BrowserCanvasAdapter, AiVoiceCanvasAdapter, TTS & AI Script
+├── services/        # sourceVideoAnalyzer, smartEditPlanner, audioMasteringService, zipExportService, wakeLockService, batchQueueEngine, mediaInspector, storageService
 ├── features/
 │   └── video-batch/
 │       ├── state/       # Cầu nối duy nhất giữa React UI và tầng nghiệp vụ
-│       ├── pages/       # 4 màn hình: SourceSetup, ScriptEditor, BatchRunner, ExportHistory
-│       └── components/  # SourcePreviewCard, ScriptSlotForm, JobProgressTable
+│       ├── pages/       # UnifiedStudioPage, ExportHistoryPage & các màn hình nâng cao
+│       └── components/  # SourcePreviewCard (Safe-Zone 9:16), ScriptSlotForm, JobProgressTable
 ├── app/             # App.tsx, StudioShell.tsx
 └── shared/          # Formatters thuần
 ```
 
-Xem chi tiết tại [AGENTS.md](./AGENTS.md), [docs/SYSTEM-DESIGN.md](./docs/SYSTEM-DESIGN.md), [docs/DATA-CONTRACT.md](./docs/DATA-CONTRACT.md), [docs/SECURITY.md](./docs/SECURITY.md) và [docs/WORKFLOW.md](./docs/WORKFLOW.md).
+Xem chi tiết tại [AGENTS.md](./AGENTS.md), [docs/TASKS.md](./docs/TASKS.md), [docs/SYSTEM-DESIGN.md](./docs/SYSTEM-DESIGN.md), [docs/DATA-CONTRACT.md](./docs/DATA-CONTRACT.md), [docs/SECURITY.md](./docs/SECURITY.md) và [docs/WORKFLOW.md](./docs/WORKFLOW.md).

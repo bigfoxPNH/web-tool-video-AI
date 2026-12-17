@@ -31,6 +31,9 @@ Tài liệu này mô tả chính xác 4 hợp đồng dữ liệu cốt lõi và
 | `bgmConfig.baseVolume`          | `0` – `1`                          | Âm lượng nhạc nền mặc định (`0.35`)                       |
 | `bgmConfig.duckedVolume`        | `0` – `1`                          | Mức hạ âm lượng nhạc nền khi có lời (`0.12`)              |
 | `bgmConfig.fadeOutSec`          | `0` – `10` giây                    | Thời lượng giảm âm tuyến tính cuối video (mặc định `1.5`) |
+| `brandKit.logoOpacity`          | `0.1` – `1.0`                      | Độ mờ logo watermark (mặc định `0.75`)                    |
+| `brandKit.logoScalePct`         | `6` – `25` (%)                     | Tỷ lệ rộng logo so với chiều rộng video (mặc định `14%`)  |
+| `brandKit.endCardDurationSec`   | `1.5` – `3.0` giây                 | Thời lượng cảnh kết CTA End-Card (mặc định `2.0s`)        |
 
 ---
 
@@ -91,6 +94,7 @@ Hàm kiểm định: `validateSourceAnalysisContract(input, path?)`.
 | `enableSpeedRamp?`    | `boolean`             | Tuỳ chọn (mặc định `true`): bật/tắt tự động chỉnh tốc độ theo `roleTag` của cảnh                                            |
 | `voiceConfig?`        | `VoiceConfigContract` | Tuỳ chọn (tương thích ngược với bản nháp cũ chưa có trường này): cấu hình giọng đọc AI TTS & trộn âm thanh                  |
 | `bgmConfig?`          | `BgmConfigContract`   | Tuỳ chọn (tương thích ngược): cấu hình nhạc nền `.mp3`/`.wav` & Auto-Ducking Audio Mastering (TASK-014)                     |
+| `brandKit?`           | `BrandKitContract`    | Tuỳ chọn (tương thích ngược): cấu hình Logo Watermark (PNG/WebP trong IndexedDB) & CTA End-Card cuối video (TASK-015)       |
 
 **Chi tiết `VoiceConfigContract` (tuỳ chọn trong `BatchConfigContract`)**:
 
@@ -112,6 +116,21 @@ Hàm kiểm định: `validateSourceAnalysisContract(input, path?)`.
 | `baseVolume`   | `number`         | `0.35`   | Âm lượng nền bình thường trong `[0, 1]`                                  |
 | `duckedVolume` | `number`         | `0.12`   | Âm lượng hạ mượt (0.25s) khi có giọng đọc TTS hoặc biên độ tiếng gốc cao |
 | `fadeOutSec`   | `number`         | `1.5`    | Thời gian `linearRampToValueAtTime(0)` cuối video trong `[0, 10]` giây   |
+
+**Chi tiết `BrandKitContract` (tuỳ chọn trong `BatchConfigContract` — TASK-015)**:
+
+| Trường               | Kiểu             | Mặc định                                    | Ràng buộc bắt buộc                                                                 |
+| -------------------- | ---------------- | ------------------------------------------- | ---------------------------------------------------------------------------------- |
+| `logoEnabled`        | `boolean`        | `false`                                     | Bật/tắt đóng dấu Logo Watermark lên mọi khung hình                                 |
+| `logoFileName?`      | `string \| null` | `null`                                      | Tên file ảnh PNG/WebP lưu tạm trong bộ nhớ phiên/IndexedDB (không lưu base64 ở LS) |
+| `logoPosition`       | `LogoPosition`   | `'top-left'`                                | Một trong: `'top-left' \| 'top-right' \| 'bottom-left' \| 'bottom-right'`          |
+| `logoOpacity`        | `number`         | `0.75`                                      | Số hữu hạn trong `[0.1, 1.0]`                                                      |
+| `logoScalePct`       | `number`         | `14`                                        | Tỷ lệ chiều rộng logo trong `[6, 25]` (% chiều rộng khung hình, tự né Safe-Zone)   |
+| `endCardEnabled`     | `boolean`        | `false`                                     | Bật/tắt cảnh kết CTA End-Card ở cuối video                                         |
+| `endCardDurationSec` | `number`         | `2.0`                                       | Số hữu hạn trong `[1.5, 3.0]` giây                                                 |
+| `endCardHeadline`    | `string`         | `'Đặt mua ngay hôm nay!'`                   | Bắt buộc khi bật End-Card, ≤ `80` ký tự                                            |
+| `endCardSubtext`     | `string`         | `'Bấm vào giỏ hàng hoặc liên kết bên dưới'` | ≤ `140` ký tự                                                                      |
+| `endCardAccentColor` | `string`         | `'#FF4D4F'`                                 | Mã màu hex `#rgb` hoặc `#rrggbb` cho nút CTA nổi bật                               |
 
 **Cảnh báo (`warning`, không chặn chạy)**:
 
