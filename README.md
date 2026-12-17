@@ -1,4 +1,4 @@
-# `web-tool-video-AI` — AI Video Batch Studio (`v4.0.0`)
+# `web-tool-video-AI` — AI Video Batch Studio (`v4.2.0`)
 
 Web Tool sản xuất video ngắn hàng loạt chuyên nghiệp từ **01 hoặc nhiều video suộc gốc `.mp4` (tối đa 20 file)**, chạy **100% cục bộ trên trình duyệt** (Zero Backend, Local-First) theo kiến trúc **Client-Side Modular & Contract-Driven**.
 
@@ -14,7 +14,10 @@ Workflow [.github/workflows/deploy-pages.yml](./.github/workflows/deploy-pages.y
 2. Ở mục **Build and deployment → Source**, chọn **GitHub Actions**.
 3. Push lên nhánh `main` (hoặc kích hoạt `workflow_dispatch`) — ứng dụng sẽ có mặt tại https://bigfoxpnh.github.io/web-tool-video-AI/.
 
-## Tính năng nổi bật (v4.0.0 — Hoàn tất 20/20 Task)
+## Tính năng nổi bật (v4.2.0 — Hoàn tất 22/22 Task)
+
+- **1-Click Product-to-Batch Factory & Per-Video Voice Rotation (`TASK-022`)**: Chỉ cần nhập 1 bộ thông tin sản phẩm (tên sản phẩm, khách hàng mục tiêu, 3 USP, ưu đãi/CTA — hoặc bấm **"Điền mẫu Flyco"**), sinh hàng loạt kịch bản xoay vòng **6 góc bán hàng** (`Nỗi đau`, `Review thực tế`, `So sánh`, `Quà tặng`, `Flash Sale`, `Soi tính năng`) với **0% trùng câu Hook**, khớp 5 nhịp `scriptBeatAnalyzer`, tự cân độ dài chuẩn `15s` / `30s` / `45s`, tự xoay vòng 6 giọng Nam/Nữ (`voiceOverride`) không trùng giữa các video liền kề và bấm **1-Click** để dựng thẳng toàn bộ lô 100% cục bộ không cần API Key.
+- **Precision TTS Word-Timing Sync & Broadcast Subtitle Polish (`TASK-021`)**: Đồng bộ phụ đề Karaoke từng từ theo mốc thời gian thật từ Local TTS Server v2 (`/v1/audio/speech-with-timings` kèm fallback `404`), ánh xạ giữ chữ gốc đẹp (`Flyco`, `3D`, `IPX7`), mặc định tắt tiếng gốc video suộc (`sourceAudioVolume = 0`) tránh lẫn nhạc nền và thuật toán cân 2 dòng phụ đề chống rớt từ lẻ trong vùng an toàn TikTok/Reels.
 
 - **Content-Aware Cinema Engine (`TASK-020`)**: Phân tích sâu độ nét, phơi sáng, độ ổn định và chữ ký thị giác 12 chiều cho từng Moment Window (`2.5s–4.5s`); tự tách kịch bản tiếng Việt thành các nhịp nội dung (`Hook`, `Cận cảnh SP`, `Hành động`, `Lợi ích`, `CTA`), chọn cảnh khớp ý định với khóa **chống lặp tuyệt đối** (khoảng cách ≥ 1.5s, chống trùng chữ ký thị giác & chống lặp chéo batch) và dựng siêu mượt nhờ **Pre-Seek Lookahead** đệm kép, **Frame-Safety Guard**, đồng bộ clock `AudioContext` và tối ưu GPU 1/4-scale cho hiệu ứng blur.
 - **Seamless Local Vietnamese TTS & Guaranteed Audio Muxing (`TASK-018`, `TASK-019`)**: Hỗ trợ server TTS tiếng Việt cục bộ miễn phí (`http://127.0.0.1:5050/v1`, 6 giọng Hoài My / Nam Minh) kèm kiểm tra kết nối realtime và cấu hình trực tiếp tại Mục 3 không cần BYOK key; đảm bảo `MediaRecorder` luôn nhận đủ track video + audio (`vp9,opus`/`vp8,opus`) khi trộn giọng đọc AI + nhạc nền BGM + tiếng gốc.
@@ -60,9 +63,9 @@ npm run build
 
 ```text
 src/
-├── domain/          # Hợp đồng DATA-CONTRACT (Source, Config, Script, Job, Analysis, BrandKit), validators & fixtures
+├── domain/          # Hợp đồng DATA-CONTRACT (Source, Config, Script, ProductBrief, Job, Analysis, BrandKit), validators, formatters & fixtures
 ├── adapters/        # VideoRenderAdapter, ProEditorCanvasAdapter, WebCodecsTurboAdapter, BrowserCanvasAdapter, AiVoiceCanvasAdapter, TTS & AI Script
-├── services/        # sourceVideoAnalyzer, scriptBeatAnalyzer, smartEditPlanner, audioMasteringService, zipExportService, wakeLockService, batchQueueEngine, mediaInspector, storageService
+├── services/        # productBatchFactoryService, sourceVideoAnalyzer, scriptBeatAnalyzer, smartEditPlanner, audioMasteringService, zipExportService, wakeLockService, batchQueueEngine, mediaInspector, storageService
 ├── features/
 │   └── video-batch/
 │       ├── state/       # Cầu nối duy nhất giữa React UI và tầng nghiệp vụ

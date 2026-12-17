@@ -55,6 +55,7 @@ import {
   DEFAULT_OVERLAY_STYLE,
   DEFAULT_VOICE_CONFIG,
   LIMITS,
+  createEmptyProductBrief,
   createEmptyVideoScriptItem,
   type BatchConfigContract,
   type BatchManifestContract,
@@ -63,9 +64,11 @@ import {
   type BrandKitContract,
   type ExportHistoryEntry,
   type OverlayStyle,
+  type ProductBriefContract,
   type QueueSnapshot,
   type SourceAnalysisContract,
   type SourceAssetContract,
+  type TtsVoice,
   type ValidatedBatchManifest,
   type ValidationIssue,
   type ValidationResult,
@@ -84,12 +87,18 @@ import {
   parseScriptsImport,
   validateBatchConfigContract,
   validateBatchManifest,
+  validateProductBrief,
   validateSourceAssetContract,
   validateVideoScriptList,
 } from '../../../domain/validators';
 import { isSupportedBgmFile } from '../../../services/audioMasteringService';
 import { BatchQueueEngine } from '../../../services/batchQueueEngine';
 import { captureThumbnail, inspectSourceFile } from '../../../services/mediaInspector';
+import {
+  buildProductBatchScripts,
+  enrichBatchScriptsWithByokLlm,
+  getSampleProductBrief,
+} from '../../../services/productBatchFactoryService';
 import { buildUniqueEditPlans, reshuffleSingleVideoPlan } from '../../../services/smartEditPlanner';
 import {
   SourceAnalysisAbortedError,
@@ -223,6 +232,10 @@ export interface BatchStudioState {
   logo: LogoAssetState;
   config: BatchConfigContract;
   scripts: VideoScriptItem[];
+  /** Product brief for 1-Click Product-to-Batch Factory (TASK-022, persisted in localStorage). */
+  productBrief: ProductBriefContract;
+  /** True while optional BYOK LLM enrichment is running in 1-Click Factory. */
+  factoryGenerating: boolean;
   /** Per-slot reshuffled edit plans (TASK-015) so 1-click reshuffle leaves other slots untouched. */
   planOverrides: Record<number, VideoEditPlanContract>;
   validation: ValidationState;
@@ -453,6 +466,13 @@ function createInitialState(restoreDraft: boolean): BatchStudioState {
   };
   const scripts = resizeScripts(draft ? cloneScripts(draft.scripts) : [], config.videoCount);
   const source = emptySource(draft?.sourceAsset ?? null);
+  const productBrief: ProductBriefContract = draft?.productBrief
+    ? {
+        ...draft.productBrief,
+        uspList: [...draft.productBrief.uspList] as [string, string, string],
+        selectedAngles: [...draft.productBrief.selectedAngles],
+      }
+    : createEmptyProductBrief();
 
   return {
     step: 'source',
@@ -472,6 +492,8 @@ function createInitialState(restoreDraft: boolean): BatchStudioState {
     },
     config,
     scripts,
+    productBrief,
+    factoryGenerating: false,
     planOverrides: {},
     validation: computeValidation(source, config, scripts),
     manifest: null,
@@ -517,6 +539,7 @@ function schedulePersist(): void {
       ...(poolAssets.length > 0 ? { sourceAssets: poolAssets } : {}),
       config: state.config,
       scripts: state.scripts,
+      productBrief: state.productBrief,
     });
     setState({ draftSavedAt: new Date().toISOString() });
   }, 350);
@@ -1292,6 +1315,152 @@ export const batchStudioActions = {
         : slot,
     );
     commitInputs({ scripts });
+  },
+
+  // ── 1-Click Product-to-Batch Factory (TASK-022) ───────────────────────────
+
+  updateProductBrief(patch: Partial<ProductBriefContract>): void {
+    const nextBrief: ProductBriefContract = {
+      ...state.productBrief,
+      ...patch,
+      uspList: patch.uspList
+        ? ([patch.uspList[0] ?? '', patch.uspList[1] ?? '', patch.uspList[2] ?? ''] as [
+            string,
+            string,
+            string,
+          ])
+        : ([...state.productBrief.uspList] as [string, string, string]),
+      selectedAngles: patch.selectedAngles
+        ? [...patch.selectedAngles]
+        : [...state.productBrief.selectedAngles],
+    };
+    setState({ productBrief: nextBrief });
+    schedulePersist();
+  },
+
+  fillSampleProductBrief(): ActionResult {
+    const sample = getSampleProductBrief();
+    setState({ productBrief: sample });
+    schedulePersist();
+    return {
+      ok: true,
+      message: `Đã điền nhanh bộ mẫu "${sample.productName}" (3 USP chuẩn bán hàng).`,
+    };
+  },
+
+  updateScriptVoiceOverride(scriptId: string, voice?: TtsVoice): void {
+    const parsedIndex = Number.parseInt(String(scriptId).replace(/^slot-/iu, ''), 10);
+    if (!Number.isInteger(parsedIndex) || parsedIndex < 0) return;
+    const scripts = state.scripts.map((slot) => {
+      if (slot.slotIndex !== parsedIndex) return slot;
+      const next: VideoScriptItem = { ...slot, overlay: { ...slot.overlay } };
+      if (voice) {
+        next.voiceOverride = voice;
+      } else {
+        delete next.voiceOverride;
+      }
+      return next;
+    });
+    commitInputs({ scripts });
+  },
+
+  async generateBatchFromProductBrief(
+    options: { useByokLlm?: boolean; targetDurationSec?: number } = {},
+  ): Promise<ActionResult> {
+    if (engine.isRunning) {
+      return { ok: false, message: 'Không thể sinh kịch bản khi hàng đợi đang chạy.' };
+    }
+    const validated = validateProductBrief(state.productBrief);
+    if (!validated.ok) {
+      return {
+        ok: false,
+        message: validated.issues.map((issue) => issue.message).join(' · '),
+        issues: validated.issues,
+      };
+    }
+
+    const brief = validated.value;
+    const count = state.config.videoCount;
+    const targetDurationSec =
+      options.targetDurationSec ??
+      (state.config.clipDurationSec >= 10 ? state.config.clipDurationSec : 30);
+    const baseVoice = state.config.voiceConfig?.voice ?? DEFAULT_VOICE_CONFIG.voice;
+
+    let generatedScripts: VideoScriptItem[];
+    let note = '';
+
+    if (options.useByokLlm) {
+      setState({ factoryGenerating: true });
+      try {
+        const res = await enrichBatchScriptsWithByokLlm(brief, {
+          count,
+          targetDurationSec,
+          seed: state.config.seed,
+          baseVoice,
+          provider: state.ai.provider,
+          aspectRatio: state.config.aspectRatio,
+          source: state.source.asset,
+        });
+        generatedScripts = res.scripts;
+        note = res.usedByokLlm
+          ? ' (tối ưu bằng BYOK LLM)'
+          : res.fallbackReason
+            ? ` (dùng bộ cục bộ: ${res.fallbackReason})`
+            : '';
+      } finally {
+        setState({ factoryGenerating: false });
+      }
+    } else {
+      generatedScripts = buildProductBatchScripts(brief, {
+        count,
+        targetDurationSec,
+        seed: state.config.seed,
+        baseVoice,
+      });
+    }
+
+    const nextConfig: BatchConfigContract = {
+      ...state.config,
+      videoCount: generatedScripts.length,
+      clipDurationSec: targetDurationSec,
+    };
+
+    commitInputs({
+      config: nextConfig,
+      scripts: generatedScripts,
+    });
+    setState({ planOverrides: {} });
+
+    // Rebuild unique edit plans immediately if source MP4 is already loaded.
+    if (state.source.asset) {
+      batchStudioActions.previewEditPlans();
+    }
+
+    const voiceNote = brief.autoRotateVoices ? ' · đã tự xoay vòng giọng Nam/Nữ' : '';
+    return {
+      ok: true,
+      message: `Đã sinh ${generatedScripts.length} kịch bản đa góc (${targetDurationSec}s)${voiceNote}${note}.`,
+    };
+  },
+
+  async oneClickProduceBatch(
+    options: { useByokLlm?: boolean; targetDurationSec?: number } = {},
+  ): Promise<ActionResult> {
+    if (engine.isRunning) {
+      return { ok: false, message: 'Hàng đợi đang chạy.' };
+    }
+    if (!state.validation.sourceReady || !state.source.file) {
+      return {
+        ok: false,
+        message:
+          'Chưa nạp video nguồn! Hãy kéo thả ít nhất 1 file .MP4 (hoặc bấm "Dùng video MP4 mẫu") ở Mục 1 trước khi bấm 1-Click.',
+      };
+    }
+    const generated = await batchStudioActions.generateBatchFromProductBrief(options);
+    if (!generated.ok) {
+      return generated;
+    }
+    return await batchStudioActions.startBatch();
   },
 
   previewEditPlans(): VideoEditPlanContract[] {

@@ -77,6 +77,19 @@ export const DEFAULT_CLOUD_TTS_BASE_URL = 'https://api.openai.com/v1';
 export const TTS_VOICES = ['alloy', 'nova', 'shimmer', 'echo', 'onyx', 'fable'] as const;
 export type TtsVoice = (typeof TTS_VOICES)[number];
 
+export const MARKETING_ANGLES = [
+  'pain-point',
+  'honest-review',
+  'comparison',
+  'gift-lifestyle',
+  'flash-sale-fomo',
+  'feature-deep-dive',
+] as const;
+export type MarketingAngle = (typeof MARKETING_ANGLES)[number];
+
+export const PRODUCT_TONE_STYLES = ['energetic-tiktok', 'expert-review', 'luxury-minimal'] as const;
+export type ProductToneStyle = (typeof PRODUCT_TONE_STYLES)[number];
+
 export const EDIT_STYLE_PRESETS = [
   'dynamic-fast',
   'cinematic-smooth',
@@ -169,6 +182,10 @@ export const LIMITS = {
   maxEndCardDurationSec: 3,
   maxEndCardHeadlineLength: 80,
   maxEndCardSubtextLength: 140,
+  maxProductNameLength: 120,
+  maxTargetAudienceLength: 200,
+  maxUspLength: 200,
+  maxOfferCtaLength: 220,
 } as const;
 
 // ─── 1. SourceAssetContract ───────────────────────────────────────────────────
@@ -355,6 +372,17 @@ export interface OverlayStyle {
   backgroundOpacity: number;
 }
 
+/** Product brief contract powering 1-Click Product-to-Batch Factory (TASK-022). */
+export interface ProductBriefContract {
+  productName: string;
+  targetAudience: string;
+  uspList: [string, string, string];
+  offerCta: string;
+  toneStyle: ProductToneStyle;
+  autoRotateVoices: boolean;
+  selectedAngles: MarketingAngle[];
+}
+
 /** Script & overlay specification for exactly one output video (`slotIndex` is 0-based). */
 export interface VideoScriptItem {
   slotIndex: number;
@@ -372,6 +400,10 @@ export interface VideoScriptItem {
   /** Optional manual start offset in the source video (seconds). `null` → strategy decides. */
   startOffsetSec: number | null;
   overlay: OverlayStyle;
+  /** Optional marketing angle tag assigned by 1-Click Factory (TASK-022). */
+  marketingAngle?: MarketingAngle;
+  /** Optional per-video TTS voice override; falls back to `voiceConfig.voice` (TASK-022). */
+  voiceOverride?: TtsVoice;
 }
 
 export interface SceneShotContract {
@@ -531,6 +563,8 @@ export interface SessionDraft {
   sourceAssets?: SourceAssetContract[];
   config: BatchConfigContract;
   scripts: VideoScriptItem[];
+  /** Optional product brief persisted for 1-Click Factory (TASK-022). */
+  productBrief?: ProductBriefContract;
 }
 
 // ─── Validation Result Types ──────────────────────────────────────────────────
@@ -624,6 +658,28 @@ export const DEFAULT_BATCH_CONFIG: Readonly<BatchConfigContract> = Object.freeze
   brandKit: DEFAULT_BRAND_KIT,
   multiSourceStrategy: 'cross-mix-all',
 });
+
+export const DEFAULT_PRODUCT_BRIEF: Readonly<ProductBriefContract> = Object.freeze({
+  productName: '',
+  targetAudience: '',
+  uspList: ['', '', ''] as [string, string, string],
+  offerCta: '',
+  toneStyle: 'energetic-tiktok',
+  autoRotateVoices: true,
+  selectedAngles: [...MARKETING_ANGLES],
+});
+
+export function createEmptyProductBrief(): ProductBriefContract {
+  return {
+    productName: '',
+    targetAudience: '',
+    uspList: ['', '', ''],
+    offerCta: '',
+    toneStyle: 'energetic-tiktok',
+    autoRotateVoices: true,
+    selectedAngles: [...MARKETING_ANGLES],
+  };
+}
 
 export function createEmptyVideoScriptItem(slotIndex: number): VideoScriptItem {
   return {

@@ -38,6 +38,8 @@ const UI_FORBIDDEN = [
       '**/services/zipExportService.ts',
       '**/services/wakeLockService',
       '**/services/wakeLockService.ts',
+      '**/services/productBatchFactoryService',
+      '**/services/productBatchFactoryService.ts',
     ],
     message: 'UI layer must not touch services/adapters. Go through the store (state/).',
   },

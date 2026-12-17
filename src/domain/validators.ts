@@ -19,17 +19,20 @@ import {
   DEFAULT_BGM_CONFIG,
   DEFAULT_BRAND_KIT,
   DEFAULT_OVERLAY_STYLE,
+  DEFAULT_PRODUCT_BRIEF,
   DEFAULT_VOICE_CONFIG,
   EDIT_STYLE_PRESETS,
   FRAME_RATES,
   JOB_STATUSES,
   LIMITS,
   LOGO_POSITIONS,
+  MARKETING_ANGLES,
   MULTI_SOURCE_STRATEGIES,
   NARRATIVE_BEAT_INTENTS,
   OUTPUT_FORMATS,
   OVERLAY_BACKDROP_STYLES,
   OVERLAY_POSITIONS,
+  PRODUCT_TONE_STYLES,
   SEGMENT_STRATEGIES,
   SHOT_MOTION_EFFECTS,
   SHOT_TRANSITIONS,
@@ -46,10 +49,13 @@ import {
   type ColorGradePreset,
   type JobStatus,
   type LogoPosition,
+  type MarketingAngle,
   type MultiSourceStrategy,
   type NarrativeBeatIntent,
   type OverlayBackdropStyle,
   type OverlayStyle,
+  type ProductBriefContract,
+  type ProductToneStyle,
   type RenderJobContract,
   type RenderOutputMeta,
   type SceneShotContract,
@@ -1051,6 +1057,103 @@ export function validateSourceAnalysisContract(
   }));
 }
 
+export function validateProductBrief(
+  input: unknown,
+  path = 'productBrief',
+): ValidationResult<ProductBriefContract> {
+  const c = new IssueCollector();
+  if (!isRecord(input)) {
+    c.error(path, 'required', 'Thiếu thông tin sản phẩm (ProductBriefContract).');
+    return c.result(() => input as never);
+  }
+
+  const {
+    productName,
+    targetAudience = DEFAULT_PRODUCT_BRIEF.targetAudience,
+    uspList,
+    offerCta = DEFAULT_PRODUCT_BRIEF.offerCta,
+    toneStyle = DEFAULT_PRODUCT_BRIEF.toneStyle,
+    autoRotateVoices = DEFAULT_PRODUCT_BRIEF.autoRotateVoices,
+    selectedAngles = [...MARKETING_ANGLES],
+  } = input;
+
+  checkText(
+    c,
+    `${path}.productName`,
+    productName,
+    LIMITS.maxProductNameLength,
+    'Tên sản phẩm',
+    true,
+  );
+  checkText(
+    c,
+    `${path}.targetAudience`,
+    targetAudience,
+    LIMITS.maxTargetAudienceLength,
+    'Khách hàng mục tiêu',
+  );
+  checkText(c, `${path}.offerCta`, offerCta, LIMITS.maxOfferCtaLength, 'Ưu đãi / CTA');
+  checkEnum(c, `${path}.toneStyle`, toneStyle, PRODUCT_TONE_STYLES, 'Phong cách lời thoại');
+  if (typeof autoRotateVoices !== 'boolean') {
+    c.error(`${path}.autoRotateVoices`, 'type', 'autoRotateVoices phải là giá trị boolean.');
+  }
+
+  const normalizedUsps: [string, string, string] = ['', '', ''];
+  if (!Array.isArray(uspList)) {
+    c.error(`${path}.uspList`, 'type', 'Danh sách điểm mạnh (uspList) phải là mảng 3 phần tử.');
+  } else {
+    if (uspList.length > 3) {
+      c.error(`${path}.uspList`, 'range', 'uspList tối đa gồm 3 điểm mạnh cốt lõi.');
+    }
+    for (let idx = 0; idx < 3; idx += 1) {
+      const rawUsp = uspList[idx] ?? '';
+      if (
+        checkText(
+          c,
+          `${path}.uspList[${idx}]`,
+          rawUsp,
+          LIMITS.maxUspLength,
+          `Điểm mạnh #${idx + 1}`,
+        )
+      ) {
+        normalizedUsps[idx] = rawUsp.trim();
+      }
+    }
+    const nonEmptyCount = normalizedUsps.filter((item) => item.length > 0).length;
+    if (nonEmptyCount === 0) {
+      c.error(
+        `${path}.uspList`,
+        'required',
+        'Cần nhập ít nhất 1 điểm mạnh (USP) không rỗng cho sản phẩm.',
+      );
+    }
+  }
+
+  const normalizedAngles: MarketingAngle[] = [];
+  if (!Array.isArray(selectedAngles)) {
+    c.error(`${path}.selectedAngles`, 'type', 'selectedAngles phải là mảng góc bán hàng.');
+  } else {
+    selectedAngles.forEach((angle, idx) => {
+      if (
+        checkEnum(c, `${path}.selectedAngles[${idx}]`, angle, MARKETING_ANGLES, 'Góc bán hàng') &&
+        !normalizedAngles.includes(angle)
+      ) {
+        normalizedAngles.push(angle);
+      }
+    });
+  }
+
+  return c.result(() => ({
+    productName: (productName as string).trim(),
+    targetAudience: (targetAudience as string).trim(),
+    uspList: normalizedUsps,
+    offerCta: (offerCta as string).trim(),
+    toneStyle: toneStyle as ProductToneStyle,
+    autoRotateVoices: autoRotateVoices as boolean,
+    selectedAngles: normalizedAngles.length > 0 ? normalizedAngles : [...MARKETING_ANGLES],
+  }));
+}
+
 export interface VideoScriptValidationContext {
   expectedIndex: number;
   config?: Pick<BatchConfigContract, 'clipDurationSec'> | null;
@@ -1068,7 +1171,7 @@ export function validateVideoScriptItem(
     return c.result(() => input as never);
   }
 
-  const { slotIndex, title, startOffsetSec, overlay } = input;
+  const { slotIndex, title, startOffsetSec, overlay, marketingAngle, voiceOverride } = input;
   const hook = input.hook ?? '';
   const body = input.body ?? '';
   const caption = input.caption ?? '';
@@ -1151,6 +1254,13 @@ export function validateVideoScriptItem(
     }
   }
 
+  if (marketingAngle !== undefined) {
+    checkEnum(c, `${path}.marketingAngle`, marketingAngle, MARKETING_ANGLES, 'Góc bán hàng');
+  }
+  if (voiceOverride !== undefined) {
+    checkEnum(c, `${path}.voiceOverride`, voiceOverride, TTS_VOICES, 'Giọng đọc riêng');
+  }
+
   const overlayResult = validateOverlayStyle(overlay, `${path}.overlay`);
   c.merge(overlayResult.ok ? overlayResult.warnings : overlayResult.issues);
 
@@ -1164,6 +1274,8 @@ export function validateVideoScriptItem(
     contentText: (contentText as string).trim(),
     startOffsetSec: startOffsetSec as number | null,
     overlay: (overlayResult as Extract<typeof overlayResult, { ok: true }>).value,
+    ...(marketingAngle !== undefined ? { marketingAngle: marketingAngle as MarketingAngle } : {}),
+    ...(voiceOverride !== undefined ? { voiceOverride: voiceOverride as TtsVoice } : {}),
   }));
 }
 
@@ -1849,6 +1961,8 @@ export function parseScriptsImport(
       overlay: isRecord(item.overlay)
         ? { ...DEFAULT_OVERLAY_STYLE, ...item.overlay }
         : { ...DEFAULT_OVERLAY_STYLE },
+      ...(item.marketingAngle !== undefined ? { marketingAngle: item.marketingAngle } : {}),
+      ...(item.voiceOverride !== undefined ? { voiceOverride: item.voiceOverride } : {}),
     };
   });
 
@@ -1898,8 +2012,42 @@ export function parseSessionDraft(raw: unknown): SessionDraft | null {
             .join(' '),
       startOffsetSec: isFiniteNumber(slot.startOffsetSec) ? slot.startOffsetSec : null,
       overlay: overlayRes.ok ? overlayRes.value : { ...DEFAULT_OVERLAY_STYLE },
+      ...(includes(MARKETING_ANGLES, slot.marketingAngle)
+        ? { marketingAngle: slot.marketingAngle }
+        : {}),
+      ...(includes(TTS_VOICES, slot.voiceOverride) ? { voiceOverride: slot.voiceOverride } : {}),
     };
   });
+
+  let restoredBrief: ProductBriefContract | undefined;
+  if (isRecord(raw.productBrief)) {
+    const pb = raw.productBrief;
+    const rawUsps = Array.isArray(pb.uspList) ? pb.uspList : [];
+    const uspList: [string, string, string] = [
+      isString(rawUsps[0]) ? rawUsps[0] : '',
+      isString(rawUsps[1]) ? rawUsps[1] : '',
+      isString(rawUsps[2]) ? rawUsps[2] : '',
+    ];
+    const rawAngles = Array.isArray(pb.selectedAngles)
+      ? pb.selectedAngles.filter((angle): angle is MarketingAngle =>
+          includes(MARKETING_ANGLES, angle),
+        )
+      : [];
+    restoredBrief = {
+      productName: isString(pb.productName) ? pb.productName : '',
+      targetAudience: isString(pb.targetAudience) ? pb.targetAudience : '',
+      uspList,
+      offerCta: isString(pb.offerCta) ? pb.offerCta : '',
+      toneStyle: includes(PRODUCT_TONE_STYLES, pb.toneStyle)
+        ? pb.toneStyle
+        : DEFAULT_PRODUCT_BRIEF.toneStyle,
+      autoRotateVoices:
+        typeof pb.autoRotateVoices === 'boolean'
+          ? pb.autoRotateVoices
+          : DEFAULT_PRODUCT_BRIEF.autoRotateVoices,
+      selectedAngles: rawAngles.length > 0 ? rawAngles : [...MARKETING_ANGLES],
+    };
+  }
 
   return {
     contractVersion: CONTRACT_VERSION,
@@ -1908,6 +2056,7 @@ export function parseSessionDraft(raw: unknown): SessionDraft | null {
     ...(restoredAssets.length > 0 ? { sourceAssets: restoredAssets } : {}),
     config: configRes.value,
     scripts,
+    ...(restoredBrief ? { productBrief: restoredBrief } : {}),
   };
 }
 

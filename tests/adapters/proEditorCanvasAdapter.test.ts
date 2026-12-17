@@ -1585,4 +1585,256 @@ describe('ProEditorCanvasAdapter', () => {
       expect(drawnY).toHaveLength(0);
     });
   });
+
+  describe('TASK-022: Per-Video Voice Override in ProEditorCanvasAdapter', () => {
+    it('forwards script.voiceOverride ("onyx") instead of voiceConfig.voice ("nova") to ttsAdapter', async () => {
+      const mockVideoTrack = { kind: 'video', stop: vi.fn() };
+      const mockAudioTrack = { kind: 'audio', stop: vi.fn() };
+
+      class MockMediaStream {
+        tracks: Array<{ kind: string; stop: () => void }>;
+        constructor(tracks: Array<{ kind: string; stop: () => void }> = []) {
+          this.tracks = tracks;
+        }
+        getVideoTracks() {
+          return this.tracks.filter((t) => t.kind === 'video');
+        }
+        getAudioTracks() {
+          return this.tracks.filter((t) => t.kind === 'audio');
+        }
+      }
+
+      class MockMediaRecorder {
+        static isTypeSupported = vi.fn((mime: string) => mime === 'video/webm;codecs=vp9,opus');
+        state: 'inactive' | 'recording' = 'inactive';
+        ondataavailable: ((e: { data: Blob }) => void) | null = null;
+        onstop: (() => void) | null = null;
+        onerror: (() => void) | null = null;
+        start() {
+          this.state = 'recording';
+        }
+        stop() {
+          this.state = 'inactive';
+          this.ondataavailable?.({
+            data: new Blob([new Uint8Array([1, 2, 3, 4])], { type: 'video/webm' }),
+          });
+          this.onstop?.();
+        }
+      }
+
+      class MockAudioContext {
+        state: 'suspended' | 'running' = 'running';
+        currentTime = 0;
+        resume = vi.fn(async () => {});
+        close = vi.fn(async () => {});
+        decodeAudioData = vi.fn(async () => ({ duration: 5 }) as AudioBuffer);
+        createMediaStreamDestination = vi.fn(() => ({
+          stream: { getAudioTracks: () => [mockAudioTrack] },
+        }));
+        createDynamicsCompressor = vi.fn(() => ({
+          threshold: { value: 0 },
+          knee: { value: 0 },
+          ratio: { value: 0 },
+          attack: { value: 0 },
+          release: { value: 0 },
+          connect: vi.fn(),
+        }));
+        createGain = vi.fn(() => ({
+          gain: { value: 1, setValueAtTime: vi.fn(), linearRampToValueAtTime: vi.fn() },
+          connect: vi.fn(),
+        }));
+        createMediaElementSource = vi.fn(() => ({ connect: vi.fn() }));
+        createBufferSource = vi.fn(() => ({
+          buffer: null as AudioBuffer | null,
+          playbackRate: { value: 1 },
+          connect: vi.fn(),
+          start: vi.fn(),
+          stop: vi.fn(),
+        }));
+      }
+
+      const makeMockCanvas = () => ({
+        width: 0,
+        height: 0,
+        getContext: vi.fn(() => ({
+          fillStyle: '#000',
+          filter: 'none',
+          globalAlpha: 1,
+          font: '',
+          textAlign: 'center',
+          textBaseline: 'bottom',
+          lineWidth: 1,
+          lineJoin: 'round',
+          strokeStyle: '#000',
+          shadowColor: '#000',
+          shadowBlur: 0,
+          shadowOffsetY: 0,
+          clearRect: vi.fn(),
+          fillRect: vi.fn(),
+          drawImage: vi.fn(),
+          save: vi.fn(),
+          restore: vi.fn(),
+          beginPath: vi.fn(),
+          roundRect: vi.fn(),
+          rect: vi.fn(),
+          fill: vi.fn(),
+          translate: vi.fn(),
+          scale: vi.fn(),
+          measureText: vi.fn(() => ({ width: 80 })),
+          strokeText: vi.fn(),
+          fillText: vi.fn(),
+          createRadialGradient: vi.fn(() => ({ addColorStop: vi.fn() })),
+          createLinearGradient: vi.fn(() => ({ addColorStop: vi.fn() })),
+        })),
+        captureStream: vi.fn(() => new MockMediaStream([mockVideoTrack])),
+      });
+
+      const makeMockVideo = () => {
+        const listeners = new Map<string, Set<() => void>>();
+        let currentTimeVal = 0;
+        return {
+          preload: 'auto',
+          playsInline: true,
+          muted: true,
+          seeking: false,
+          readyState: 4,
+          playbackRate: 1,
+          videoWidth: 1280,
+          videoHeight: 720,
+          addEventListener: vi.fn((evt: string, fn: () => void) => {
+            (listeners.get(evt) ?? listeners.set(evt, new Set()).get(evt)!).add(fn);
+          }),
+          removeEventListener: vi.fn((evt: string, fn: () => void) => {
+            listeners.get(evt)?.delete(fn);
+          }),
+          set src(_val: string) {
+            queueMicrotask(() => listeners.get('loadeddata')?.forEach((fn) => fn()));
+          },
+          get currentTime() {
+            return currentTimeVal;
+          },
+          set currentTime(val: number) {
+            currentTimeVal = val;
+            queueMicrotask(() => listeners.get('seeked')?.forEach((fn) => fn()));
+          },
+          play: vi.fn(async () => {}),
+          pause: vi.fn(),
+          removeAttribute: vi.fn(),
+          load: vi.fn(),
+        };
+      };
+
+      class MockHtmlCanvasElement {}
+      (MockHtmlCanvasElement.prototype as unknown as { captureStream: () => void }).captureStream =
+        vi.fn();
+
+      vi.stubGlobal('window', globalThis);
+      vi.stubGlobal('HTMLCanvasElement', MockHtmlCanvasElement);
+      vi.stubGlobal('MediaStream', MockMediaStream);
+      vi.stubGlobal('MediaRecorder', MockMediaRecorder);
+      vi.stubGlobal('AudioContext', MockAudioContext);
+      vi.stubGlobal('document', {
+        createElement: vi.fn((tag: string) =>
+          tag === 'video' ? makeMockVideo() : makeMockCanvas(),
+        ),
+      });
+      vi.stubGlobal('URL', {
+        createObjectURL: vi.fn(() => 'blob:mock-mp4'),
+        revokeObjectURL: vi.fn(),
+      });
+
+      let mockNow = 1000;
+      vi.spyOn(performance, 'now').mockImplementation(() => mockNow);
+      vi.stubGlobal('requestAnimationFrame', (cb: FrameRequestCallback) => {
+        mockNow += 2000;
+        queueMicrotask(() => cb(mockNow));
+        return 1;
+      });
+      vi.stubGlobal('cancelAnimationFrame', vi.fn());
+
+      try {
+        const sentVoices: string[] = [];
+        const mp3Bytes = new Uint8Array([0x49, 0x44, 0x33, 0x03, 0x00, 0x00, 0x00, 0x00]);
+        const mp3Base64 = btoa(String.fromCharCode(...mp3Bytes));
+        const ttsFetch = vi.fn<typeof fetch>(async (url, init) => {
+          const parsed = JSON.parse(String(init?.body ?? '{}')) as { voice?: string };
+          if (parsed.voice) sentVoices.push(parsed.voice);
+          if (String(url).includes('/audio/speech-with-timings')) {
+            return new Response(
+              JSON.stringify({
+                audioBase64: mp3Base64,
+                mimeType: 'audio/mpeg',
+                timings: [{ text: 'Test', startSec: 0, endSec: 0.5 }],
+              }),
+              { status: 200, headers: { 'Content-Type': 'application/json' } },
+            );
+          }
+          return new Response(mp3Bytes, { status: 200, headers: { 'Content-Type': 'audio/mpeg' } });
+        });
+
+        const fixture = createFixtureManifest();
+        const scriptsWithOverride = fixture.scripts.map((s, idx) =>
+          idx === 0
+            ? { ...s, voiceOverride: 'onyx' as const, marketingAngle: 'pain-point' as const }
+            : s,
+        );
+        const base = createFixtureManifest({
+          config: {
+            ...fixture.config,
+            voiceConfig: {
+              ...DEFAULT_VOICE_CONFIG,
+              enabled: true,
+              voice: 'nova',
+              providerMode: 'local-free',
+              localBaseUrl: 'http://127.0.0.1:5050/v1',
+            },
+          },
+          scripts: scriptsWithOverride,
+        });
+        const editPlans = buildUniqueEditPlans({
+          sourceDurationSec: base.source.durationSec,
+          scripts: base.scripts,
+          seed: base.config.seed,
+        });
+        const validated = validateBatchManifest({ ...base, editPlans });
+        expect(validated.ok).toBe(true);
+        if (!validated.ok) return;
+
+        const adapter = new ProEditorCanvasAdapter({
+          fallbackMode: 'never',
+          ttsFallbackMode: 'never',
+          fetchImpl: ttsFetch,
+        });
+
+        // Slot 0 has voiceOverride='onyx' while global voiceConfig.voice='nova' -> must send 'onyx'
+        await adapter.render({
+          jobId: 'job-voice-override-0',
+          manifest: validated.value,
+          slot: validated.value.scripts[0]!,
+          segment: { startSec: 0, endSec: 6 },
+          editPlan: validated.value.editPlans![0]!,
+          source: new Blob(['fixture-mp4'], { type: 'video/mp4' }),
+          signal: new AbortController().signal,
+          onProgress: () => {},
+        });
+
+        // Slot 1 has no voiceOverride -> must fall back to global voiceConfig.voice='nova'
+        await adapter.render({
+          jobId: 'job-voice-override-1',
+          manifest: validated.value,
+          slot: validated.value.scripts[1]!,
+          segment: { startSec: 6, endSec: 12 },
+          editPlan: validated.value.editPlans![1]!,
+          source: new Blob(['fixture-mp4'], { type: 'video/mp4' }),
+          signal: new AbortController().signal,
+          onProgress: () => {},
+        });
+
+        expect(sentVoices).toEqual(['onyx', 'nova']);
+      } finally {
+        vi.unstubAllGlobals();
+        vi.restoreAllMocks();
+      }
+    });
+  });
 });

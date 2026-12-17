@@ -779,6 +779,7 @@ function createFallbackResult(
   const bgmConfig = resolveEffectiveBgmConfig(req.manifest.config.bgmConfig ?? DEFAULT_BGM_CONFIG);
   const brandKit: BrandKitContract = { ...DEFAULT_BRAND_KIT, ...req.manifest.config.brandKit };
   const voiceConfig = { ...DEFAULT_VOICE_CONFIG, ...req.manifest.config.voiceConfig };
+  const effectiveVoice = req.slot.voiceOverride ?? voiceConfig.voice;
   const duckingWindows =
     bgmConfig.enabled && req.bgmSource
       ? detectSpeechDuckingWindows({
@@ -810,6 +811,7 @@ function createFallbackResult(
     shots: plan.shots,
     captions: plan.captions,
     durationSec,
+    effectiveVoice,
     sourceBytes: req.source.size,
     bgmEnabled: bgmConfig.enabled && Boolean(req.bgmSource),
     bgmSchedule,
@@ -1066,12 +1068,13 @@ export class ProEditorCanvasAdapter implements VideoRenderAdapter {
       const bgmConfig = resolveEffectiveBgmConfig(manifest.config.bgmConfig ?? DEFAULT_BGM_CONFIG);
 
       if (voiceConfig.enabled && slot.contentText.trim()) {
-        onProgress(0.08, 'Đang tổng hợp giọng đọc AI');
+        const effectiveVoice = slot.voiceOverride ?? voiceConfig.voice;
+        onProgress(0.08, `Đang tổng hợp giọng đọc AI (${effectiveVoice})`);
         try {
           const tts = await synthesizeSpeechWithTtsAdapter({
             input: slot.contentText,
             model: voiceConfig.ttsModel,
-            voice: voiceConfig.voice,
+            voice: effectiveVoice,
             speed: voiceConfig.speechRate,
             providerMode: voiceConfig.providerMode,
             localBaseUrl: voiceConfig.localBaseUrl,

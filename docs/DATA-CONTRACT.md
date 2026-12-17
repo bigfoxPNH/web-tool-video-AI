@@ -35,6 +35,8 @@ Tài liệu này mô tả chính xác 4 hợp đồng dữ liệu cốt lõi và
 | `brandKit.logoOpacity`          | `0.1` – `1.0`                      | Độ mờ logo watermark (mặc định `0.75`)                                                           |
 | `brandKit.logoScalePct`         | `6` – `25` (%)                     | Tỷ lệ rộng logo so với chiều rộng video (mặc định `14%`)                                         |
 | `brandKit.endCardDurationSec`   | `1.5` – `3.0` giây                 | Thời lượng cảnh kết CTA End-Card (mặc định `2.0s`)                                               |
+| `productBrief.productName`      | Bắt buộc, tối đa `120` ký tự       | Tên sản phẩm trong Nhà máy 1 chạm (TASK-022)                                                     |
+| `productBrief.uspList`          | Tuple 3 chuỗi (≥ 1 không rỗng)     | 3 điểm mạnh cốt lõi của sản phẩm (mỗi USP ≤ `200` ký tự)                                         |
 
 ---
 
@@ -165,6 +167,40 @@ Hàm kiểm định: `validateBatchConfigContract(input, source?, path?)`.
 | `overlay`           | `OverlayStyle`   | `position` (mặc định `'bottom'`), `subtitlePosition` (`'bottom'`), `bottomMarginPct` ∈ `[4, 28]` (mặc định `8`), `karaokeHighlight` (`boolean`, mặc định `true`), `highlightColor` (mã hex, mặc định `'#FFE033'`), `backdropStyle` ∈ `solid-pill\|outline-shadow\|subtitle-bar`, `fontScale` ∈ `[0.5, 2]`, `textColor` khớp `#rgb`/`#rrggbb`, `backgroundOpacity` ∈ `[0, 1]` (tương thích ngược bản nháp cũ) |
 | `targetDurationSec` | `number`         | Thời lượng đầu ra riêng trong `[3, 180]`; nếu thiếu trong draft/import cũ, lấy `config.clipDurationSec`                                                                                                                                                                                                                                                                                                      |
 | `contentText`       | `string`         | Nội dung chính, bắt buộc không rỗng, tối đa 2000 ký tự; cũ được ghép từ `hook`, `body`, `caption`                                                                                                                                                                                                                                                                                                            |
+| `marketingAngle?`   | `MarketingAngle` | Tuỳ chọn (TASK-022): góc bán hàng (`'pain-point' \| 'honest-review' \| 'comparison' \| 'gift-lifestyle' \| 'flash-sale-fomo' \| 'feature-deep-dive'`)                                                                                                                                                                                                                                                        |
+| `voiceOverride?`    | `TtsVoice`       | Tuỳ chọn (TASK-022): giọng đọc TTS riêng cho video này (`'alloy' \| 'nova' \| 'shimmer' \| 'echo' \| 'onyx' \| 'fable'`); khi bỏ trống sẽ dùng `config.voiceConfig.voice`                                                                                                                                                                                                                                    |
+
+### 2.3.0. `ProductBriefContract` — Hợp đồng đầu vào Nhà máy 1 chạm (TASK-022)
+
+Lưu bền vững trong `SessionDraft.productBrief` (tương thích ngược hoàn toàn với bản nháp cũ chưa có trường này):
+
+| Trường             | Kiểu                       | Mặc định                          | Ràng buộc bắt buộc                                                                  |
+| ------------------ | -------------------------- | --------------------------------- | ----------------------------------------------------------------------------------- |
+| `productName`      | `string`                   | `''`                              | Bắt buộc không rỗng khi sinh kịch bản, ≤ `120` ký tự                                |
+| `targetAudience`   | `string`                   | `''`                              | Tuỳ chọn, ≤ `200` ký tự                                                             |
+| `uspList`          | `[string, string, string]` | `['', '', '']`                    | Tuple 3 điểm mạnh (mỗi mục ≤ `200` ký tự), bắt buộc có **ít nhất 1 USP không rỗng** |
+| `offerCta`         | `string`                   | `''`                              | Tuỳ chọn, ≤ `220` ký tự                                                             |
+| `toneStyle`        | `ProductToneStyle`         | `'energetic-tiktok'`              | `'energetic-tiktok' \| 'expert-review' \| 'luxury-minimal'`                         |
+| `autoRotateVoices` | `boolean`                  | `true`                            | Tự xoay vòng 6 giọng Nam/Nữ (`voiceOverride`) không trùng giữa 2 video liền kề      |
+| `selectedAngles`   | `MarketingAngle[]`         | Đủ 6 góc trong `MARKETING_ANGLES` | Danh sách góc bán hàng xoay vòng; nếu rỗng hệ thống dùng đủ 6 góc                   |
+
+Hàm kiểm định: `validateProductBrief(input, path?)`. Nhãn tiếng Việt xuất từ `src/domain/formatters.ts` (`MARKETING_ANGLE_LABELS`).
+
+### 2.3.0. `ProductBriefContract` — Hợp đồng đầu vào Nhà máy 1 chạm (TASK-022)
+
+Lưu bền vững trong `SessionDraft.productBrief` (tương thích ngược hoàn toàn với bản nháp cũ chưa có trường này):
+
+| Trường             | Kiểu                       | Mặc định                         | Ràng buộc bắt buộc                                                                 |
+| ------------------ | -------------------------- | -------------------------------- | ---------------------------------------------------------------------------------- |
+| `productName`      | `string`                   | `''`                             | Bắt buộc không rỗng khi sinh kịch bản, ≤ `120` ký tự                               |
+| `targetAudience`   | `string`                   | `''`                             | Tuỳ chọn, ≤ `200` ký tự                                                            |
+| `uspList`          | `[string, string, string]` | `['', '', '']`                   | Tuple 3 điểm mạnh (mỗi mục ≤ `200` ký tự), bắt buộc có **ít nhất 1 USP không rỗng** |
+| `offerCta`         | `string`                   | `''`                             | Tuỳ chọn, ≤ `220` ký tự                                                            |
+| `toneStyle`        | `ProductToneStyle`         | `'energetic-tiktok'`             | `'energetic-tiktok' \| 'expert-review' \| 'luxury-minimal'`                        |
+| `autoRotateVoices` | `boolean`                  | `true`                           | Tự xoay vòng 6 giọng Nam/Nữ (`voiceOverride`) không trùng giữa 2 video liền kề     |
+| `selectedAngles`   | `MarketingAngle[]`         | Đủ 6 góc trong `MARKETING_ANGLES` | Danh sách góc bán hàng xoay vòng; nếu rỗng hệ thống dùng đủ 6 góc                 |
+
+Hàm kiểm định: `validateProductBrief(input, path?)`. Nhãn tiếng Việt xuất từ `src/domain/formatters.ts` (`MARKETING_ANGLE_LABELS`).
 
 **Ràng buộc nghiệp vụ bổ sung**:
 

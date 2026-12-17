@@ -1,6 +1,6 @@
 # TASKS — Lộ trình phát triển `ai-video-batch-studio`
 
-Lộ trình dự án được tổ chức theo cấu trúc **7 Core MVP + 2 Nâng cao + Core v2.0 + 6 hạng mục Phase v2.1 → v3.0 + Phase v3.1 → v3.1.2 + Phase v4.0 → v4.1** (tổng cộng **21/21 task `[DONE]` — Hoàn tất mốc `v4.1.0`**), tuân thủ nghiêm ngặt kiến trúc **Client-Side Modular, Contract-Driven & Local-First** trong [AGENTS.md](../AGENTS.md) và [DATA-CONTRACT.md](./DATA-CONTRACT.md).
+Lộ trình dự án được tổ chức theo cấu trúc **7 Core MVP + 2 Nâng cao + Core v2.0 + 6 hạng mục Phase v2.1 → v3.0 + Phase v3.1 → v3.1.2 + Phase v4.0 → v4.2** (tổng cộng **22/22 task `[DONE]` — Hoàn tất mốc `v4.2.0`**), tuân thủ nghiêm ngặt kiến trúc **Client-Side Modular, Contract-Driven & Local-First** trong [AGENTS.md](../AGENTS.md) và [DATA-CONTRACT.md](./DATA-CONTRACT.md).
 
 ## Tổng quan trạng thái
 
@@ -27,6 +27,7 @@ Lộ trình dự án được tổ chức theo cấu trúc **7 Core MVP + 2 Nân
 | TASK-019 | Phase v3.1.3 | Fix Audio Track Muxing & Opus Codec Guarantee (gắn combinedStream video+audio vào MediaRecorder, resume AudioContext & start TTS sau recorder) | `[DONE]`   |
 | TASK-020 | Phase v4.0   | Content-Aware Cinema Engine: Deep Scene Quality, Script-Matched Zero-Repeat Montage & Zero-Stutter Render Pipeline                             | `[DONE]`   |
 | TASK-021 | Phase v4.1   | Precision TTS Word-Timing Sync, Clean Audio Mix & Broadcast Hook/Subtitle Polish                                                               | `[DONE]`   |
+| TASK-022 | Phase v4.2   | 1-Click Product-to-Batch Factory: Multi-Angle Script Generator & Per-Video Voice Rotation                                                      | `[DONE]`   |
 
 ---
 
@@ -356,3 +357,15 @@ Lộ trình dự án được tổ chức theo cấu trúc **7 Core MVP + 2 Nân
   - **Local Server v2 Word Timings & Display-Text Alignment (`src/adapters/ttsAdapter.ts`)**: Ưu tiên gọi `POST {baseUrl}/audio/speech-with-timings` cho local/localhost để giải mã `audioBase64` + `timings`, tự động fallback mượt sang `POST {baseUrl}/audio/speech` nếu server cũ trả `404`, và ánh xạ mốc thời gian thật về đúng chữ gốc đẹp (`Flyco`, `3D`, `IPX7`) qua `alignWordTimingsToOriginalScript()`.
   - **Phụ đề Karaoke cân dòng & Hook chuẩn Broadcast (`src/adapters/browserCanvasAdapter.ts`, `src/adapters/proEditorCanvasAdapter.ts`)**: Thêm `balanceSubtitleLines()` chia 2 dòng cân đối tuyệt đối không rớt 1 từ lẻ, `buildWordTimedSubtitleGroups()` gom cụm 4–7 từ theo `startSec`/`endSec` thật từ `wordTimings`, `drawWordTimedKaraokeSubtitle()` hiển thị chính xác từng từ đang đọc; tinh chỉnh Hook `0s–2.8s` lên vùng 1/3 trên (`~17.5%` chiều cao khung hình), tối đa 2 dòng cân đối, bo góc mềm với hiệu ứng `easeInOutCubic`.
   - **Kiểm thử & 5 cổng chất lượng**: Bổ sung unit test cho `/audio/speech-with-timings` + fallback `404` + Display-Text Alignment, `sourceAudioVolume === 0`, thuật toán cân dòng không rớt từ lẻ và Hook/Karaoke trong `tests/adapters/aiVoiceCanvasAdapter.test.ts` & `tests/adapters/proEditorCanvasAdapter.test.ts` (21/21 task — mốc `v4.1.0`).
+
+---
+
+### `[DONE]` TASK-022 — 1-Click Product-to-Batch Factory: Multi-Angle Script Generator & Per-Video Voice Rotation (Phase v4.2)
+
+- **Đầu vào**: 01 `ProductBriefContract` (tên sản phẩm, khách hàng mục tiêu, 3 USP cốt lõi, ưu đãi/CTA, phong cách lời thoại, công tắc xoay vòng giọng, danh sách góc bán hàng) và kho video MP4 gốc.
+- **Đầu ra**:
+  - **Hợp đồng dữ liệu (`src/domain/contracts.ts`, `validators.ts`, `formatters.ts`, `docs/DATA-CONTRACT.md`)**: Bổ sung `MARKETING_ANGLES` (6 góc: `pain-point`, `honest-review`, `comparison`, `gift-lifestyle`, `flash-sale-fomo`, `feature-deep-dive`), `ProductBriefContract`, `validateProductBrief()`, nhãn tiếng Việt `MARKETING_ANGLE_LABELS` và mở rộng tương thích ngược `VideoScriptItem` với `marketingAngle?`, `voiceOverride?`.
+  - **Pure Service (`src/services/productBatchFactoryService.ts`)**: Khóa cấm tầng UI import trực tiếp trong `eslint.config.js`; triển khai `buildProductBatchScripts()` xoay vòng 6 góc bán hàng với **0% trùng câu Hook mở đầu**, bố cục đủ 5 nhịp khớp trực tiếp `scriptBeatAnalyzer.ts`, tự cân độ dài chuẩn cho `15s` (~38–48 từ) / `30s` (~78–95 từ) / `45s` (~115–135 từ), tự xoay vòng 6 giọng Nam/Nữ (`onyx`, `nova`, `echo`, `shimmer`, `fable`, `alloy`) không trùng liền kề, kèm bộ mẫu sẵn `getSampleProductBrief()` (Máy cạo râu Flyco 3D IPX7) và `enrichBatchScriptsWithByokLlm()` fallback êm về cục bộ.
+  - **Giọng đọc riêng từng video (`src/adapters/proEditorCanvasAdapter.ts`, `aiVoiceCanvasAdapter.ts`, `webCodecsAdapter.ts`)**: Ưu tiên `const effectiveVoice = slot.voiceOverride ?? voiceConfig.voice`, giữ nguyên 100% mạch trộn âm thanh và `wordTimings` Karaoke của `TASK-019`/`TASK-021`.
+  - **Store & Giao diện Nhà máy 1 chạm (`useBatchStudioStore.ts`, `UnifiedStudioPage.tsx`)**: Lưu bền vững `productBrief` trong `localStorage`, thêm các action `updateProductBrief`, `fillSampleProductBrief`, `generateBatchFromProductBrief`, `oneClickProduceBatch`, `updateScriptVoiceOverride`, bổ sung bảng thu gọn **"Nhà máy kịch bản & dựng hàng loạt (1-Click Factory)"** cùng Tag góc bán hàng và dropdown chọn giọng riêng trên từng card video.
+  - **Kiểm thử & 5 cổng chất lượng**: Tạo `tests/services/productBatchFactoryService.test.ts` và mở rộng `tests/adapters/proEditorCanvasAdapter.test.ts` xác nhận `voiceOverride` gửi đúng giọng tới `ttsAdapter`; vượt qua đủ 5 cổng chất lượng (22/22 task — mốc `v4.2.0`).

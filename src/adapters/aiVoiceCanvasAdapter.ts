@@ -499,6 +499,7 @@ export class AiVoiceCanvasAdapter implements VideoRenderAdapter {
     }
 
     const voiceConfig = resolveEffectiveVoiceConfig(manifest.config.voiceConfig);
+    const effectiveVoice = slot.voiceOverride ?? voiceConfig.voice;
     const narrationText = extractNarrationText(slot);
 
     // Step 1: Synthesize AI voiceover audio (progress 0 -> 0.2)
@@ -508,7 +509,7 @@ export class AiVoiceCanvasAdapter implements VideoRenderAdapter {
       ttsResult = await this.options.ttsSynthesizer({
         input: narrationText,
         model: voiceConfig.ttsModel,
-        voice: voiceConfig.voice,
+        voice: effectiveVoice,
         speed: voiceConfig.speechRate,
         providerMode: voiceConfig.providerMode,
         localBaseUrl: voiceConfig.localBaseUrl,
@@ -535,7 +536,7 @@ export class AiVoiceCanvasAdapter implements VideoRenderAdapter {
           audioDurationSec: 0,
           isFallback: true,
           model: voiceConfig.ttsModel,
-          voice: voiceConfig.voice,
+          voice: effectiveVoice,
           speed: voiceConfig.speechRate,
         };
       } else if (err instanceof TtsAdapterError) {

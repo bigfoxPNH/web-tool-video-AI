@@ -13,8 +13,10 @@ import {
   PlusOutlined,
   ReloadOutlined,
   RobotOutlined,
+  RocketOutlined,
   SoundOutlined,
   StopOutlined,
+  ThunderboltOutlined,
   UploadOutlined,
 } from '@ant-design/icons';
 import {
@@ -23,6 +25,7 @@ import {
   Button,
   Card,
   Col,
+  Collapse,
   Divider,
   Input,
   InputNumber,
@@ -53,17 +56,26 @@ import {
   DEFAULT_VOICE_CONFIG,
   LIMITS,
   LOGO_POSITIONS,
+  MARKETING_ANGLES,
   MULTI_SOURCE_STRATEGIES,
+  PRODUCT_TONE_STYLES,
   type AnalyzedSceneRoleTag,
   type ColorGradePreset,
   type LogoPosition,
+  type MarketingAngle,
   type MultiSourceStrategy,
   type NarrativeBeatIntent,
+  type ProductToneStyle,
   type RenderJobContract,
   type SceneShotContract,
   type TtsProviderMode,
   type TtsVoice,
 } from '../../../domain/contracts';
+import {
+  MARKETING_ANGLE_COLORS,
+  MARKETING_ANGLE_LABELS,
+  PRODUCT_TONE_LABELS,
+} from '../../../domain/formatters';
 import {
   TTS_VOICE_LABELS,
   TTS_VOICE_ORDER,
@@ -176,6 +188,8 @@ export default function UnifiedStudioPage() {
   const logo = useBatchStudioStore((state) => state.logo);
   const config = useBatchStudioStore((state) => state.config);
   const scripts = useBatchStudioStore((state) => state.scripts);
+  const productBrief = useBatchStudioStore((state) => state.productBrief);
+  const factoryGenerating = useBatchStudioStore((state) => state.factoryGenerating);
   const validation = useBatchStudioStore((state) => state.validation);
   const queue = useBatchStudioStore((state) => state.queue);
   const ai = useBatchStudioStore((state) => state.ai);
@@ -211,6 +225,7 @@ export default function UnifiedStudioPage() {
   const karaokeHighlight =
     subtitleOverlay.karaokeHighlight ?? DEFAULT_OVERLAY_STYLE.karaokeHighlight;
   const highlightColor = subtitleOverlay.highlightColor ?? DEFAULT_OVERLAY_STYLE.highlightColor;
+  const [factoryDurationSec, setFactoryDurationSec] = useState<number>(30);
   const [preview, setPreview] = useState<{ title: string; url: string } | null>(null);
 
   useEffect(() => {
@@ -1046,7 +1061,7 @@ export default function UnifiedStudioPage() {
       </Card>
 
       <Card
-        title={`2. Kịch bản riêng cho từng video (${scripts.length})`}
+        title={`2. Kịch bản & Kế hoạch dựng (${scripts.length} video)`}
         extra={
           <Space wrap>
             <Upload {...csvProps}>
@@ -1089,6 +1104,235 @@ export default function UnifiedStudioPage() {
         }
       >
         <Space orientation="vertical" size="middle" style={{ width: '100%' }}>
+          <Collapse
+            defaultActiveKey={['product-factory']}
+            style={{ background: '#f7faff', borderColor: '#d6e4ff' }}
+            items={[
+              {
+                key: 'product-factory',
+                label: (
+                  <Space wrap size="small">
+                    <RocketOutlined style={{ color: '#1677ff' }} />
+                    <Typography.Text strong>
+                      Nhà máy kịch bản &amp; dựng hàng loạt (1-Click Factory)
+                    </Typography.Text>
+                    <Tag color="blue" style={{ marginInlineEnd: 0 }}>
+                      6 góc bán hàng • 100% cục bộ
+                    </Tag>
+                  </Space>
+                ),
+                extra: (
+                  <Button
+                    size="small"
+                    icon={<ThunderboltOutlined />}
+                    disabled={running || factoryGenerating}
+                    onClick={(event) => {
+                      event.stopPropagation();
+                      const res = batchStudioActions.fillSampleProductBrief();
+                      if (res.ok) void message.success(res.message);
+                    }}
+                  >
+                    Điền mẫu Flyco
+                  </Button>
+                ),
+                children: (
+                  <Space orientation="vertical" size="middle" style={{ width: '100%' }}>
+                    <Row gutter={[12, 10]}>
+                      <Col xs={24} md={12}>
+                        <Typography.Text strong style={{ display: 'block', marginBottom: 4 }}>
+                          Tên sản phẩm
+                        </Typography.Text>
+                        <Input
+                          value={productBrief.productName}
+                          maxLength={LIMITS.maxProductNameLength}
+                          disabled={running || factoryGenerating}
+                          placeholder="VD: Máy cạo râu Flyco 3D chống nước IPX7"
+                          onChange={(event) =>
+                            batchStudioActions.updateProductBrief({
+                              productName: event.target.value,
+                            })
+                          }
+                        />
+                      </Col>
+                      <Col xs={24} md={12}>
+                        <Typography.Text strong style={{ display: 'block', marginBottom: 4 }}>
+                          Khách hàng mục tiêu
+                        </Typography.Text>
+                        <Input
+                          value={productBrief.targetAudience}
+                          maxLength={LIMITS.maxTargetAudienceLength}
+                          disabled={running || factoryGenerating}
+                          placeholder="VD: Nam giới bận rộn, làm quà tặng bố hoặc người yêu"
+                          onChange={(event) =>
+                            batchStudioActions.updateProductBrief({
+                              targetAudience: event.target.value,
+                            })
+                          }
+                        />
+                      </Col>
+                    </Row>
+
+                    <Row gutter={[12, 10]}>
+                      {[0, 1, 2].map((uspIdx) => (
+                        <Col key={uspIdx} xs={24} md={8}>
+                          <Typography.Text strong style={{ display: 'block', marginBottom: 4 }}>
+                            Điểm mạnh (USP #{uspIdx + 1})
+                          </Typography.Text>
+                          <Input
+                            value={productBrief.uspList[uspIdx]}
+                            maxLength={LIMITS.maxUspLength}
+                            disabled={running || factoryGenerating}
+                            placeholder={
+                              uspIdx === 0
+                                ? 'VD: Đầu lưỡi kép 3D tự mài ôm sát khuôn mặt'
+                                : uspIdx === 1
+                                  ? 'VD: Chống nước IPX7 rửa trực tiếp dưới vòi nước'
+                                  : 'VD: Pin dùng 60 ngày kèm màn hình LED'
+                            }
+                            onChange={(event) => {
+                              const nextUsps: [string, string, string] = [
+                                productBrief.uspList[0],
+                                productBrief.uspList[1],
+                                productBrief.uspList[2],
+                              ];
+                              nextUsps[uspIdx] = event.target.value;
+                              batchStudioActions.updateProductBrief({ uspList: nextUsps });
+                            }}
+                          />
+                        </Col>
+                      ))}
+                    </Row>
+
+                    <Row gutter={[12, 10]}>
+                      <Col xs={24} md={12}>
+                        <Typography.Text strong style={{ display: 'block', marginBottom: 4 }}>
+                          Ưu đãi / CTA chốt đơn
+                        </Typography.Text>
+                        <Input
+                          value={productBrief.offerCta}
+                          maxLength={LIMITS.maxOfferCtaLength}
+                          disabled={running || factoryGenerating}
+                          placeholder="VD: Ưu đãi giảm 40% hôm nay, bấm ngay giỏ hàng góc trái"
+                          onChange={(event) =>
+                            batchStudioActions.updateProductBrief({ offerCta: event.target.value })
+                          }
+                        />
+                      </Col>
+                      <Col xs={24} md={12}>
+                        <Typography.Text strong style={{ display: 'block', marginBottom: 4 }}>
+                          Góc bán hàng xoay vòng ({productBrief.selectedAngles.length || 6}/6)
+                        </Typography.Text>
+                        <Select<MarketingAngle[]>
+                          mode="multiple"
+                          allowClear
+                          style={{ width: '100%' }}
+                          disabled={running || factoryGenerating}
+                          value={productBrief.selectedAngles}
+                          placeholder="Mặc định xoay vòng đủ 6 góc bán hàng"
+                          options={MARKETING_ANGLES.map((angle) => ({
+                            value: angle,
+                            label: MARKETING_ANGLE_LABELS[angle],
+                          }))}
+                          onChange={(selectedAngles) =>
+                            batchStudioActions.updateProductBrief({ selectedAngles })
+                          }
+                        />
+                      </Col>
+                    </Row>
+
+                    <Row gutter={[16, 10]} align="middle">
+                      <Col xs={24} sm={12} md={8}>
+                        <Typography.Text strong style={{ display: 'block', marginBottom: 4 }}>
+                          Phong cách lời thoại
+                        </Typography.Text>
+                        <Select<ProductToneStyle>
+                          style={{ width: '100%' }}
+                          disabled={running || factoryGenerating}
+                          value={productBrief.toneStyle}
+                          options={PRODUCT_TONE_STYLES.map((tone) => ({
+                            value: tone,
+                            label: PRODUCT_TONE_LABELS[tone],
+                          }))}
+                          onChange={(toneStyle) =>
+                            batchStudioActions.updateProductBrief({ toneStyle })
+                          }
+                        />
+                      </Col>
+                      <Col xs={24} sm={12} md={7}>
+                        <Typography.Text strong style={{ display: 'block', marginBottom: 4 }}>
+                          Độ dài kịch bản mục tiêu
+                        </Typography.Text>
+                        <Segmented<number>
+                          disabled={running || factoryGenerating}
+                          value={factoryDurationSec}
+                          options={[
+                            { value: 15, label: '15s' },
+                            { value: 30, label: '30s' },
+                            { value: 45, label: '45s' },
+                          ]}
+                          onChange={(value) => setFactoryDurationSec(value)}
+                        />
+                      </Col>
+                      <Col xs={24} md={9}>
+                        <Space style={{ marginTop: 18 }}>
+                          <Switch
+                            checked={productBrief.autoRotateVoices}
+                            disabled={running || factoryGenerating}
+                            onChange={(autoRotateVoices) =>
+                              batchStudioActions.updateProductBrief({ autoRotateVoices })
+                            }
+                          />
+                          <Typography.Text strong>
+                            Tự xoay vòng giọng Nam/Nữ từng video
+                          </Typography.Text>
+                        </Space>
+                      </Col>
+                    </Row>
+
+                    <Space wrap>
+                      <Button
+                        icon={<ThunderboltOutlined />}
+                        loading={factoryGenerating}
+                        disabled={running || factoryGenerating}
+                        onClick={() => {
+                          void batchStudioActions
+                            .generateBatchFromProductBrief({
+                              targetDurationSec: factoryDurationSec,
+                            })
+                            .then((res) => {
+                              if (res.ok) void message.success(res.message);
+                              else void message.warning(res.message);
+                            });
+                        }}
+                      >
+                        Sinh {config.videoCount} kịch bản đa góc
+                      </Button>
+                      <Button
+                        type="primary"
+                        size="middle"
+                        icon={<RocketOutlined />}
+                        loading={factoryGenerating}
+                        disabled={running || factoryGenerating}
+                        onClick={() => {
+                          void batchStudioActions
+                            .oneClickProduceBatch({
+                              targetDurationSec: factoryDurationSec,
+                            })
+                            .then((res) => {
+                              if (res.ok) void message.success(res.message);
+                              else void message.warning(res.message);
+                            });
+                        }}
+                      >
+                        1-Click: Sinh kịch bản &amp; Dựng thẳng cả lô
+                      </Button>
+                    </Space>
+                  </Space>
+                ),
+              },
+            ]}
+          />
+
           {scripts.map((script) => {
             const duration = script.targetDurationSec;
             const plan = plans[script.slotIndex];
@@ -1101,11 +1345,39 @@ export default function UnifiedStudioPage() {
                 title={
                   <Space wrap>
                     <Typography.Text strong>Video #{script.slotIndex + 1}</Typography.Text>
+                    {script.marketingAngle && (
+                      <Tag
+                        color={MARKETING_ANGLE_COLORS[script.marketingAngle]}
+                        style={{ marginInlineEnd: 0 }}
+                      >
+                        {MARKETING_ANGLE_LABELS[script.marketingAngle]}
+                      </Tag>
+                    )}
                     <Typography.Text>{script.title}</Typography.Text>
                   </Space>
                 }
                 extra={
                   <Space wrap size="small">
+                    <Select<TtsVoice | ''>
+                      size="small"
+                      disabled={running}
+                      value={script.voiceOverride ?? ''}
+                      style={{ minWidth: 195 }}
+                      aria-label={`Chọn giọng đọc riêng cho Video #${script.slotIndex + 1}`}
+                      options={[
+                        { value: '', label: 'Giọng: Mặc định chung' },
+                        ...TTS_VOICE_ORDER.map((voice) => ({
+                          value: voice,
+                          label: TTS_VOICE_LABELS[voice],
+                        })),
+                      ]}
+                      onChange={(value) =>
+                        batchStudioActions.updateScriptVoiceOverride(
+                          String(script.slotIndex),
+                          value === '' ? undefined : value,
+                        )
+                      }
+                    />
                     {plan ? (
                       <Tag color="purple">
                         {STYLE_LABELS[plan.stylePreset]} · {plan.shots[0]?.transitionIn} ·{' '}
