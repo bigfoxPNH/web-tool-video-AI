@@ -34,6 +34,7 @@ import {
   SHOT_TRANSITIONS,
   SUBTITLE_POSITIONS,
   SUPPORTED_SOURCE_MIME_TYPES,
+  TTS_PROVIDER_MODES,
   TTS_VOICES,
   type AnalyzedSceneContract,
   type AnalyzedSceneRoleTag,
@@ -56,6 +57,7 @@ import {
   type SourceMimeType,
   type SubtitlePosition,
   type TimeSegment,
+  type TtsProviderMode,
   type TtsVoice,
   type ValidatedBatchManifest,
   type ValidationCode,
@@ -343,6 +345,9 @@ export function validateVoiceConfig(
 
   const {
     enabled = DEFAULT_VOICE_CONFIG.enabled,
+    providerMode = DEFAULT_VOICE_CONFIG.providerMode,
+    localBaseUrl = DEFAULT_VOICE_CONFIG.localBaseUrl,
+    cloudBaseUrl = DEFAULT_VOICE_CONFIG.cloudBaseUrl,
     ttsModel = DEFAULT_VOICE_CONFIG.ttsModel,
     voice = DEFAULT_VOICE_CONFIG.voice,
     speechRate = DEFAULT_VOICE_CONFIG.speechRate,
@@ -353,6 +358,53 @@ export function validateVoiceConfig(
 
   if (typeof enabled !== 'boolean') {
     c.error(`${path}.enabled`, 'type', 'voiceConfig.enabled phải là giá trị boolean.');
+  }
+  checkEnum(
+    c,
+    `${path}.providerMode`,
+    providerMode,
+    TTS_PROVIDER_MODES,
+    'Chế độ nguồn giọng đọc TTS',
+  );
+  const localUrlOk = checkText(
+    c,
+    `${path}.localBaseUrl`,
+    localBaseUrl,
+    LIMITS.maxBaseUrlLength,
+    'Local TTS URL',
+    enabled === true && providerMode === 'local-free',
+  );
+  if (
+    localUrlOk &&
+    enabled === true &&
+    providerMode === 'local-free' &&
+    !/^https?:\/\//iu.test(localBaseUrl.trim())
+  ) {
+    c.error(
+      `${path}.localBaseUrl`,
+      'format',
+      'Local TTS URL phải bắt đầu bằng http:// hoặc https://.',
+    );
+  }
+  const cloudUrlOk = checkText(
+    c,
+    `${path}.cloudBaseUrl`,
+    cloudBaseUrl,
+    LIMITS.maxBaseUrlLength,
+    'Cloud TTS Base URL',
+    enabled === true && providerMode === 'byok-cloud',
+  );
+  if (
+    cloudUrlOk &&
+    enabled === true &&
+    providerMode === 'byok-cloud' &&
+    !/^https?:\/\//iu.test(cloudBaseUrl.trim())
+  ) {
+    c.error(
+      `${path}.cloudBaseUrl`,
+      'format',
+      'Cloud TTS Base URL phải bắt đầu bằng http:// hoặc https://.',
+    );
   }
   checkText(c, `${path}.ttsModel`, ttsModel, LIMITS.maxTtsModelLength, 'Model TTS', true);
   checkEnum(c, `${path}.voice`, voice, TTS_VOICES, 'Giọng đọc AI');
@@ -382,6 +434,9 @@ export function validateVoiceConfig(
 
   return c.result(() => ({
     enabled: enabled as boolean,
+    providerMode: providerMode as TtsProviderMode,
+    localBaseUrl: (localBaseUrl as string).trim() || DEFAULT_VOICE_CONFIG.localBaseUrl,
+    cloudBaseUrl: (cloudBaseUrl as string).trim() || DEFAULT_VOICE_CONFIG.cloudBaseUrl,
     ttsModel: (ttsModel as string).trim(),
     voice: voice as TtsVoice,
     speechRate: speechRate as number,

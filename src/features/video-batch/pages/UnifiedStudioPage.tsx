@@ -1,10 +1,13 @@
 import {
+  CheckCircleOutlined,
+  CloseCircleOutlined,
   CustomerServiceOutlined,
   DeleteOutlined,
   DownloadOutlined,
   EyeOutlined,
   FileZipOutlined,
   InboxOutlined,
+  KeyOutlined,
   PictureOutlined,
   PlayCircleOutlined,
   PlusOutlined,
@@ -26,6 +29,7 @@ import {
   Modal,
   Progress,
   Row,
+  Segmented,
   Select,
   Slider,
   Space,
@@ -43,6 +47,8 @@ import {
   COLOR_GRADE_PRESETS,
   DEFAULT_BGM_CONFIG,
   DEFAULT_BRAND_KIT,
+  DEFAULT_CLOUD_TTS_BASE_URL,
+  DEFAULT_LOCAL_TTS_BASE_URL,
   DEFAULT_OVERLAY_STYLE,
   DEFAULT_VOICE_CONFIG,
   LIMITS,
@@ -53,8 +59,16 @@ import {
   type LogoPosition,
   type MultiSourceStrategy,
   type RenderJobContract,
+  type TtsProviderMode,
+  type TtsVoice,
 } from '../../../domain/contracts';
-import { formatBytes, formatDuration, formatResolution } from '../../../shared/utils/formatters';
+import {
+  TTS_VOICE_LABELS,
+  TTS_VOICE_ORDER,
+  formatBytes,
+  formatDuration,
+  formatResolution,
+} from '../../../shared/utils/formatters';
 import { SafeZone916Overlay } from '../components/SourcePreviewCard';
 import { batchStudioActions, useBatchStudioStore } from '../state/useBatchStudioStore';
 
@@ -119,9 +133,10 @@ export default function UnifiedStudioPage() {
   const zipExporting = useBatchStudioStore((state) => state.zipExporting);
   const ttsPreviewing = useBatchStudioStore((state) => state.ttsPreviewing);
   const ttsPreviewError = useBatchStudioStore((state) => state.ttsPreviewError);
+  const localTtsHealth = useBatchStudioStore((state) => state.localTtsHealth);
   const plans = batchStudioActions.previewEditPlans();
   const running = queue.status === 'running';
-  const voiceConfig = config.voiceConfig ?? DEFAULT_VOICE_CONFIG;
+  const voiceConfig = { ...DEFAULT_VOICE_CONFIG, ...config.voiceConfig };
   const bgmConfig = config.bgmConfig ?? DEFAULT_BGM_CONFIG;
   const brandKit = { ...DEFAULT_BRAND_KIT, ...config.brandKit };
   const colorGradePreset = config.colorGradePreset ?? 'auto-rotate';
@@ -153,6 +168,14 @@ export default function UnifiedStudioPage() {
       if (preview) URL.revokeObjectURL(preview.url);
     };
   }, [preview]);
+
+  useEffect(() => {
+    if (!voiceConfig.enabled || voiceConfig.providerMode !== 'local-free') return;
+    const timer = setTimeout(() => {
+      void batchStudioActions.checkLocalTtsHealth(voiceConfig.localBaseUrl);
+    }, 250);
+    return () => clearTimeout(timer);
+  }, [voiceConfig.enabled, voiceConfig.providerMode, voiceConfig.localBaseUrl]);
 
   const uploadProps: UploadProps = {
     accept: '.mp4,video/mp4',
@@ -1277,12 +1300,176 @@ export default function UnifiedStudioPage() {
             </Button>
           )}
         </Space>
+        {voiceConfig.enabled && (
+          <Card
+            size="small"
+            type="inner"
+            style={{ marginBottom: 16, background: '#fafbff' }}
+            title={
+              <Space wrap size="small">
+                <SoundOutlined />
+                <Typography.Text strong>Cấu hình giọng đọc AI TTS trực tiếp</Typography.Text>
+                {voiceConfig.providerMode === 'local-free' ? (
+                  localTtsHealth.status === 'checking' ? (
+                    <Tag color="processing">Đang kiểm tra ({localTtsHealth.hostLabel})…</Tag>
+                  ) : localTtsHealth.status === 'connected' ? (
+                    <Tag color="success" icon={<CheckCircleOutlined />}>
+                      Đã kết nối ({localTtsHealth.hostLabel})
+                    </Tag>
+                  ) : (
+                    <Tooltip title={localTtsHealth.error ?? undefined}>
+                      <Tag color="error" icon={<CloseCircleOutlined />}>
+                        Chưa kết nối
+                      </Tag>
+                    </Tooltip>
+                  )
+                ) : (
+                  <Tag
+                    color={ai.provider.apiKey.trim() ? 'success' : 'warning'}
+                    icon={<KeyOutlined />}
+                  >
+                    {ai.provider.apiKey.trim()
+                      ? 'Đã có API Key (sessionStorage)'
+                      : 'Chưa nhập API Key'}
+                  </Tag>
+                )}
+              </Space>
+            }
+            extra={
+              voiceConfig.providerMode === 'local-free' ? (
+                <Button
+                  size="small"
+                  icon={<ReloadOutlined />}
+                  loading={localTtsHealth.status === 'checking'}
+                  disabled={running}
+                  onClick={() =>
+                    void batchStudioActions.checkLocalTtsHealth(voiceConfig.localBaseUrl)
+                  }
+                >
+                  Kiểm tra lại
+                </Button>
+              ) : ai.provider.apiKey.trim() ? (
+                <Button
+                  size="small"
+                  danger
+                  disabled={running}
+                  onClick={() => {
+                    const res = batchStudioActions.clearAiKey();
+                    if (res.ok) void message.info(res.message);
+                  }}
+                >
+                  Xóa API Key phiên
+                </Button>
+              ) : null
+            }
+          >
+            <Space orientation="vertical" size="middle" style={{ width: '100%' }}>
+              <Segmented<TtsProviderMode>
+                disabled={running}
+                value={voiceConfig.providerMode}
+                options={[
+                  { value: 'local-free', label: 'Server Local (6 giọng Việt miễn phí)' },
+                  { value: 'byok-cloud', label: 'Cloud API (BYOK)' },
+                ]}
+                onChange={(providerMode) => batchStudioActions.updateVoiceConfig({ providerMode })}
+              />
+
+              {voiceConfig.providerMode === 'local-free' ? (
+                <div>
+                  <Typography.Text strong style={{ display: 'block', marginBottom: 6 }}>
+                    Local URL (tự lưu trong localStorage, không cần API Key)
+                  </Typography.Text>
+                  <Input
+                    value={voiceConfig.localBaseUrl}
+                    disabled={running}
+                    placeholder={DEFAULT_LOCAL_TTS_BASE_URL}
+                    onChange={(event) =>
+                      batchStudioActions.updateVoiceConfig({ localBaseUrl: event.target.value })
+                    }
+                  />
+                  {localTtsHealth.status === 'disconnected' && localTtsHealth.error && (
+                    <Typography.Text
+                      type="danger"
+                      style={{ display: 'block', marginTop: 6, fontSize: 12 }}
+                    >
+                      {localTtsHealth.error}
+                    </Typography.Text>
+                  )}
+                </div>
+              ) : (
+                <Row gutter={[12, 10]}>
+                  <Col xs={24} md={12}>
+                    <Typography.Text strong style={{ display: 'block', marginBottom: 6 }}>
+                      Base URL (OpenAI-compatible)
+                    </Typography.Text>
+                    <Input
+                      value={voiceConfig.cloudBaseUrl}
+                      disabled={running}
+                      placeholder={DEFAULT_CLOUD_TTS_BASE_URL}
+                      onChange={(event) =>
+                        batchStudioActions.updateVoiceConfig({ cloudBaseUrl: event.target.value })
+                      }
+                    />
+                  </Col>
+                  <Col xs={24} md={12}>
+                    <Typography.Text strong style={{ display: 'block', marginBottom: 6 }}>
+                      API Key (chỉ lưu tạm trong sessionStorage)
+                    </Typography.Text>
+                    <Input.Password
+                      value={ai.provider.apiKey}
+                      disabled={running}
+                      placeholder="sk-..."
+                      onChange={(event) =>
+                        batchStudioActions.updateAiProvider({ apiKey: event.target.value })
+                      }
+                    />
+                  </Col>
+                </Row>
+              )}
+
+              <Row gutter={[16, 12]} align="middle">
+                <Col xs={24} md={12}>
+                  <Typography.Text strong style={{ display: 'block', marginBottom: 6 }}>
+                    Giọng đọc (6 giọng tiếng Việt)
+                  </Typography.Text>
+                  <Select<TtsVoice>
+                    style={{ width: '100%' }}
+                    disabled={running}
+                    value={voiceConfig.voice}
+                    options={TTS_VOICE_ORDER.map((voice) => ({
+                      value: voice,
+                      label: TTS_VOICE_LABELS[voice],
+                    }))}
+                    onChange={(voice) => batchStudioActions.updateVoiceConfig({ voice })}
+                  />
+                </Col>
+                <Col xs={24} md={12}>
+                  <Space
+                    style={{ width: '100%', justifyContent: 'space-between', marginBottom: 4 }}
+                  >
+                    <Typography.Text strong>Tốc độ đọc</Typography.Text>
+                    <Tag color="blue">{voiceConfig.speechRate.toFixed(2)}x</Tag>
+                  </Space>
+                  <Slider
+                    min={0.75}
+                    max={1.5}
+                    step={0.05}
+                    disabled={running}
+                    value={voiceConfig.speechRate}
+                    marks={{ 0.85: '0.85x', 1.05: '1.05x', 1.3: '1.3x', 1.5: '1.5x' }}
+                    onChange={(speechRate) => batchStudioActions.updateVoiceConfig({ speechRate })}
+                  />
+                </Col>
+              </Row>
+            </Space>
+          </Card>
+        )}
         {ttsPreviewError && (
           <Alert
             type="error"
             showIcon
             title="Lỗi kiểm tra giọng đọc AI TTS"
-            description={`${ttsPreviewError} — Mẹo: mở nút "Nâng cao (AI/TTS)" ở góc trên để kiểm tra API Key BYOK, Base URL và model TTS.`}
+            description={ttsPreviewError}
             style={{ marginBottom: 16 }}
           />
         )}

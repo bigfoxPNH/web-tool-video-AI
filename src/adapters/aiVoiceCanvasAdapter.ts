@@ -97,6 +97,9 @@ export function resolveEffectiveVoiceConfig(
 ): VoiceConfigContract {
   return {
     enabled: voiceConfig?.enabled ?? DEFAULT_VOICE_CONFIG.enabled,
+    providerMode: voiceConfig?.providerMode ?? DEFAULT_VOICE_CONFIG.providerMode,
+    localBaseUrl: voiceConfig?.localBaseUrl ?? DEFAULT_VOICE_CONFIG.localBaseUrl,
+    cloudBaseUrl: voiceConfig?.cloudBaseUrl ?? DEFAULT_VOICE_CONFIG.cloudBaseUrl,
     ttsModel: voiceConfig?.ttsModel ?? DEFAULT_VOICE_CONFIG.ttsModel,
     voice: voiceConfig?.voice ?? DEFAULT_VOICE_CONFIG.voice,
     speechRate: voiceConfig?.speechRate ?? DEFAULT_VOICE_CONFIG.speechRate,
@@ -507,6 +510,9 @@ export class AiVoiceCanvasAdapter implements VideoRenderAdapter {
         model: voiceConfig.ttsModel,
         voice: voiceConfig.voice,
         speed: voiceConfig.speechRate,
+        providerMode: voiceConfig.providerMode,
+        localBaseUrl: voiceConfig.localBaseUrl,
+        cloudBaseUrl: voiceConfig.cloudBaseUrl,
         provider: this.options.provider,
         storageOverride: this.options.storageOverride,
         signal,
@@ -575,7 +581,7 @@ export class AiVoiceCanvasAdapter implements VideoRenderAdapter {
       return fallbackResult;
     }
 
-    const mimeType = pickRecorderMimeType(manifest.config.outputFormat);
+    const mimeType = pickRecorderMimeType(manifest.config.outputFormat, { hasAudio: true });
     if (!mimeType) {
       throw new RenderAdapterError('Trình duyệt không hỗ trợ MediaRecorder cho video.', {
         retryable: false,
@@ -608,12 +614,14 @@ export class AiVoiceCanvasAdapter implements VideoRenderAdapter {
       }
 
       const tracks: MediaStreamTrack[] = [...canvas.captureStream(fps).getVideoTracks()];
-      let startVoiceover: (() => void) | null = null;
+      let activeAudioCtx: AudioContext | null = null;
+      let startVoiceover: (() => Promise<void>) | null = null;
       let audioClock: (() => number) | null = null;
 
       if (typeof AudioContext !== 'undefined') {
         try {
           const audioCtx = new AudioContext();
+          activeAudioCtx = audioCtx;
           disposers.push(() => void audioCtx.close());
           const destination = audioCtx.createMediaStreamDestination();
 
@@ -646,11 +654,14 @@ export class AiVoiceCanvasAdapter implements VideoRenderAdapter {
 
               let started = false;
               let startedAt = 0;
-              startVoiceover = () => {
+              startVoiceover = async () => {
                 if (started) return;
                 started = true;
-                startedAt = audioCtx.currentTime;
-                voiceSource.start(0);
+                if (audioCtx.state === 'suspended') {
+                  await audioCtx.resume().catch(() => undefined);
+                }
+                startedAt = audioCtx.currentTime + 0.05;
+                voiceSource.start(startedAt);
               };
               audioClock = () => (started ? Math.max(0, audioCtx.currentTime - startedAt) : 0);
 
@@ -669,7 +680,9 @@ export class AiVoiceCanvasAdapter implements VideoRenderAdapter {
             }
           }
 
-          await audioCtx.resume().catch(() => undefined);
+          if (audioCtx.state === 'suspended') {
+            await audioCtx.resume().catch(() => undefined);
+          }
           tracks.push(...destination.stream.getAudioTracks());
         } catch {
           // Best-effort AudioContext; continue with video-only stream if unavailable.
@@ -682,6 +695,10 @@ export class AiVoiceCanvasAdapter implements VideoRenderAdapter {
         drawVoiceOverlays(ctx, cues, elapsedSec, slot.overlay, width, height);
       };
       drawAtElapsed(0);
+
+      if (activeAudioCtx && activeAudioCtx.state === 'suspended') {
+        await activeAudioCtx.resume().catch(() => undefined);
+      }
 
       const blob = await this.recordSyncedSegment({
         video,
@@ -730,7 +747,7 @@ export class AiVoiceCanvasAdapter implements VideoRenderAdapter {
     targetDurationSec: number;
     shouldLoopSource: boolean;
     signal: AbortSignal;
-    startVoiceover: (() => void) | null;
+    startVoiceover: (() => Promise<void>) | null;
     audioClock: (() => number) | null;
     draw: (elapsedSec: number) => void;
     onProgress: (ratio: number) => void;
@@ -834,9 +851,9 @@ export class AiVoiceCanvasAdapter implements VideoRenderAdapter {
           video.muted = true;
           await video.play();
         })
-        .then(() => {
+        .then(async () => {
           wallStartMs = performance.now();
-          params.startVoiceover?.();
+          await params.startVoiceover?.();
           scheduleNext();
         })
         .catch((err: unknown) =>

@@ -42,6 +42,23 @@ const MIME_CANDIDATES: Record<OutputFormat, readonly string[]> = {
   webm: ['video/webm;codecs=vp9,opus', 'video/webm;codecs=vp8,opus', 'video/webm'],
 };
 
+const AUDIO_VIDEO_MIME_CANDIDATES: Record<OutputFormat, readonly string[]> = {
+  webm: [
+    'video/webm;codecs=vp9,opus',
+    'video/webm;codecs=vp8,opus',
+    'video/webm',
+    'video/mp4;codecs=avc1.42E01E,mp4a.40.2',
+    'video/mp4',
+  ],
+  mp4: [
+    'video/mp4;codecs=avc1.42E01E,mp4a.40.2',
+    'video/webm;codecs=vp9,opus',
+    'video/webm;codecs=vp8,opus',
+    'video/webm',
+    'video/mp4',
+  ],
+};
+
 export type FitMode = 'cover' | 'blur-fill';
 export type FallbackMode = 'auto' | 'always' | 'never';
 
@@ -80,10 +97,14 @@ export function isRecordingSupported(): boolean {
   );
 }
 
-export function pickRecorderMimeType(format: OutputFormat): string | null {
+export function pickRecorderMimeType(
+  format: OutputFormat,
+  options: { hasAudio?: boolean } = {},
+): string | null {
   if (!isRecordingSupported()) return null;
-  const order =
-    format === 'mp4'
+  const order = options.hasAudio
+    ? AUDIO_VIDEO_MIME_CANDIDATES[format]
+    : format === 'mp4'
       ? [...MIME_CANDIDATES.mp4, ...MIME_CANDIDATES.webm]
       : [...MIME_CANDIDATES.webm, ...MIME_CANDIDATES.mp4];
   return order.find((candidate) => MediaRecorder.isTypeSupported(candidate)) ?? null;

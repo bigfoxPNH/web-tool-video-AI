@@ -1,5 +1,5 @@
 /** Pure display formatters shared across UI and services. No React, no side effects. */
-import type { JobStatus, QueueStatus, TimeSegment } from '../../domain/contracts';
+import type { JobStatus, QueueStatus, TimeSegment, TtsVoice } from '../../domain/contracts';
 
 export function formatBytes(bytes: number, fractionDigits = 1): string {
   if (!Number.isFinite(bytes) || bytes < 0) return '—';
@@ -58,6 +58,24 @@ export const QUEUE_STATUS_LABEL: Record<QueueStatus, string> = {
   running: 'Đang chạy',
   completed: 'Đã xong',
   cancelled: 'Đã huỷ',
+};
+
+export const TTS_VOICE_ORDER: readonly TtsVoice[] = [
+  'nova',
+  'shimmer',
+  'alloy',
+  'onyx',
+  'echo',
+  'fable',
+];
+
+export const TTS_VOICE_LABELS: Record<TtsVoice, string> = {
+  nova: 'nova — Nữ trẻ năng động (Hoài My)',
+  shimmer: 'shimmer — Nữ trầm truyền cảm (Hoài My)',
+  alloy: 'alloy — Nữ chuẩn phát thanh (Hoài My)',
+  onyx: 'onyx — Nam trầm uy tín (Nam Minh)',
+  echo: 'echo — Nam trẻ năng lượng (Nam Minh)',
+  fable: 'fable — Nam tự nhiên gần gũi (Nam Minh)',
 };
 
 export function truncate(text: string, max: number): string {

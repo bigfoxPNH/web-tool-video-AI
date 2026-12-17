@@ -33,6 +33,7 @@ import {
   TtsAdapterError,
   ensureDecodableAudioBuffer,
   synthesizeSpeechWithTtsAdapter,
+  type TtsFallbackMode,
 } from './ttsAdapter';
 import {
   RenderAbortedError,
@@ -80,6 +81,9 @@ export interface ProEditorCanvasAdapterOptions {
   fallbackMode?: 'auto' | 'always' | 'never';
   mediaTimeoutMs?: number;
   videoBitsPerSecond?: number;
+  ttsFallbackMode?: TtsFallbackMode;
+  fetchImpl?: typeof fetch;
+  storageOverride?: Storage | null;
 }
 
 function waitForMediaEvent(
@@ -704,13 +708,23 @@ export class ProEditorCanvasAdapter implements VideoRenderAdapter {
     maxConcurrency: 1,
   };
 
-  private readonly options: Required<ProEditorCanvasAdapterOptions>;
+  private readonly options: {
+    fallbackMode: 'auto' | 'always' | 'never';
+    mediaTimeoutMs: number;
+    videoBitsPerSecond: number;
+    ttsFallbackMode?: TtsFallbackMode;
+    fetchImpl?: typeof fetch;
+    storageOverride?: Storage | null;
+  };
 
   constructor(options: ProEditorCanvasAdapterOptions = {}) {
     this.options = {
       fallbackMode: options.fallbackMode ?? 'auto',
       mediaTimeoutMs: options.mediaTimeoutMs ?? 15_000,
       videoBitsPerSecond: options.videoBitsPerSecond ?? 5_000_000,
+      ttsFallbackMode: options.ttsFallbackMode,
+      fetchImpl: options.fetchImpl,
+      storageOverride: options.storageOverride,
     };
   }
 
@@ -782,8 +796,7 @@ export class ProEditorCanvasAdapter implements VideoRenderAdapter {
       return result;
     }
 
-    const mimeType = pickRecorderMimeType(manifest.config.outputFormat);
-    if (!mimeType) {
+    if (!pickRecorderMimeType(manifest.config.outputFormat, { hasAudio: true })) {
       throw new RenderAdapterError('Trình duyệt không hỗ trợ MediaRecorder cho video.', {
         retryable: false,
       });
@@ -839,9 +852,13 @@ export class ProEditorCanvasAdapter implements VideoRenderAdapter {
         });
       }
 
-      const stream = canvas.captureStream(manifest.config.fps);
-      const tracks = stream.getTracks();
-      disposers.push(() => tracks.forEach((track) => track.stop()));
+      const canvasStream = canvas.captureStream(manifest.config.fps);
+      const videoTracks = canvasStream.getVideoTracks();
+      const audioTracks: MediaStreamTrack[] = [];
+      disposers.push(() => {
+        videoTracks.forEach((track) => track.stop());
+        audioTracks.forEach((track) => track.stop());
+      });
       let audioContext: AudioContext | null = null;
       let audioContextCleanupAdded = false;
       const addAudioContextCleanup = () => {
@@ -864,6 +881,12 @@ export class ProEditorCanvasAdapter implements VideoRenderAdapter {
             model: voiceConfig.ttsModel,
             voice: voiceConfig.voice,
             speed: voiceConfig.speechRate,
+            providerMode: voiceConfig.providerMode,
+            localBaseUrl: voiceConfig.localBaseUrl,
+            cloudBaseUrl: voiceConfig.cloudBaseUrl,
+            storageOverride: this.options.storageOverride,
+            fetchImpl: this.options.fetchImpl,
+            fallbackMode: this.options.ttsFallbackMode,
             signal,
           });
           if (typeof AudioContext !== 'undefined') {
@@ -918,23 +941,28 @@ export class ProEditorCanvasAdapter implements VideoRenderAdapter {
 
       if (
         typeof AudioContext !== 'undefined' &&
-        (voiceConfig.enabled || Boolean(bgmBuffer) || tracks.length > 0)
+        (voiceConfig.enabled || Boolean(bgmBuffer) || videoTracks.length > 0)
       ) {
         try {
           audioContext ??= new AudioContext();
           addAudioContextCleanup();
-          const destination = audioContext.createMediaStreamDestination();
+          const audioDest = audioContext.createMediaStreamDestination();
           const sourceMixBus = audioContext.createGain();
           sourceMixBus.gain.value = 1;
 
           for (const [sourceId, vid] of videosById) {
-            const mediaSource = audioContext.createMediaElementSource(vid);
-            const perSourceGain = audioContext.createGain();
-            perSourceGain.gain.value = 0;
-            mediaSource.connect(perSourceGain);
-            perSourceGain.connect(sourceMixBus);
-            sourceGainsById.set(sourceId, perSourceGain);
-            vid.muted = false;
+            try {
+              const mediaSource = audioContext.createMediaElementSource(vid);
+              const perSourceGain = audioContext.createGain();
+              perSourceGain.gain.value = 0;
+              mediaSource.connect(perSourceGain);
+              perSourceGain.connect(sourceMixBus);
+              sourceGainsById.set(sourceId, perSourceGain);
+              vid.muted = false;
+            } catch {
+              // Some headless/muted elements cannot attach MediaElementAudioSourceNode; keep TTS & BGM alive.
+              vid.muted = true;
+            }
           }
 
           const duckingWindows = detectSpeechDuckingWindows({
@@ -947,20 +975,18 @@ export class ProEditorCanvasAdapter implements VideoRenderAdapter {
           });
           masteringGraph = createMasteringAudioGraph({
             audioContext,
-            destination,
+            destination: audioDest,
             targetDurationSec: durationSec,
             bgmConfig,
             bgmBuffer,
             duckingWindows,
-            sourceAudioNode: sourceMixBus,
+            sourceAudioNode: sourceGainsById.size > 0 ? sourceMixBus : null,
             sourceVolume: 1,
             ttsBuffer,
-            ttsPlaybackRate: voiceConfig.speechRate,
+            ttsPlaybackRate: 1,
           });
           disposers.push(() => masteringGraph?.stop());
-          tracks.push(...destination.stream.getAudioTracks());
-          await audioContext.resume();
-          masteringGraph.start(audioContext.currentTime);
+          audioTracks.push(...audioDest.stream.getAudioTracks());
         } catch (error) {
           throw new RenderAdapterError(
             'Không thể trộn âm thanh nguồn, nhạc nền và giọng đọc TTS.',
@@ -981,8 +1007,18 @@ export class ProEditorCanvasAdapter implements VideoRenderAdapter {
         }
       }
 
-      const activeRecorder = new MediaRecorder(stream, {
-        mimeType,
+      const recorderMimeType = pickRecorderMimeType(manifest.config.outputFormat, {
+        hasAudio: audioTracks.length > 0,
+      });
+      if (!recorderMimeType) {
+        throw new RenderAdapterError('Trình duyệt không hỗ trợ MediaRecorder cho video.', {
+          retryable: false,
+        });
+      }
+
+      const combinedStream = new MediaStream([...videoTracks, ...audioTracks]);
+      const activeRecorder = new MediaRecorder(combinedStream, {
+        mimeType: recorderMimeType,
         videoBitsPerSecond: this.options.videoBitsPerSecond,
       });
       recorder = activeRecorder;
@@ -990,7 +1026,19 @@ export class ProEditorCanvasAdapter implements VideoRenderAdapter {
       activeRecorder.ondataavailable = (event) => {
         if (event.data.size > 0) chunks.push(event.data);
       };
+
+      if (audioContext && audioContext.state === 'suspended') {
+        await audioContext.resume();
+      }
       activeRecorder.start(250);
+
+      if (audioContext && masteringGraph) {
+        if (audioContext.state === 'suspended') {
+          await audioContext.resume();
+        }
+        // Start TTS & BGM strictly after MediaRecorder has started (+50ms lead-in) to avoid clipping the first word.
+        masteringGraph.start(audioContext.currentTime + 0.05);
+      }
 
       let outputElapsed = 0;
       for (let shotIndex = 0; shotIndex < plan.shots.length; shotIndex += 1) {
@@ -1011,7 +1059,10 @@ export class ProEditorCanvasAdapter implements VideoRenderAdapter {
         );
         await seekVideo(activeVideo, shot.sourceStartSec, signal, this.options.mediaTimeoutMs);
         activeVideo.playbackRate = effectiveRate;
-        await activeVideo.play();
+        await activeVideo.play().catch(async () => {
+          activeVideo.muted = true;
+          await activeVideo.play();
+        });
         const shotStart = performance.now();
         await new Promise<void>((resolve, reject) => {
           let rafId = 0;
@@ -1089,11 +1140,11 @@ export class ProEditorCanvasAdapter implements VideoRenderAdapter {
       });
       throwIfAborted(signal);
       onProgress(1, 'Hoàn tất');
-      const blob = new Blob(chunks, { type: mimeType.split(';')[0] ?? 'video/webm' });
+      const blob = new Blob(chunks, { type: recorderMimeType.split(';')[0] ?? 'video/webm' });
       if (blob.size === 0) {
         throw new RenderAdapterError('MediaRecorder tạo file video rỗng.', { retryable: false });
       }
-      return { blob, mimeType: blob.type || mimeType, durationSec, width, height };
+      return { blob, mimeType: blob.type || recorderMimeType, durationSec, width, height };
     } catch (error) {
       if (signal.aborted || error instanceof RenderAbortedError) throw new RenderAbortedError();
       if (error instanceof RenderAdapterError) throw error;

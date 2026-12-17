@@ -98,16 +98,20 @@ Hàm kiểm định: `validateSourceAnalysisContract(input, path?)`.
 | `brandKit?`            | `BrandKitContract`    | Tuỳ chọn (tương thích ngược): cấu hình Logo Watermark (PNG/WebP trong IndexedDB) & CTA End-Card cuối video (TASK-015)       |
 | `multiSourceStrategy?` | `MultiSourceStrategy` | Tuỳ chọn (mặc định `'cross-mix-all'`): `'cross-mix-all' \| 'balanced-rotation' \| 'per-video-focus'` (TASK-017)             |
 
-**Chi tiết `VoiceConfigContract` (tuỳ chọn trong `BatchConfigContract`)**:
+**Chi tiết `VoiceConfigContract` (tuỳ chọn trong `BatchConfigContract` — cập nhật TASK-018)**:
 
-| Trường                | Kiểu       | Mặc định  | Ràng buộc bắt buộc                                                          |
-| --------------------- | ---------- | --------- | --------------------------------------------------------------------------- |
-| `enabled`             | `boolean`  | `false`   | Bật/tắt chế độ giọng đọc AI TTS                                             |
-| `ttsModel`            | `string`   | `'tts-1'` | Không rỗng, ≤ 80 ký tự                                                      |
-| `voice`               | `TtsVoice` | `'nova'`  | Một trong: `'alloy' \| 'nova' \| 'shimmer' \| 'echo' \| 'onyx'`             |
-| `speechRate`          | `number`   | `1.05`    | Số hữu hạn trong `[0.5, 2.0]` (UI cho chọn nhanh `0.85x` – `1.3x`)          |
-| `sourceAudioVolume`   | `number`   | `0.15`    | Số hữu hạn trong `[0, 1]` (mức âm lượng tiếng gốc video khi trộn audio)     |
-| `syncDurationToVoice` | `boolean`  | `true`    | Tự căn thời lượng clip theo `audioDurationSec` (kẹp ≤ `source.durationSec`) |
+| Trường                     | Kiểu              | Mặc định                      | Ràng buộc bắt buộc                                                                                                        |
+| -------------------------- | ----------------- | ----------------------------- | ------------------------------------------------------------------------------------------------------------------------- |
+| `enabled`                  | `boolean`         | `false`                       | Bật/tắt chế độ giọng đọc AI TTS                                                                                           |
+| `providerMode`             | `TtsProviderMode` | `'local-free'`                | `'local-free'` (server cục bộ miễn phí, không cần API Key) hoặc `'byok-cloud'` (Cloud API BYOK dùng key `sessionStorage`) |
+| `localBaseUrl`             | `string`          | `'http://127.0.0.1:5050/v1'`  | URL server TTS cục bộ (tự chuẩn hoá thêm `/v1` nếu thiếu, lưu ở `localStorage`)                                           |
+| `cloudBaseUrl`             | `string`          | `'https://api.openai.com/v1'` | URL Cloud API OpenAI-compatible (lưu ở `localStorage`; chỉ `apiKey` lưu tạm ở `sessionStorage`)                           |
+| `ttsModel`                 | `string`          | `'tts-1'`                     | Không rỗng, ≤ 80 ký tự                                                                                                    |
+| `voice`                    | `TtsVoice`        | `'nova'`                      | Một trong 6 giọng: `'alloy' \| 'nova' \| 'shimmer' \| 'echo' \| 'onyx' \| 'fable'`                                        |
+| `speechRate`               | `number`          | `1.05`                        | Số hữu hạn trong `[0.5, 2.0]` (UI cho chọn nhanh `0.75x` – `1.5x`)                                                        |
+| `sourceAudioVolume`        | `number`          | `0.15`                        | Số hữu hạn trong `[0, 1]` (mức âm lượng tiếng gốc video khi trộn audio)                                                   |
+| `syncDurationToVoice`      | `boolean`         | `true`                        | Tự căn thời lượng clip theo `audioDurationSec` (kẹp ≤ `source.durationSec`)                                               |
+| `fallbackToNoVoiceOnError` | `boolean`         | `false`                       | Nếu TTS lỗi thì cảnh báo và tiếp tục dựng không giọng AI thay vì làm fail batch                                           |
 
 **Chi tiết `BgmConfigContract` (tuỳ chọn trong `BatchConfigContract` — TASK-014)**:
 

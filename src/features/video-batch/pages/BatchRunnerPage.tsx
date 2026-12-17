@@ -18,6 +18,7 @@ import {
   Col,
   Modal,
   Row,
+  Segmented,
   Select,
   Slider,
   Space,
@@ -30,11 +31,14 @@ import { useEffect, useState } from 'react';
 
 import {
   DEFAULT_VOICE_CONFIG,
-  TTS_VOICES,
   type RenderJobContract,
-  type TtsVoice,
+  type TtsProviderMode,
 } from '../../../domain/contracts';
-import { QUEUE_STATUS_LABEL } from '../../../shared/utils/formatters';
+import {
+  QUEUE_STATUS_LABEL,
+  TTS_VOICE_LABELS,
+  TTS_VOICE_ORDER,
+} from '../../../shared/utils/formatters';
 import JobProgressTable from '../components/JobProgressTable';
 import { SafeZone916Overlay } from '../components/SourcePreviewCard';
 import {
@@ -42,14 +46,6 @@ import {
   batchStudioActions,
   useBatchStudioStore,
 } from '../state/useBatchStudioStore';
-
-const TTS_VOICE_LABELS: Record<TtsVoice, string> = {
-  alloy: 'Alloy (Trung tính · Tự nhiên)',
-  nova: 'Nova (Nữ · Sáng & Năng động)',
-  shimmer: 'Shimmer (Nữ · Ấm & Nhẹ nhàng)',
-  echo: 'Echo (Nam · Trầm rõ ràng)',
-  onyx: 'Onyx (Nam · Uy lực & Dứt khoát)',
-};
 
 export default function BatchRunnerPage() {
   const { message } = AntApp.useApp();
@@ -60,9 +56,14 @@ export default function BatchRunnerPage() {
   const adapterAvailable = useBatchStudioStore((s) => s.adapterAvailable);
   const lastSummary = useBatchStudioStore((s) => s.lastSummary);
   const showSafeZoneOverlay = useBatchStudioStore((s) => s.config.showSafeZoneOverlay);
-  const voiceConfig = useBatchStudioStore((s) => s.config.voiceConfig ?? DEFAULT_VOICE_CONFIG);
+  const voiceConfig = useBatchStudioStore((s) => ({
+    ...DEFAULT_VOICE_CONFIG,
+    ...s.config.voiceConfig,
+  }));
   const hasAiApiKey = useBatchStudioStore((s) => s.ai.provider.apiKey.trim().length > 0);
-  const aiBaseUrl = useBatchStudioStore((s) => s.ai.provider.baseUrl);
+  const localTtsHealth = useBatchStudioStore((s) => s.localTtsHealth);
+  const activeTtsBaseUrl =
+    voiceConfig.providerMode === 'local-free' ? voiceConfig.localBaseUrl : voiceConfig.cloudBaseUrl;
 
   const [preview, setPreview] = useState<{ title: string; url: string } | null>(null);
 
@@ -181,9 +182,15 @@ export default function BatchRunnerPage() {
                 <Space wrap>
                   <SoundOutlined />
                   <span>Cấu hình nhanh AI Voiceover (TTS & Auto-Caption)</span>
-                  <Tag color={hasAiApiKey ? 'success' : 'warning'}>
-                    {hasAiApiKey ? 'Đã có BYOK Key trong phiên' : 'Chưa nhập BYOK Key'}
-                  </Tag>
+                  {voiceConfig.providerMode === 'local-free' ? (
+                    <Tag color={localTtsHealth.status === 'connected' ? 'success' : 'processing'}>
+                      Server Local ({localTtsHealth.hostLabel})
+                    </Tag>
+                  ) : (
+                    <Tag color={hasAiApiKey ? 'success' : 'warning'}>
+                      {hasAiApiKey ? 'Đã có BYOK Key trong phiên' : 'Chưa nhập BYOK Key'}
+                    </Tag>
+                  )}
                 </Space>
               }
               extra={
@@ -198,12 +205,23 @@ export default function BatchRunnerPage() {
               }
             >
               <Space orientation="vertical" size="middle" style={{ width: '100%' }}>
-                {!hasAiApiKey && (
+                <Segmented<TtsProviderMode>
+                  disabled={running}
+                  value={voiceConfig.providerMode}
+                  options={[
+                    { value: 'local-free', label: 'Server Local (6 giọng Việt miễn phí)' },
+                    { value: 'byok-cloud', label: 'Cloud API (BYOK)' },
+                  ]}
+                  onChange={(providerMode) =>
+                    batchStudioActions.updateVoiceConfig({ providerMode })
+                  }
+                />
+                {voiceConfig.providerMode === 'byok-cloud' && !hasAiApiKey && (
                   <Alert
                     type="info"
                     showIcon
                     title="Dùng chung kết nối OpenAI-compatible BYOK trong sessionStorage"
-                    description={`Endpoint hiện tại: ${aiBaseUrl}. Nếu chưa nhập API Key ở Bước 2 (và không chạy server local), hãy bấm "Cấu hình BYOK Key" để nhập key cho phiên này.`}
+                    description={`Endpoint hiện tại: ${activeTtsBaseUrl}. Hãy nhập API Key ngay tại Mục 3 hoặc bấm "Cấu hình BYOK Key".`}
                   />
                 )}
                 <Row gutter={[16, 16]} align="middle">
@@ -215,7 +233,7 @@ export default function BatchRunnerPage() {
                       style={{ width: '100%' }}
                       disabled={running}
                       value={voiceConfig.voice}
-                      options={TTS_VOICES.map((voice) => ({
+                      options={TTS_VOICE_ORDER.map((voice) => ({
                         value: voice,
                         label: TTS_VOICE_LABELS[voice],
                       }))}

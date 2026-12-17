@@ -33,7 +33,10 @@ import {
   type AiTone,
 } from '../../../adapters/scriptGeneratorAdapter';
 import {
+  checkLocalTtsHealth as probeLocalTtsHealth,
   ensureDecodableAudioBuffer,
+  loadTtsSettings,
+  saveTtsSettings,
   synthesizeSpeechWithTtsAdapter,
 } from '../../../adapters/ttsAdapter';
 import {
@@ -206,6 +209,13 @@ export interface LogoAssetState {
   error: string | null;
 }
 
+export interface LocalTtsHealthState {
+  status: 'idle' | 'checking' | 'connected' | 'disconnected';
+  hostLabel: string;
+  voices: string[];
+  error: string | null;
+}
+
 export interface BatchStudioState {
   step: StudioStep;
   source: SourceState;
@@ -232,6 +242,8 @@ export interface BatchStudioState {
   /** Live 3s TTS voice preview state. */
   ttsPreviewing: boolean;
   ttsPreviewError: string | null;
+  /** Live health check state for local TTS server (TASK-018). */
+  localTtsHealth: LocalTtsHealthState;
 }
 
 export interface ActionResult {
@@ -256,6 +268,7 @@ registry.register(AI_VOICE_CANVAS_ADAPTER_ID, () => new AiVoiceCanvasAdapter());
 let engine = new BatchQueueEngine(registry.get(PRO_EDITOR_CANVAS_ADAPTER_ID), { maxAttempts: 2 });
 let unsubscribeEngine = engine.subscribe((queue) => setState({ queue }));
 let sourceToken = 0;
+let ttsHealthToken = 0;
 let reshuffleNonce = 1;
 let persistTimer: ReturnType<typeof setTimeout> | null = null;
 let aiAbortController: AbortController | null = null;
@@ -406,11 +419,27 @@ function syncSourceStateFromPool(
 
 const errorMessage = (err: unknown): string => (err instanceof Error ? err.message : String(err));
 
+function extractHostLabel(url: string): string {
+  const trimmed = url.trim();
+  if (!trimmed) return '127.0.0.1:5050';
+  try {
+    return new URL(trimmed).host;
+  } catch {
+    return trimmed;
+  }
+}
+
 // ─── Store Core ───────────────────────────────────────────────────────────────
 
 function createInitialState(restoreDraft: boolean): BatchStudioState {
   const draft = restoreDraft ? storage.loadDraft() : null;
+  const savedTts = loadTtsSettings();
   const rawConfig: BatchConfigContract = draft?.config ?? { ...DEFAULT_BATCH_CONFIG };
+  const mergedVoiceConfig: VoiceConfigContract = {
+    ...DEFAULT_VOICE_CONFIG,
+    ...rawConfig.voiceConfig,
+    ...(savedTts ?? {}),
+  };
   const config: BatchConfigContract = {
     ...DEFAULT_BATCH_CONFIG,
     ...rawConfig,
@@ -418,7 +447,7 @@ function createInitialState(restoreDraft: boolean): BatchStudioState {
     enableSpeedRamp: rawConfig.enableSpeedRamp ?? DEFAULT_BATCH_CONFIG.enableSpeedRamp,
     multiSourceStrategy:
       rawConfig.multiSourceStrategy ?? DEFAULT_BATCH_CONFIG.multiSourceStrategy ?? 'cross-mix-all',
-    voiceConfig: { ...DEFAULT_VOICE_CONFIG, ...rawConfig.voiceConfig },
+    voiceConfig: mergedVoiceConfig,
     bgmConfig: { ...DEFAULT_BGM_CONFIG, ...rawConfig.bgmConfig },
     brandKit: { ...DEFAULT_BRAND_KIT, ...rawConfig.brandKit },
   };
@@ -462,6 +491,12 @@ function createInitialState(restoreDraft: boolean): BatchStudioState {
     zipExporting: false,
     ttsPreviewing: false,
     ttsPreviewError: null,
+    localTtsHealth: {
+      status: 'idle',
+      hostLabel: extractHostLabel(mergedVoiceConfig.localBaseUrl),
+      voices: [],
+      error: null,
+    },
   };
 }
 
@@ -1017,6 +1052,9 @@ export const batchStudioActions = {
         ? { ...DEFAULT_BRAND_KIT, ...state.config.brandKit, ...patch.brandKit }
         : { ...DEFAULT_BRAND_KIT, ...state.config.brandKit },
     };
+    if (patch.voiceConfig && config.voiceConfig) {
+      saveTtsSettings(config.voiceConfig);
+    }
     const nextScripts = resizeScripts(state.scripts, config.videoCount);
     const shouldClearOverrides =
       patch.videoCount !== undefined ||
@@ -1088,13 +1126,68 @@ export const batchStudioActions = {
       ...state.config.voiceConfig,
       ...patch,
     };
+    // Persist non-secret TTS settings immediately to localStorage (never apiKey).
+    saveTtsSettings(voiceConfig);
     commitInputs({ config: { ...state.config, voiceConfig } });
     if (state.ttsPreviewError) {
       setState({ ttsPreviewError: null });
     }
+    if (patch.localBaseUrl !== undefined) {
+      setState({
+        localTtsHealth: {
+          ...state.localTtsHealth,
+          hostLabel: extractHostLabel(voiceConfig.localBaseUrl),
+        },
+      });
+    }
   },
 
-  async previewTtsVoice(): Promise<ActionResult> {
+  async checkLocalTtsHealth(
+    urlOverride?: string,
+    options?: { fetchImpl?: typeof fetch; timeoutMs?: number },
+  ): Promise<LocalTtsHealthState> {
+    const targetUrl = (
+      urlOverride ??
+      state.config.voiceConfig?.localBaseUrl ??
+      DEFAULT_VOICE_CONFIG.localBaseUrl
+    ).trim();
+    const hostLabel = extractHostLabel(targetUrl);
+    const token = ++ttsHealthToken;
+
+    setState({
+      localTtsHealth: {
+        status: 'checking',
+        hostLabel,
+        voices: state.localTtsHealth.voices,
+        error: null,
+      },
+    });
+
+    const result = await probeLocalTtsHealth(targetUrl, options);
+    const nextHealth: LocalTtsHealthState = result.ok
+      ? {
+          status: 'connected',
+          hostLabel,
+          voices: result.voices,
+          error: null,
+        }
+      : {
+          status: 'disconnected',
+          hostLabel,
+          voices: [],
+          error: result.error ?? `Không kết nối được server giọng đọc cục bộ tại ${hostLabel}.`,
+        };
+
+    if (token === ttsHealthToken) {
+      setState({ localTtsHealth: nextHealth });
+    }
+    return nextHealth;
+  },
+
+  async previewTtsVoice(options?: {
+    fetchImpl?: typeof fetch;
+    storageOverride?: Storage | null;
+  }): Promise<ActionResult> {
     if (state.ttsPreviewing) {
       return { ok: false, message: 'Đang tổng hợp đoạn nghe thử giọng đọc…' };
     }
@@ -1107,7 +1200,15 @@ export const batchStudioActions = {
         model: voiceConfig.ttsModel,
         voice: voiceConfig.voice,
         speed: voiceConfig.speechRate,
-        provider: state.ai.provider,
+        providerMode: voiceConfig.providerMode,
+        localBaseUrl: voiceConfig.localBaseUrl,
+        cloudBaseUrl: voiceConfig.cloudBaseUrl,
+        provider:
+          voiceConfig.providerMode === 'byok-cloud'
+            ? { baseUrl: voiceConfig.cloudBaseUrl, apiKey: state.ai.provider.apiKey }
+            : undefined,
+        storageOverride: options?.storageOverride,
+        fetchImpl: options?.fetchImpl,
         fallbackMode: 'never',
       });
       const decodable = ensureDecodableAudioBuffer(result.audioData, result.mimeType);

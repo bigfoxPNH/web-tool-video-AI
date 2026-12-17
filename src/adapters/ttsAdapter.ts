@@ -11,7 +11,17 @@
  *  - Provides a deterministic offline / Node / jsdom fallback returning valid
  *    silent WAV bytes and word-rate duration estimation.
  */
-import { DEFAULT_VOICE_CONFIG, LIMITS, type TtsVoice } from '../domain/contracts';
+import {
+  DEFAULT_CLOUD_TTS_BASE_URL,
+  DEFAULT_LOCAL_TTS_BASE_URL,
+  DEFAULT_VOICE_CONFIG,
+  LIMITS,
+  TTS_PROVIDER_MODES,
+  TTS_VOICES,
+  type TtsProviderMode,
+  type TtsVoice,
+  type VoiceConfigContract,
+} from '../domain/contracts';
 import { countWords } from '../domain/validators';
 import {
   AI_BYOK_SESSION_KEY,
@@ -20,6 +30,25 @@ import {
 } from './scriptGeneratorAdapter';
 
 export { AI_BYOK_SESSION_KEY };
+
+export const TTS_SETTINGS_LOCAL_KEY = 'ai-video-batch-studio:tts-settings:v1';
+
+/** Non-secret TTS preferences persisted in `localStorage` across page reloads & new tabs. */
+export interface TtsSettings {
+  providerMode: TtsProviderMode;
+  localBaseUrl: string;
+  cloudBaseUrl: string;
+  ttsModel: string;
+  voice: TtsVoice;
+  speed: number;
+  fallbackToNoVoiceOnError: boolean;
+}
+
+export interface LocalTtsHealthResult {
+  ok: boolean;
+  voices: string[];
+  error?: string;
+}
 
 export type TtsFallbackMode = 'auto' | 'always' | 'never';
 
@@ -32,6 +61,12 @@ export interface TtsSynthesizeRequest {
   voice?: TtsVoice;
   /** Playback speed multiplier (default `1.05`). */
   speed?: number;
+  /** TTS backend mode (`'local-free'` never requires BYOK API key; `'byok-cloud'` uses sessionStorage key). */
+  providerMode?: TtsProviderMode;
+  /** Local OpenAI-compatible server base URL (default `'http://127.0.0.1:5050/v1'`). */
+  localBaseUrl?: string;
+  /** Cloud BYOK OpenAI-compatible base URL (default `'https://api.openai.com/v1'`). */
+  cloudBaseUrl?: string;
   /** Optional BYOK provider override; defaults to `loadAiProviderConfig()` from `sessionStorage`. */
   provider?: Partial<AiProviderConfig>;
   /** Optional sessionStorage override for deterministic tests. */
@@ -93,12 +128,238 @@ function round3(value: number): number {
   return Math.round(value * 1000) / 1000;
 }
 
-function isLocalEndpoint(baseUrl: string): boolean {
+function resolveLocalStorage(override?: Storage | null): Storage | null {
+  if (override !== undefined) return override;
+  if (typeof window === 'undefined') return null;
   try {
-    const url = new URL(baseUrl);
-    return url.hostname === 'localhost' || url.hostname === '127.0.0.1' || url.hostname === '::1';
+    return window.localStorage;
+  } catch {
+    return null;
+  }
+}
+
+/**
+ * Loads non-secret TTS settings (`providerMode`, URLs, voice, speed, fallback) from `localStorage`.
+ * API keys are NEVER read or written here — they live strictly in `sessionStorage`.
+ */
+export function loadTtsSettings(
+  localStorageOverride?: Storage | null,
+): Partial<VoiceConfigContract> | null {
+  const store = resolveLocalStorage(localStorageOverride);
+  if (!store) return null;
+  try {
+    const raw = store.getItem(TTS_SETTINGS_LOCAL_KEY);
+    if (!raw) return null;
+    const parsed: unknown = JSON.parse(raw);
+    if (typeof parsed !== 'object' || parsed === null || Array.isArray(parsed)) return null;
+    const rec = parsed as Record<string, unknown>;
+    const result: Partial<VoiceConfigContract> = {};
+
+    if (
+      typeof rec.providerMode === 'string' &&
+      (TTS_PROVIDER_MODES as readonly string[]).includes(rec.providerMode)
+    ) {
+      result.providerMode = rec.providerMode as TtsProviderMode;
+    }
+    if (typeof rec.localBaseUrl === 'string' && rec.localBaseUrl.trim()) {
+      result.localBaseUrl = rec.localBaseUrl.trim();
+    }
+    if (typeof rec.cloudBaseUrl === 'string' && rec.cloudBaseUrl.trim()) {
+      result.cloudBaseUrl = rec.cloudBaseUrl.trim();
+    }
+    if (typeof rec.ttsModel === 'string' && rec.ttsModel.trim()) {
+      result.ttsModel = rec.ttsModel.trim();
+    }
+    if (typeof rec.voice === 'string' && (TTS_VOICES as readonly string[]).includes(rec.voice)) {
+      result.voice = rec.voice as TtsVoice;
+    }
+    const rawSpeed = typeof rec.speed === 'number' ? rec.speed : rec.speechRate;
+    if (
+      typeof rawSpeed === 'number' &&
+      Number.isFinite(rawSpeed) &&
+      rawSpeed >= LIMITS.minSpeechRate &&
+      rawSpeed <= LIMITS.maxSpeechRate
+    ) {
+      result.speechRate = rawSpeed;
+    }
+    if (typeof rec.fallbackToNoVoiceOnError === 'boolean') {
+      result.fallbackToNoVoiceOnError = rec.fallbackToNoVoiceOnError;
+    }
+    return result;
+  } catch {
+    return null;
+  }
+}
+
+/**
+ * Persists non-secret TTS settings to `localStorage` so reload / new tabs keep user preferences.
+ * Secret API keys are strictly excluded and live ONLY in `sessionStorage`.
+ */
+export function saveTtsSettings(
+  config: Partial<VoiceConfigContract>,
+  localStorageOverride?: Storage | null,
+): void {
+  const store = resolveLocalStorage(localStorageOverride);
+  if (!store) return;
+  const payload: TtsSettings = {
+    providerMode: config.providerMode ?? DEFAULT_VOICE_CONFIG.providerMode,
+    localBaseUrl: (config.localBaseUrl ?? DEFAULT_VOICE_CONFIG.localBaseUrl).trim(),
+    cloudBaseUrl: (config.cloudBaseUrl ?? DEFAULT_VOICE_CONFIG.cloudBaseUrl).trim(),
+    ttsModel:
+      (config.ttsModel ?? DEFAULT_VOICE_CONFIG.ttsModel).trim() || DEFAULT_VOICE_CONFIG.ttsModel,
+    voice: config.voice ?? DEFAULT_VOICE_CONFIG.voice,
+    speed: config.speechRate ?? DEFAULT_VOICE_CONFIG.speechRate,
+    fallbackToNoVoiceOnError: Boolean(
+      config.fallbackToNoVoiceOnError ?? DEFAULT_VOICE_CONFIG.fallbackToNoVoiceOnError,
+    ),
+  };
+  try {
+    store.setItem(TTS_SETTINGS_LOCAL_KEY, JSON.stringify(payload));
+  } catch {
+    /* ignore quota/private-mode errors */
+  }
+}
+
+/**
+ * Recognizes loopback/local URLs (`localhost`, `127.0.0.1`, `[::1]`) that do not require BYOK keys.
+ */
+export function isLocalhostUrl(url: string): boolean {
+  const trimmed = url.trim();
+  if (!trimmed) return false;
+  try {
+    const parsed = new URL(trimmed);
+    if (parsed.protocol !== 'http:' && parsed.protocol !== 'https:') return false;
+    const host = parsed.hostname.toLowerCase();
+    return host === 'localhost' || host === '127.0.0.1' || host === '::1' || host === '[::1]';
   } catch {
     return false;
+  }
+}
+
+/**
+ * Normalizes a TTS Base URL:
+ *  - Strips trailing slashes (and accidental trailing `/audio/speech`).
+ *  - Automatically appends `/v1` when the user only enters an origin (e.g. `http://127.0.0.1:5050`).
+ */
+export function normalizeTtsBaseUrl(baseUrl: string): string {
+  const stripped = baseUrl
+    .trim()
+    .replace(/\/+$/u, '')
+    .replace(/\/audio\/speech$/iu, '');
+  if (!stripped) return '';
+  try {
+    const parsed = new URL(stripped);
+    if (parsed.protocol !== 'http:' && parsed.protocol !== 'https:') {
+      return stripped;
+    }
+    if (parsed.pathname === '' || parsed.pathname === '/') {
+      return `${parsed.origin}/v1`;
+    }
+    return stripped;
+  } catch {
+    return stripped;
+  }
+}
+
+function safeProviderOrigin(baseUrl: string): string {
+  try {
+    return new URL(baseUrl).origin;
+  } catch {
+    return baseUrl;
+  }
+}
+
+/**
+ * Probes the local TTS server origin (e.g. `GET http://127.0.0.1:5050/`) with a 2500ms timeout
+ * to verify whether the local uvicorn/FastAPI voice service is live.
+ */
+export async function checkLocalTtsHealth(
+  baseUrl: string,
+  options: { timeoutMs?: number; fetchImpl?: typeof fetch; signal?: AbortSignal } = {},
+): Promise<LocalTtsHealthResult> {
+  const trimmed = baseUrl.trim();
+  let origin: string;
+  try {
+    const parsed = new URL(trimmed);
+    if (parsed.protocol !== 'http:' && parsed.protocol !== 'https:') {
+      return {
+        ok: false,
+        voices: [],
+        error: 'Local URL không hợp lệ (phải bắt đầu bằng http:// hoặc https://).',
+      };
+    }
+    origin = parsed.origin;
+  } catch {
+    return {
+      ok: false,
+      voices: [],
+      error: 'Local URL không hợp lệ (ví dụ: http://127.0.0.1:5050/v1).',
+    };
+  }
+
+  const fetchFn = options.fetchImpl ?? globalThis.fetch;
+  if (typeof fetchFn !== 'function') {
+    return { ok: false, voices: [], error: 'Môi trường hiện tại không hỗ trợ fetch.' };
+  }
+
+  const timeoutMs = options.timeoutMs ?? 2500;
+  const controller = new AbortController();
+  let timedOut = false;
+  const onExternalAbort = () => controller.abort();
+  options.signal?.addEventListener('abort', onExternalAbort, { once: true });
+  const timer = setTimeout(() => {
+    timedOut = true;
+    controller.abort();
+  }, timeoutMs);
+
+  try {
+    const response = await fetchFn(`${origin}/`, {
+      method: 'GET',
+      signal: controller.signal,
+    });
+    if (!response.ok) {
+      return {
+        ok: false,
+        voices: [],
+        error: `Server giọng đọc cục bộ tại ${origin} phản hồi HTTP ${response.status}.`,
+      };
+    }
+    let voices: string[] = [];
+    try {
+      const payload: unknown = await response.json();
+      if (
+        typeof payload === 'object' &&
+        payload !== null &&
+        'voices' in payload &&
+        Array.isArray((payload as { voices: unknown }).voices)
+      ) {
+        voices = (payload as { voices: unknown[] }).voices.filter(
+          (item): item is string => typeof item === 'string' && item.trim().length > 0,
+        );
+      }
+    } catch {
+      // Non-JSON 200 response still counts as reachable.
+    }
+    return { ok: true, voices };
+  } catch {
+    if (timedOut) {
+      return {
+        ok: false,
+        voices: [],
+        error: `Quá thời gian chờ (${timeoutMs}ms) khi kiểm tra server giọng đọc cục bộ tại ${origin}. Hãy kiểm tra cửa sổ PowerShell chạy uvicorn đã mở chưa.`,
+      };
+    }
+    if (options.signal?.aborted) {
+      return { ok: false, voices: [], error: 'Đã huỷ kiểm tra kết nối server cục bộ.' };
+    }
+    return {
+      ok: false,
+      voices: [],
+      error: `Không kết nối được server giọng đọc cục bộ tại ${origin}. Hãy kiểm tra cửa sổ PowerShell chạy uvicorn đã mở chưa.`,
+    };
+  } finally {
+    clearTimeout(timer);
+    options.signal?.removeEventListener('abort', onExternalAbort);
   }
 }
 
@@ -417,9 +678,30 @@ export async function synthesizeSpeechWithTtsAdapter(
     : DEFAULT_VOICE_CONFIG.speechRate;
   const fallbackMode: TtsFallbackMode = req.fallbackMode ?? 'auto';
 
-  const storedProvider = loadAiProviderConfig(req.storageOverride);
-  const baseUrl = (req.provider?.baseUrl ?? storedProvider.baseUrl).trim().replace(/\/+$/u, '');
-  const apiKey = (req.provider?.apiKey ?? storedProvider.apiKey).trim();
+  const providerMode = req.providerMode;
+  let rawBaseUrl: string;
+  let apiKey = '';
+
+  if (providerMode === 'local-free') {
+    // Local-free mode NEVER requires BYOK credentials or sessionStorage access.
+    rawBaseUrl = req.localBaseUrl ?? req.provider?.baseUrl ?? DEFAULT_LOCAL_TTS_BASE_URL;
+  } else if (providerMode === 'byok-cloud') {
+    const storedProvider = loadAiProviderConfig(req.storageOverride);
+    rawBaseUrl =
+      req.cloudBaseUrl ??
+      req.provider?.baseUrl ??
+      storedProvider.baseUrl ??
+      DEFAULT_CLOUD_TTS_BASE_URL;
+    apiKey = (req.provider?.apiKey ?? storedProvider.apiKey).trim();
+  } else {
+    // Legacy callers without explicit providerMode: preserve backward compatibility.
+    const storedProvider = loadAiProviderConfig(req.storageOverride);
+    rawBaseUrl = req.provider?.baseUrl ?? storedProvider.baseUrl;
+    apiKey = (req.provider?.apiKey ?? storedProvider.apiKey).trim();
+  }
+
+  const baseUrl = normalizeTtsBaseUrl(rawBaseUrl);
+  const isLocalRequest = providerMode === 'local-free' || isLocalhostUrl(baseUrl);
 
   const buildFallbackResult = (): TtsSynthesizeResult => {
     const audioDurationSec = estimateSpeechDurationSec(input, speed);
@@ -468,10 +750,10 @@ export async function synthesizeSpeechWithTtsAdapter(
       { retryable: false },
     );
   }
-  if (!apiKey && !isLocalEndpoint(baseUrl)) {
+  if (!apiKey && !isLocalRequest) {
     throw new TtsAdapterError(
       'invalid-config',
-      'Chưa cấu hình API Key BYOK trong phiên (sessionStorage). Hãy nhập API Key tại Bước 2 (Tạo kịch bản bằng AI) hoặc dùng endpoint localhost.',
+      'Chưa cấu hình API Key BYOK trong phiên (sessionStorage). Hãy nhập API Key ngay tại Mục 3 hoặc chuyển sang chế độ Server Local (miễn phí).',
       { retryable: false },
     );
   }
@@ -484,11 +766,14 @@ export async function synthesizeSpeechWithTtsAdapter(
   }
 
   const headers: Record<string, string> = { 'Content-Type': 'application/json' };
-  if (apiKey) {
+  if (isLocalRequest) {
+    headers.Authorization = `Bearer ${apiKey || 'local-free'}`;
+  } else if (apiKey) {
     headers.Authorization = `Bearer ${apiKey}`;
   }
 
   const providerHost = safeProviderHost(baseUrl);
+  const providerOrigin = safeProviderOrigin(baseUrl);
   let response: Response;
   try {
     response = await fetchFn(`${baseUrl}/audio/speech`, {
@@ -509,6 +794,13 @@ export async function synthesizeSpeechWithTtsAdapter(
         retryable: false,
         cause: err,
       });
+    }
+    if (isLocalRequest) {
+      throw new TtsAdapterError(
+        'network',
+        `Không kết nối được server giọng đọc cục bộ tại ${providerOrigin}. Hãy kiểm tra cửa sổ PowerShell chạy uvicorn đã mở chưa.`,
+        { retryable: true, cause: err },
+      );
     }
     const causeMsg = err instanceof Error && err.message ? ` (${err.message})` : '';
     throw new TtsAdapterError(

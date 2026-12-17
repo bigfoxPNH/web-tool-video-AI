@@ -1,8 +1,9 @@
-import { describe, expect, it, vi } from 'vitest';
+import { afterEach, describe, expect, it, vi } from 'vitest';
 
 import {
-  drawBottomKaraokeSubtitle,
   computeBottomSubtitleAnchorY,
+  drawBottomKaraokeSubtitle,
+  pickRecorderMimeType,
 } from '../../src/adapters/browserCanvasAdapter';
 import {
   ProEditorCanvasAdapter,
@@ -19,10 +20,19 @@ import {
   WebCodecsTurboAdapter,
   isWebCodecsSupported,
 } from '../../src/adapters/webCodecsAdapter';
-import { DEFAULT_BRAND_KIT, DEFAULT_OVERLAY_STYLE } from '../../src/domain/contracts';
+import {
+  DEFAULT_BRAND_KIT,
+  DEFAULT_OVERLAY_STYLE,
+  DEFAULT_VOICE_CONFIG,
+} from '../../src/domain/contracts';
 import { createFixtureManifest } from '../../src/domain/fixtures';
 import { validateBatchManifest } from '../../src/domain/validators';
+import { createMasteringAudioGraph } from '../../src/services/audioMasteringService';
 import { buildUniqueEditPlans } from '../../src/services/smartEditPlanner';
+
+afterEach(() => {
+  vi.unstubAllGlobals();
+});
 
 function createRequest(source = new Blob(['fixture-mp4'], { type: 'video/mp4' })) {
   const raw = createFixtureManifest();
@@ -526,5 +536,388 @@ describe('ProEditorCanvasAdapter', () => {
         onProgress: () => {},
       }),
     ).rejects.toThrow('video/mp4');
+  });
+
+  describe('Audio mixing, MediaRecorder combined stream & Opus codec guarantees', () => {
+    it('1) passes both video and audio tracks to MediaRecorder, resumes suspended AudioContext, and starts TTS after MediaRecorder.start()', async () => {
+      const callOrder: string[] = [];
+      const createdStreams: Array<{
+        tracks: Array<{ kind: string; stop: ReturnType<typeof vi.fn> }>;
+      }> = [];
+      let recordedMimeType = '';
+      let recordedStream: {
+        getVideoTracks: () => unknown[];
+        getAudioTracks: () => unknown[];
+      } | null = null;
+      let ttsStartAtSec: number | null = null;
+      let audioCtxResumeSpy = vi.fn<() => Promise<void>>(async () => {});
+      let createdAudioDest: { stream: { getAudioTracks: () => unknown[] } } | null = null;
+      const compressorConnectSpy = vi.fn();
+
+      const mockVideoTrack = { kind: 'video', stop: vi.fn() };
+      const mockAudioTrack = { kind: 'audio', stop: vi.fn() };
+
+      class MockMediaStream {
+        readonly tracks: Array<{ kind: string; stop: ReturnType<typeof vi.fn> }>;
+        constructor(tracks: Array<{ kind: string; stop: ReturnType<typeof vi.fn> }> = []) {
+          this.tracks = [...tracks];
+          createdStreams.push(this);
+        }
+        getTracks() {
+          return this.tracks;
+        }
+        getVideoTracks() {
+          return this.tracks.filter((t) => t.kind === 'video');
+        }
+        getAudioTracks() {
+          return this.tracks.filter((t) => t.kind === 'audio');
+        }
+      }
+
+      class MockMediaRecorder {
+        static isTypeSupported = vi.fn(
+          (mime: string) =>
+            mime === 'video/webm;codecs=vp9,opus' ||
+            mime === 'video/webm;codecs=vp8,opus' ||
+            mime === 'video/webm',
+        );
+        state: 'inactive' | 'recording' = 'inactive';
+        ondataavailable: ((e: { data: Blob }) => void) | null = null;
+        onstop: (() => void) | null = null;
+        onerror: (() => void) | null = null;
+
+        constructor(
+          stream: { getVideoTracks: () => unknown[]; getAudioTracks: () => unknown[] },
+          options: { mimeType: string },
+        ) {
+          recordedStream = stream;
+          recordedMimeType = options.mimeType;
+        }
+
+        start() {
+          this.state = 'recording';
+          callOrder.push('mediaRecorder.start');
+        }
+
+        stop() {
+          this.state = 'inactive';
+          this.ondataavailable?.({
+            data: new Blob([new Uint8Array([1, 2, 3, 4])], { type: 'video/webm' }),
+          });
+          this.onstop?.();
+        }
+      }
+
+      class MockAudioContext {
+        state: 'suspended' | 'running' = 'suspended';
+        currentTime = 1.25;
+        destination = { kind: 'speaker-destination' };
+        resume = vi.fn(async () => {
+          callOrder.push('audioCtx.resume');
+          this.state = 'running';
+        });
+        close = vi.fn(async () => undefined);
+        decodeAudioData = vi.fn(async () => ({ duration: 3.5 }) as AudioBuffer);
+        createMediaStreamDestination = vi.fn(() => {
+          createdAudioDest = {
+            stream: { getAudioTracks: () => [mockAudioTrack] },
+          };
+          return createdAudioDest;
+        });
+        createDynamicsCompressor = vi.fn(() => ({
+          threshold: { value: 0 },
+          knee: { value: 0 },
+          ratio: { value: 0 },
+          attack: { value: 0 },
+          release: { value: 0 },
+          connect: compressorConnectSpy,
+        }));
+        createGain = vi.fn(() => ({
+          gain: {
+            value: 1,
+            setValueAtTime: vi.fn(),
+            linearRampToValueAtTime: vi.fn(),
+          },
+          connect: vi.fn(),
+        }));
+        createMediaElementSource = vi.fn(() => ({
+          connect: vi.fn(),
+        }));
+        createBufferSource = vi.fn(() => ({
+          buffer: null as AudioBuffer | null,
+          playbackRate: { value: 1 },
+          connect: vi.fn(),
+          start: vi.fn((when = 0) => {
+            callOrder.push('ttsSource.start');
+            ttsStartAtSec = when;
+          }),
+          stop: vi.fn(),
+        }));
+
+        constructor() {
+          audioCtxResumeSpy = this.resume;
+        }
+      }
+
+      const makeMockCanvas = () => {
+        const mockCtx = {
+          fillStyle: '#000',
+          filter: 'none',
+          globalAlpha: 1,
+          font: '',
+          textAlign: 'center',
+          textBaseline: 'bottom',
+          lineWidth: 1,
+          lineJoin: 'round',
+          strokeStyle: '#000',
+          shadowColor: '#000',
+          shadowBlur: 0,
+          shadowOffsetY: 0,
+          fillRect: vi.fn(),
+          drawImage: vi.fn(),
+          save: vi.fn(),
+          restore: vi.fn(),
+          beginPath: vi.fn(),
+          roundRect: vi.fn(),
+          rect: vi.fn(),
+          fill: vi.fn(),
+          translate: vi.fn(),
+          scale: vi.fn(),
+          measureText: vi.fn(() => ({ width: 100 })),
+          strokeText: vi.fn(),
+          fillText: vi.fn(),
+          createRadialGradient: vi.fn(() => ({ addColorStop: vi.fn() })),
+          createLinearGradient: vi.fn(() => ({ addColorStop: vi.fn() })),
+        };
+        return {
+          width: 0,
+          height: 0,
+          getContext: vi.fn(() => mockCtx),
+          captureStream: vi.fn(() => new MockMediaStream([mockVideoTrack])),
+        };
+      };
+
+      const makeMockVideo = () => {
+        const listeners = new Map<string, Set<() => void>>();
+        let currentTimeVal = 0;
+        const vid = {
+          preload: 'auto',
+          playsInline: true,
+          muted: true,
+          playbackRate: 1,
+          videoWidth: 1280,
+          videoHeight: 720,
+          addEventListener: vi.fn((evt: string, fn: () => void) => {
+            (listeners.get(evt) ?? listeners.set(evt, new Set()).get(evt)!).add(fn);
+          }),
+          removeEventListener: vi.fn((evt: string, fn: () => void) => {
+            listeners.get(evt)?.delete(fn);
+          }),
+          set src(_value: string) {
+            queueMicrotask(() => {
+              listeners.get('loadeddata')?.forEach((fn) => fn());
+            });
+          },
+          get currentTime() {
+            return currentTimeVal;
+          },
+          set currentTime(val: number) {
+            currentTimeVal = val;
+            queueMicrotask(() => {
+              listeners.get('seeked')?.forEach((fn) => fn());
+            });
+          },
+          play: vi.fn(async () => undefined),
+          pause: vi.fn(),
+          removeAttribute: vi.fn(),
+          load: vi.fn(),
+        };
+        return vid;
+      };
+
+      class MockHtmlCanvasElement {}
+      (MockHtmlCanvasElement.prototype as unknown as { captureStream: () => void }).captureStream =
+        vi.fn();
+
+      vi.stubGlobal('window', globalThis);
+      vi.stubGlobal('HTMLCanvasElement', MockHtmlCanvasElement);
+      vi.stubGlobal('MediaStream', MockMediaStream);
+      vi.stubGlobal('MediaRecorder', MockMediaRecorder);
+      vi.stubGlobal('AudioContext', MockAudioContext);
+      vi.stubGlobal('document', {
+        createElement: vi.fn((tag: string) =>
+          tag === 'video' ? makeMockVideo() : makeMockCanvas(),
+        ),
+      });
+      vi.stubGlobal('URL', {
+        createObjectURL: vi.fn(() => 'blob:mock-mp4'),
+        revokeObjectURL: vi.fn(),
+      });
+
+      let mockNow = 1000;
+      vi.spyOn(performance, 'now').mockImplementation(() => mockNow);
+      vi.stubGlobal('requestAnimationFrame', (cb: FrameRequestCallback) => {
+        mockNow += 10_000; // advance past shot duration in 1 frame
+        queueMicrotask(() => cb(mockNow));
+        return 1;
+      });
+      vi.stubGlobal('cancelAnimationFrame', vi.fn());
+
+      const mp3Bytes = new Uint8Array([0x49, 0x44, 0x33, 0x03, 0x00, 0x00, 0x00, 0x00]);
+      const ttsFetch = vi.fn<typeof fetch>(
+        async () =>
+          new Response(mp3Bytes, { status: 200, headers: { 'Content-Type': 'audio/mpeg' } }),
+      );
+
+      const base = createFixtureManifest({
+        config: {
+          ...createFixtureManifest().config,
+          outputFormat: 'webm',
+          voiceConfig: {
+            ...DEFAULT_VOICE_CONFIG,
+            enabled: true,
+            providerMode: 'local-free',
+            localBaseUrl: 'http://127.0.0.1:5050/v1',
+          },
+        },
+      });
+      const editPlans = buildUniqueEditPlans({
+        sourceDurationSec: base.source.durationSec,
+        scripts: base.scripts,
+        seed: base.config.seed,
+      });
+      const validated = validateBatchManifest({ ...base, editPlans });
+      expect(validated.ok).toBe(true);
+      if (!validated.ok) return;
+
+      const adapter = new ProEditorCanvasAdapter({
+        fallbackMode: 'never',
+        ttsFallbackMode: 'never',
+        fetchImpl: ttsFetch,
+      });
+
+      const result = await adapter.render({
+        jobId: 'job-audio-mux-check',
+        manifest: validated.value,
+        slot: validated.value.scripts[0]!,
+        segment: { startSec: 0, endSec: 6 },
+        editPlan: validated.value.editPlans?.[0],
+        source: new Blob(['fixture-mp4'], { type: 'video/mp4' }),
+        signal: new AbortController().signal,
+        onProgress: () => {},
+      });
+
+      expect(result.blob.size).toBeGreaterThan(0);
+      // MediaRecorder received combinedStream with BOTH video track AND audio track
+      expect(recordedStream).not.toBeNull();
+      expect(recordedStream!.getVideoTracks()).toHaveLength(1);
+      expect(recordedStream!.getAudioTracks()).toHaveLength(1);
+      // Master compressor connected directly to MediaStreamAudioDestinationNode
+      expect(compressorConnectSpy).toHaveBeenCalledWith(createdAudioDest);
+      // Opus audio-video codec selected
+      expect(recordedMimeType).toBe('video/webm;codecs=vp9,opus');
+      // AudioContext.resume() called when suspended
+      expect(audioCtxResumeSpy).toHaveBeenCalled();
+      // MediaRecorder started BEFORE TTS AudioBufferSourceNode started (+0.05s offset)
+      expect(callOrder.indexOf('audioCtx.resume')).toBeLessThan(
+        callOrder.indexOf('mediaRecorder.start'),
+      );
+      expect(callOrder.indexOf('mediaRecorder.start')).toBeLessThan(
+        callOrder.indexOf('ttsSource.start'),
+      );
+      expect(ttsStartAtSec).toBeCloseTo(1.3, 3);
+      expect(createdStreams.length).toBeGreaterThanOrEqual(2);
+    });
+
+    it('2) prefers audio-capable codecs (vp9,opus -> vp8,opus -> webm) and avoids video-only avc1 when hasAudio is true', () => {
+      class MockCanvas {}
+      (MockCanvas.prototype as unknown as { captureStream: () => void }).captureStream = vi.fn();
+      vi.stubGlobal('window', globalThis);
+      vi.stubGlobal('HTMLCanvasElement', MockCanvas);
+
+      // WebM prioritizes vp9,opus first
+      vi.stubGlobal('MediaRecorder', {
+        isTypeSupported: vi.fn(
+          (mime: string) => mime === 'video/webm;codecs=vp9,opus' || mime === 'video/webm',
+        ),
+      });
+      expect(pickRecorderMimeType('webm', { hasAudio: true })).toBe('video/webm;codecs=vp9,opus');
+
+      // Falls back to vp8,opus when vp9,opus is unavailable
+      vi.stubGlobal('MediaRecorder', {
+        isTypeSupported: vi.fn(
+          (mime: string) => mime === 'video/webm;codecs=vp8,opus' || mime === 'video/webm',
+        ),
+      });
+      expect(pickRecorderMimeType('webm', { hasAudio: true })).toBe('video/webm;codecs=vp8,opus');
+
+      // For MP4 with audio, skips video-only `video/mp4;codecs=avc1` and picks audio-capable `vp9,opus`
+      vi.stubGlobal('MediaRecorder', {
+        isTypeSupported: vi.fn(
+          (mime: string) =>
+            mime === 'video/mp4;codecs=avc1' || mime === 'video/webm;codecs=vp9,opus',
+        ),
+      });
+      expect(pickRecorderMimeType('mp4', { hasAudio: true })).toBe('video/webm;codecs=vp9,opus');
+    });
+
+    it('3) keeps AI TTS voiceover gain >= 1.0 untouched when switchActiveSourceAudio switches between multiple source videos', () => {
+      const compressor = {
+        threshold: { value: 0 },
+        knee: { value: 0 },
+        ratio: { value: 0 },
+        attack: { value: 0 },
+        release: { value: 0 },
+        connect: vi.fn(),
+      };
+      const makeGain = () => ({
+        gain: { value: 1, setValueAtTime: vi.fn(), linearRampToValueAtTime: vi.fn() },
+        connect: vi.fn(),
+      });
+      const mockAudioCtx = {
+        currentTime: 0,
+        createDynamicsCompressor: vi.fn(() => compressor),
+        createGain: vi.fn(makeGain),
+        createBufferSource: vi.fn(() => ({
+          buffer: null as AudioBuffer | null,
+          playbackRate: { value: 1 },
+          connect: vi.fn(),
+          start: vi.fn(),
+          stop: vi.fn(),
+        })),
+      } as unknown as AudioContext;
+
+      const sourceMixBus = makeGain() as unknown as AudioNode;
+      const audioDest = {} as AudioNode;
+      const graph = createMasteringAudioGraph({
+        audioContext: mockAudioCtx,
+        destination: audioDest,
+        targetDurationSec: 8,
+        sourceAudioNode: sourceMixBus,
+        sourceVolume: 1,
+        ttsBuffer: { duration: 4 } as AudioBuffer,
+        ttsPlaybackRate: 1,
+      });
+
+      expect(graph.ttsGain).not.toBeNull();
+      expect(graph.ttsGain!.gain.value).toBeGreaterThanOrEqual(1);
+
+      // Multi-source video gain map only controls source <video> nodes, never ttsGain
+      const sourceGains = new Map<string, { gain: { value: number } }>([
+        ['src_1', { gain: { value: 0.15 } }],
+        ['src_2', { gain: { value: 0 } }],
+      ]);
+
+      switchActiveSourceAudio(sourceGains, 'src_2', 0.15);
+      expect(sourceGains.get('src_1')!.gain.value).toBe(0);
+      expect(sourceGains.get('src_2')!.gain.value).toBe(0.15);
+      expect(graph.ttsGain!.gain.value).toBe(1);
+
+      // Even muting source video completely (0%) leaves TTS voiceover at 100%
+      switchActiveSourceAudio(sourceGains, 'src_1', 0);
+      expect(sourceGains.get('src_1')!.gain.value).toBe(0);
+      expect(sourceGains.get('src_2')!.gain.value).toBe(0);
+      expect(graph.ttsGain!.gain.value).toBe(1);
+    });
   });
 });

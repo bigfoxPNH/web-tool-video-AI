@@ -61,6 +61,7 @@ export interface DecodedBgmResult {
 
 export interface MasteringAudioGraphHandle {
   compressor: DynamicsCompressorNode;
+  ttsGain: GainNode | null;
   bgmGain: GainNode | null;
   schedule: GainAutomationPoint[];
   loopSegments: BgmLoopSegment[];
@@ -375,11 +376,12 @@ export function createMasteringAudioGraph(params: {
   }
 
   let ttsSource: AudioBufferSourceNode | null = null;
+  let ttsGain: GainNode | null = null;
   if (ttsBuffer) {
     ttsSource = audioContext.createBufferSource();
     ttsSource.buffer = ttsBuffer;
     ttsSource.playbackRate.value = clamp(ttsPlaybackRate, 0.5, 2);
-    const ttsGain = audioContext.createGain();
+    ttsGain = audioContext.createGain();
     ttsGain.gain.value = 1;
     ttsSource.connect(ttsGain);
     ttsGain.connect(compressor);
@@ -443,6 +445,7 @@ export function createMasteringAudioGraph(params: {
 
   return {
     compressor,
+    ttsGain,
     bgmGain,
     schedule,
     loopSegments,

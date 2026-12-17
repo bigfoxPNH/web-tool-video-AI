@@ -59,7 +59,13 @@ export const MULTI_SOURCE_STRATEGIES = [
 ] as const;
 export type MultiSourceStrategy = (typeof MULTI_SOURCE_STRATEGIES)[number];
 
-export const TTS_VOICES = ['alloy', 'nova', 'shimmer', 'echo', 'onyx'] as const;
+export const TTS_PROVIDER_MODES = ['local-free', 'byok-cloud'] as const;
+export type TtsProviderMode = (typeof TTS_PROVIDER_MODES)[number];
+
+export const DEFAULT_LOCAL_TTS_BASE_URL = 'http://127.0.0.1:5050/v1';
+export const DEFAULT_CLOUD_TTS_BASE_URL = 'https://api.openai.com/v1';
+
+export const TTS_VOICES = ['alloy', 'nova', 'shimmer', 'echo', 'onyx', 'fable'] as const;
 export type TtsVoice = (typeof TTS_VOICES)[number];
 
 export const EDIT_STYLE_PRESETS = [
@@ -141,6 +147,7 @@ export const LIMITS = {
   minBottomMarginPct: 4,
   maxBottomMarginPct: 28,
   maxSeed: 2 ** 31 - 1,
+  maxBaseUrlLength: 500,
   maxTtsModelLength: 80,
   minSpeechRate: 0.5,
   maxSpeechRate: 2,
@@ -211,9 +218,15 @@ export interface SourceAnalysisContract {
 /** Optional AI TTS voiceover & audio-mix configuration for a batch run. */
 export interface VoiceConfigContract {
   enabled: boolean;
+  /** TTS source mode: local free Vietnamese server or cloud BYOK API (default `'local-free'`). */
+  providerMode: TtsProviderMode;
+  /** Local OpenAI-compatible TTS server Base URL (default `'http://127.0.0.1:5050/v1'`). */
+  localBaseUrl: string;
+  /** Cloud OpenAI-compatible BYOK Base URL (default `'https://api.openai.com/v1'`). */
+  cloudBaseUrl: string;
   /** OpenAI-compatible TTS model name (default `'tts-1'`). */
   ttsModel: string;
-  /** Voice preset (`alloy`, `nova`, `shimmer`, `echo`, `onyx`). */
+  /** Voice preset (`alloy`, `nova`, `shimmer`, `echo`, `onyx`, `fable`). */
   voice: TtsVoice;
   /** Speech playback speed multiplier in `[LIMITS.minSpeechRate, LIMITS.maxSpeechRate]`. */
   speechRate: number;
@@ -518,6 +531,9 @@ export const DEFAULT_OVERLAY_STYLE: Readonly<OverlayStyle> = Object.freeze({
 
 export const DEFAULT_VOICE_CONFIG: Readonly<VoiceConfigContract> = Object.freeze({
   enabled: false,
+  providerMode: 'local-free',
+  localBaseUrl: DEFAULT_LOCAL_TTS_BASE_URL,
+  cloudBaseUrl: DEFAULT_CLOUD_TTS_BASE_URL,
   ttsModel: 'tts-1',
   voice: 'nova',
   speechRate: 1.05,

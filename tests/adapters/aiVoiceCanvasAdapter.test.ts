@@ -14,11 +14,17 @@ import {
   type AiProviderConfig,
 } from '../../src/adapters/scriptGeneratorAdapter';
 import {
+  TTS_SETTINGS_LOCAL_KEY,
   TtsAdapterError,
+  checkLocalTtsHealth,
   createSilentWavBuffer,
   ensureDecodableAudioBuffer,
   estimateSpeechDurationSec,
+  isLocalhostUrl,
+  loadTtsSettings,
   measureAudioDurationSec,
+  normalizeTtsBaseUrl,
+  saveTtsSettings,
   synthesizeSpeechWithTtsAdapter,
   wrapRawPcmAsWav,
 } from '../../src/adapters/ttsAdapter';
@@ -36,6 +42,7 @@ import {
   createFixtureManifest,
 } from '../../src/domain/fixtures';
 import { parseSessionDraft, validateBatchManifest } from '../../src/domain/validators';
+import { batchStudioActions } from '../../src/features/video-batch/state/useBatchStudioStore';
 import { BatchQueueEngine } from '../../src/services/batchQueueEngine';
 
 function createFakeStorage(): Storage {
@@ -419,7 +426,7 @@ describe('TASK-009: ttsAdapter & AiVoiceCanvasAdapter', () => {
         fetchImpl: authFetch,
       });
 
-      const manifest = makeValidatedManifest();
+      const manifest = makeValidatedManifest({ providerMode: 'byok-cloud' });
       const controller = new AbortController();
 
       await expect(
@@ -623,6 +630,256 @@ describe('TASK-009: ttsAdapter & AiVoiceCanvasAdapter', () => {
       const failedJob = strictEngine.getSnapshot().jobs[0]!;
       expect(failedJob.errorMessage).toContain('HTTP 404');
       expect(failedJob.errorMessage).toContain('Model tts-1 unavailable');
+    });
+  });
+
+  describe('TASK-018: Seamless Local Vietnamese TTS, URL Normalization & Health Check', () => {
+    it('1) succeeds in local-free mode at http://127.0.0.1:5050/v1 even when sessionStorage is completely empty', async () => {
+      const emptySession = createFakeStorage();
+      const mp3Bytes = new Uint8Array([0x49, 0x44, 0x33, 0x03, 0x00, 0x00, 0x00, 0x00]);
+      const fetchMock = vi.fn<typeof fetch>(
+        async () =>
+          new Response(mp3Bytes, {
+            status: 200,
+            headers: { 'Content-Type': 'audio/mpeg' },
+          }),
+      );
+
+      const result = await synthesizeSpeechWithTtsAdapter({
+        input: 'Xin chào từ server giọng đọc tiếng Việt cục bộ!',
+        providerMode: 'local-free',
+        localBaseUrl: 'http://127.0.0.1:5050/v1',
+        voice: 'fable',
+        speed: 1.0,
+        storageOverride: emptySession,
+        fetchImpl: fetchMock,
+        fallbackMode: 'never',
+      });
+
+      expect(fetchMock).toHaveBeenCalledTimes(1);
+      const [url, init] = fetchMock.mock.calls[0]!;
+      expect(url).toBe('http://127.0.0.1:5050/v1/audio/speech');
+      expect((init?.headers as Record<string, string>).Authorization).toBe('Bearer local-free');
+      expect(JSON.parse(String(init?.body))).toMatchObject({
+        voice: 'fable',
+        speed: 1.0,
+        response_format: 'mp3',
+      });
+      expect(result.isFallback).toBe(false);
+      expect(result.voice).toBe('fable');
+    });
+
+    it('2) detects localhost/127.0.0.1/[::1], auto-normalizes http://127.0.0.1:5050 -> /v1/audio/speech, and returns actionable Vietnamese network error', async () => {
+      expect(isLocalhostUrl('http://localhost:5050/v1')).toBe(true);
+      expect(isLocalhostUrl('http://127.0.0.1:5050')).toBe(true);
+      expect(isLocalhostUrl('http://[::1]:5050/v1')).toBe(true);
+      expect(isLocalhostUrl('https://api.openai.com/v1')).toBe(false);
+
+      expect(normalizeTtsBaseUrl('http://127.0.0.1:5050')).toBe('http://127.0.0.1:5050/v1');
+      expect(normalizeTtsBaseUrl('http://127.0.0.1:5050///')).toBe('http://127.0.0.1:5050/v1');
+      expect(normalizeTtsBaseUrl('http://127.0.0.1:5050/v1/')).toBe('http://127.0.0.1:5050/v1');
+      expect(normalizeTtsBaseUrl('https://api.openai.com/v1/')).toBe('https://api.openai.com/v1');
+
+      const mp3Bytes = new Uint8Array([0x49, 0x44, 0x33, 0x03, 0x00, 0x00, 0x00, 0x00]);
+      const fetchMock = vi.fn<typeof fetch>(
+        async () =>
+          new Response(mp3Bytes, { status: 200, headers: { 'Content-Type': 'audio/mpeg' } }),
+      );
+
+      await synthesizeSpeechWithTtsAdapter({
+        input: 'Kiểm tra tự động thêm /v1.',
+        providerMode: 'local-free',
+        localBaseUrl: 'http://127.0.0.1:5050',
+        voice: 'nova',
+        storageOverride: createFakeStorage(),
+        fetchImpl: fetchMock,
+        fallbackMode: 'never',
+      });
+      expect(fetchMock.mock.calls[0]?.[0]).toBe('http://127.0.0.1:5050/v1/audio/speech');
+
+      // Failed to fetch -> clear Vietnamese uvicorn hint
+      const offlineFetch = vi.fn<typeof fetch>(async () => {
+        throw new TypeError('Failed to fetch');
+      });
+      await expect(
+        synthesizeSpeechWithTtsAdapter({
+          input: 'Kiểm tra server tắt.',
+          providerMode: 'local-free',
+          localBaseUrl: 'http://127.0.0.1:5050',
+          storageOverride: createFakeStorage(),
+          fetchImpl: offlineFetch,
+          fallbackMode: 'never',
+        }),
+      ).rejects.toSatisfy(
+        (err: unknown) =>
+          err instanceof TtsAdapterError &&
+          err.code === 'network' &&
+          err.message.includes(
+            'Không kết nối được server giọng đọc cục bộ tại http://127.0.0.1:5050',
+          ) &&
+          err.message.includes('uvicorn'),
+      );
+    });
+
+    it('3) blocks byok-cloud requests with clear Vietnamese error before calling fetch when API key is empty', async () => {
+      const emptySession = createFakeStorage();
+      const shouldNotFetch = vi.fn<typeof fetch>();
+
+      await expect(
+        synthesizeSpeechWithTtsAdapter({
+          input: 'Kiểm tra Cloud BYOK thiếu key.',
+          providerMode: 'byok-cloud',
+          cloudBaseUrl: 'https://api.openai.com/v1',
+          storageOverride: emptySession,
+          fetchImpl: shouldNotFetch,
+          fallbackMode: 'never',
+        }),
+      ).rejects.toSatisfy(
+        (err: unknown) =>
+          err instanceof TtsAdapterError &&
+          err.code === 'invalid-config' &&
+          err.retryable === false &&
+          err.message.includes('API Key'),
+      );
+      expect(shouldNotFetch).not.toHaveBeenCalled();
+    });
+
+    it('4) checkLocalTtsHealth returns ok: true with voices on 200 and ok: false when offline or timed out', async () => {
+      const okFetch = vi.fn<typeof fetch>(
+        async () =>
+          new Response(
+            JSON.stringify({
+              status: 'ok',
+              voices: ['nova', 'shimmer', 'alloy', 'onyx', 'echo', 'fable'],
+            }),
+            { status: 200, headers: { 'Content-Type': 'application/json' } },
+          ),
+      );
+      const healthy = await checkLocalTtsHealth('http://127.0.0.1:5050/v1', {
+        fetchImpl: okFetch,
+      });
+      expect(okFetch).toHaveBeenCalledWith(
+        'http://127.0.0.1:5050/',
+        expect.objectContaining({ method: 'GET' }),
+      );
+      expect(healthy.ok).toBe(true);
+      expect(healthy.voices).toEqual(['nova', 'shimmer', 'alloy', 'onyx', 'echo', 'fable']);
+
+      const offlineFetch = vi.fn<typeof fetch>(async () => {
+        throw new TypeError('Failed to fetch');
+      });
+      const offline = await checkLocalTtsHealth('http://127.0.0.1:5050/v1', {
+        fetchImpl: offlineFetch,
+      });
+      expect(offline.ok).toBe(false);
+      expect(offline.voices).toEqual([]);
+      expect(offline.error).toContain('http://127.0.0.1:5050');
+
+      const slowFetch = vi.fn<typeof fetch>(
+        (_url, init) =>
+          new Promise<Response>((_, reject) => {
+            init?.signal?.addEventListener(
+              'abort',
+              () => reject(new DOMException('Aborted', 'AbortError')),
+              { once: true },
+            );
+          }),
+      );
+      const timedOut = await checkLocalTtsHealth('http://127.0.0.1:5050/v1', {
+        fetchImpl: slowFetch,
+        timeoutMs: 30,
+      });
+      expect(timedOut.ok).toBe(false);
+      expect(timedOut.error).toContain('Quá thời gian chờ');
+    });
+
+    it('5) shares local-free config cleanly across previewTtsVoice(), BatchQueueEngine, and localStorage persistence without storing apiKey', async () => {
+      // Verify localStorage persistence stores non-secret TTS settings only (never apiKey)
+      const fakeLocal = createFakeStorage();
+      saveTtsSettings(
+        {
+          providerMode: 'local-free',
+          localBaseUrl: 'http://127.0.0.1:5050',
+          cloudBaseUrl: 'https://api.openai.com/v1',
+          voice: 'fable',
+          speechRate: 1.15,
+          fallbackToNoVoiceOnError: true,
+        },
+        fakeLocal,
+      );
+      const rawStored = fakeLocal.getItem(TTS_SETTINGS_LOCAL_KEY) ?? '';
+      expect(rawStored).not.toContain('apiKey');
+      expect(loadTtsSettings(fakeLocal)).toMatchObject({
+        providerMode: 'local-free',
+        localBaseUrl: 'http://127.0.0.1:5050',
+        voice: 'fable',
+        speechRate: 1.15,
+        fallbackToNoVoiceOnError: true,
+      });
+
+      // Configure store to local-free + cleared BYOK key, then test previewTtsVoice() (3s)
+      batchStudioActions.clearAiKey();
+      batchStudioActions.updateVoiceConfig({
+        enabled: true,
+        providerMode: 'local-free',
+        localBaseUrl: 'http://127.0.0.1:5050',
+        voice: 'onyx',
+        speechRate: 1.1,
+      });
+
+      const mp3Bytes = new Uint8Array([0x49, 0x44, 0x33, 0x03, 0x00, 0x00, 0x00, 0x00]);
+      const sharedFetch = vi.fn<typeof fetch>(
+        async () =>
+          new Response(mp3Bytes, {
+            status: 200,
+            headers: { 'Content-Type': 'audio/mpeg' },
+          }),
+      );
+      const emptySession = createFakeStorage();
+
+      const previewRes = await batchStudioActions.previewTtsVoice({
+        fetchImpl: sharedFetch,
+        storageOverride: emptySession,
+      });
+      expect(previewRes.ok).toBe(true);
+      expect(sharedFetch).toHaveBeenCalledTimes(1);
+      expect(sharedFetch.mock.calls[0]?.[0]).toBe('http://127.0.0.1:5050/v1/audio/speech');
+      expect(
+        (sharedFetch.mock.calls[0]?.[1]?.headers as Record<string, string>).Authorization,
+      ).toBe('Bearer local-free');
+      expect(JSON.parse(String(sharedFetch.mock.calls[0]?.[1]?.body))).toMatchObject({
+        voice: 'onyx',
+        speed: 1.1,
+      });
+
+      // Same voiceConfig flows through BatchQueueEngine + AiVoiceCanvasAdapter with zero BYOK error
+      const manifest = makeValidatedManifest({
+        providerMode: 'local-free',
+        localBaseUrl: 'http://127.0.0.1:5050',
+        voice: 'onyx',
+        speechRate: 1.1,
+      });
+      const adapter = new AiVoiceCanvasAdapter({
+        storageOverride: emptySession,
+        fetchImpl: sharedFetch,
+        ttsFallbackMode: 'never',
+      });
+      const engine = new BatchQueueEngine(adapter, { maxAttempts: 1 });
+      engine.load(
+        manifest,
+        new Blob([new Uint8Array([0x00, 0x00, 0x00, 0x18, 0x66, 0x74, 0x79, 0x70])], {
+          type: 'video/mp4',
+        }),
+      );
+      const summary = await engine.run();
+      expect(summary.status).toBe('completed');
+      expect(summary.completed).toBe(3);
+      expect(summary.failed).toBe(0);
+      // 1 preview call + 3 batch jobs all hit the exact same normalized local endpoint
+      expect(sharedFetch).toHaveBeenCalledTimes(4);
+      for (const call of sharedFetch.mock.calls) {
+        expect(call[0]).toBe('http://127.0.0.1:5050/v1/audio/speech');
+      }
     });
   });
 });

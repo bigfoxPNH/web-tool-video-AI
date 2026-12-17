@@ -101,6 +101,9 @@ export class WebCodecsTurboAdapter implements VideoRenderAdapter {
       fallbackMode: options.fallbackMode ?? 'auto',
       mediaTimeoutMs: options.mediaTimeoutMs,
       videoBitsPerSecond: this.videoBitsPerSecond,
+      ttsFallbackMode: options.ttsFallbackMode,
+      fetchImpl: options.fetchImpl,
+      storageOverride: options.storageOverride,
     });
   }
 
