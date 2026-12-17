@@ -11,6 +11,7 @@ Tài liệu này mô tả chính xác 4 hợp đồng dữ liệu cốt lõi và
 | Tham số                         | Giá trị                            | Ý nghĩa                                                   |
 | ------------------------------- | ---------------------------------- | --------------------------------------------------------- |
 | `videoCount`                    | `1` – `50` (số nguyên)             | Số video đầu ra trong 01 batch                            |
+| `sourceAssets.length`           | `1` – `20` file `.mp4`             | Số video suộc gốc tối đa trong kho đa nguồn (TASK-017)    |
 | `clipDurationSec`               | `3` – `180` giây                   | Giá trị mặc định/migration cho thời lượng riêng           |
 | `targetDurationSec`             | `3` – `180` giây                   | Thời lượng riêng của từng video                           |
 | `source.durationSec`            | `3` – `7200` giây (tối đa 2 giờ)   | Thời lượng video suộc gốc                                 |
@@ -80,21 +81,22 @@ Hàm kiểm định: `validateSourceAnalysisContract(input, path?)`.
 
 ### 2.2. `BatchConfigContract` — Cấu hình lô sản xuất
 
-| Trường                | Kiểu                  | Ràng buộc bắt buộc                                                                                                          |
-| --------------------- | --------------------- | --------------------------------------------------------------------------------------------------------------------------- |
-| `videoCount`          | `number`              | Số nguyên trong `[1, 50]`                                                                                                   |
-| `clipDurationSec`     | `number`              | Số hữu hạn trong `[3, 180]`; mặc định cho slot cũ, không giới hạn bởi thời lượng nguồn                                      |
-| `outputFormat`        | `OutputFormat`        | `'webm' \| 'mp4'`                                                                                                           |
-| `aspectRatio`         | `AspectRatio`         | `'9:16' \| '16:9' \| '1:1'`                                                                                                 |
-| `fps`                 | `FrameRate`           | `24 \| 30`                                                                                                                  |
-| `segmentStrategy`     | `SegmentStrategy`     | `'sequential' \| 'evenly-spaced' \| 'random-seeded'`                                                                        |
-| `seed`                | `number`              | Số nguyên trong `[0, 2147483647]`                                                                                           |
-| `showSafeZoneOverlay` | `boolean`             | Bật/tắt lưới Safe-Zone 9:16 trên màn hình xem trước (15% trên, 25% dưới, 15% phải)                                          |
-| `colorGradePreset?`   | `ColorGradePreset`    | Tuỳ chọn (mặc định `'auto-rotate'`): `'clean-bright' \| 'warm-luxury' \| 'viral-contrast' \| 'film-matte' \| 'auto-rotate'` |
-| `enableSpeedRamp?`    | `boolean`             | Tuỳ chọn (mặc định `true`): bật/tắt tự động chỉnh tốc độ theo `roleTag` của cảnh                                            |
-| `voiceConfig?`        | `VoiceConfigContract` | Tuỳ chọn (tương thích ngược với bản nháp cũ chưa có trường này): cấu hình giọng đọc AI TTS & trộn âm thanh                  |
-| `bgmConfig?`          | `BgmConfigContract`   | Tuỳ chọn (tương thích ngược): cấu hình nhạc nền `.mp3`/`.wav` & Auto-Ducking Audio Mastering (TASK-014)                     |
-| `brandKit?`           | `BrandKitContract`    | Tuỳ chọn (tương thích ngược): cấu hình Logo Watermark (PNG/WebP trong IndexedDB) & CTA End-Card cuối video (TASK-015)       |
+| Trường                 | Kiểu                  | Ràng buộc bắt buộc                                                                                                          |
+| ---------------------- | --------------------- | --------------------------------------------------------------------------------------------------------------------------- |
+| `videoCount`           | `number`              | Số nguyên trong `[1, 50]`                                                                                                   |
+| `clipDurationSec`      | `number`              | Số hữu hạn trong `[3, 180]`; mặc định cho slot cũ, không giới hạn bởi thời lượng nguồn                                      |
+| `outputFormat`         | `OutputFormat`        | `'webm' \| 'mp4'`                                                                                                           |
+| `aspectRatio`          | `AspectRatio`         | `'9:16' \| '16:9' \| '1:1'`                                                                                                 |
+| `fps`                  | `FrameRate`           | `24 \| 30`                                                                                                                  |
+| `segmentStrategy`      | `SegmentStrategy`     | `'sequential' \| 'evenly-spaced' \| 'random-seeded'`                                                                        |
+| `seed`                 | `number`              | Số nguyên trong `[0, 2147483647]`                                                                                           |
+| `showSafeZoneOverlay`  | `boolean`             | Bật/tắt lưới Safe-Zone 9:16 trên màn hình xem trước (15% trên, 25% dưới, 15% phải)                                          |
+| `colorGradePreset?`    | `ColorGradePreset`    | Tuỳ chọn (mặc định `'auto-rotate'`): `'clean-bright' \| 'warm-luxury' \| 'viral-contrast' \| 'film-matte' \| 'auto-rotate'` |
+| `enableSpeedRamp?`     | `boolean`             | Tuỳ chọn (mặc định `true`): bật/tắt tự động chỉnh tốc độ theo `roleTag` của cảnh                                            |
+| `voiceConfig?`         | `VoiceConfigContract` | Tuỳ chọn (tương thích ngược với bản nháp cũ chưa có trường này): cấu hình giọng đọc AI TTS & trộn âm thanh                  |
+| `bgmConfig?`           | `BgmConfigContract`   | Tuỳ chọn (tương thích ngược): cấu hình nhạc nền `.mp3`/`.wav` & Auto-Ducking Audio Mastering (TASK-014)                     |
+| `brandKit?`            | `BrandKitContract`    | Tuỳ chọn (tương thích ngược): cấu hình Logo Watermark (PNG/WebP trong IndexedDB) & CTA End-Card cuối video (TASK-015)       |
+| `multiSourceStrategy?` | `MultiSourceStrategy` | Tuỳ chọn (mặc định `'cross-mix-all'`): `'cross-mix-all' \| 'balanced-rotation' \| 'per-video-focus'` (TASK-017)             |
 
 **Chi tiết `VoiceConfigContract` (tuỳ chọn trong `BatchConfigContract`)**:
 
@@ -204,10 +206,12 @@ Hàm kiểm định: `validateRenderJobContract(input, source?, path?)`.
 - `contractVersion`: `'2.0.0'`
 - `id`: mã định danh batch
 - `createdAt`: ISO-8601
-- `source`: `SourceAssetContract`
+- `source`: `SourceAssetContract` (suộc đại diện tương thích ngược)
+- `sourceAssets?`: `SourceAssetContract[]` (kho tối đa 20 file `.mp4`, kiểm định qua `validateSourceAssetList()`)
+- `sourceAnalyses?`: `Record<string, SourceAnalysisContract>` (kết quả phân tích từng suộc gắn `sourceAssetId`)
 - `config`: `BatchConfigContract`
 - `scripts`: `VideoScriptItem[]`
-- `editPlans`: `VideoEditPlanContract[]` do store lập cho batch mới
+- `editPlans`: `VideoEditPlanContract[]` (mỗi `SceneShotContract` mang `sourceAssetId` xác định file `.mp4` nguồn)
 
 Khi đi qua `validateBatchManifest(input)`:
 

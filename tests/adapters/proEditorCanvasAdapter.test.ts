@@ -11,6 +11,8 @@ import {
   drawPlannedCaption,
   drawTransition,
   drawWatermarkLogo,
+  resolveUniqueShotSourceIds,
+  switchActiveSourceAudio,
 } from '../../src/adapters/proEditorCanvasAdapter';
 import {
   WEBCODECS_TURBO_ADAPTER_LABEL,
@@ -436,5 +438,93 @@ describe('ProEditorCanvasAdapter', () => {
     await expect(turbo.render({ ...req, signal: aborted.signal })).rejects.toMatchObject({
       name: 'RenderAbortedError',
     });
+  });
+
+  it('renders multi-source MP4 plans, gates active audio without overlap, and validates multi-source blobs (TASK-017)', async () => {
+    const adapter = new ProEditorCanvasAdapter({ fallbackMode: 'always' });
+    const baseManifest = createFixtureManifest();
+    const sourceAssets = [
+      { ...baseManifest.source, id: 'src_1', fileName: 'clip-1.mp4', durationSec: 18 },
+      { ...baseManifest.source, id: 'src_2', fileName: 'clip-2.mp4', durationSec: 22 },
+      { ...baseManifest.source, id: 'src_3', fileName: 'clip-3.mp4', durationSec: 20 },
+    ];
+    const scripts = baseManifest.scripts.map((slot) => ({ ...slot, targetDurationSec: 12 }));
+    const editPlans = buildUniqueEditPlans({
+      sourceDurationSec: 18,
+      scripts,
+      seed: 2026,
+      sourceAssets,
+      multiSourceStrategy: 'cross-mix-all',
+    });
+
+    const validated = validateBatchManifest({
+      ...baseManifest,
+      source: sourceAssets[0]!,
+      sourceAssets,
+      scripts,
+      editPlans,
+    });
+    expect(validated.ok).toBe(true);
+    if (!validated.ok) return;
+
+    const plan0 = validated.value.editPlans![0]!;
+    const uniqueIds = resolveUniqueShotSourceIds(plan0, sourceAssets[0]!.id);
+    expect(uniqueIds.length).toBeGreaterThanOrEqual(2);
+
+    // Verify multi-source audio isolation: only the active shot's source has non-zero gain.
+    const gainMap = new Map<string, { gain: { value: number } }>([
+      ['src_1', { gain: { value: 0.8 } }],
+      ['src_2', { gain: { value: 0.8 } }],
+      ['src_3', { gain: { value: 0.8 } }],
+    ]);
+    switchActiveSourceAudio(gainMap, 'src_2', 0.65);
+    expect(gainMap.get('src_1')!.gain.value).toBe(0);
+    expect(gainMap.get('src_2')!.gain.value).toBe(0.65);
+    expect(gainMap.get('src_3')!.gain.value).toBe(0);
+
+    // Render multi-source plan via both ProEditorCanvasAdapter and WebCodecsTurboAdapter.
+    const sourceBlobsById = {
+      src_1: new Blob(['mp4-1'], { type: 'video/mp4' }),
+      src_2: new Blob(['mp4-2'], { type: 'video/mp4' }),
+      src_3: new Blob(['mp4-3'], { type: 'video/mp4' }),
+    };
+    const renderResult = await adapter.render({
+      jobId: 'job-multi-src',
+      manifest: validated.value,
+      slot: validated.value.scripts[0]!,
+      segment: { startSec: 0, endSec: 6 },
+      editPlan: plan0,
+      source: sourceBlobsById.src_1,
+      sourceBlobsById,
+      signal: new AbortController().signal,
+      onProgress: () => {},
+    });
+
+    expect(renderResult.durationSec).toBe(12);
+    const descriptorText = await renderResult.blob.text();
+    const payload = JSON.parse(descriptorText.slice(descriptorText.indexOf('{'))) as {
+      usedSourceAssetIds: string[];
+      multiSourceCount: number;
+    };
+    expect(payload.multiSourceCount).toBeGreaterThanOrEqual(2);
+    expect(payload.usedSourceAssetIds).toEqual(uniqueIds);
+
+    // Rejects any non-MP4 Blob inside sourceBlobsById.
+    await expect(
+      adapter.render({
+        jobId: 'job-bad-multi',
+        manifest: validated.value,
+        slot: validated.value.scripts[0]!,
+        segment: { startSec: 0, endSec: 6 },
+        editPlan: plan0,
+        source: sourceBlobsById.src_1,
+        sourceBlobsById: {
+          ...sourceBlobsById,
+          src_2: new Blob(['not-mp4'], { type: 'video/webm' }),
+        },
+        signal: new AbortController().signal,
+        onProgress: () => {},
+      }),
+    ).rejects.toThrow('video/mp4');
   });
 });

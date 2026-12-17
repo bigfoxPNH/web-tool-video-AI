@@ -31,6 +31,7 @@ import {
   validateRenderJobContract,
   validateSourceAnalysisContract,
   validateSourceAssetContract,
+  validateSourceAssetList,
   validateVideoScriptItem,
   validateVideoScriptList,
 } from '../../src/domain/validators';
@@ -61,6 +62,46 @@ describe('DATA-CONTRACT validators', () => {
         expect(paths).toContain('source.durationSec');
         expect(paths).toContain('source.width');
         expect(paths).toContain('source.sizeBytes');
+      }
+    });
+
+    it('validates multi-source MP4 pools and reports non-MP4 filenames (.mov/.webm/.avi) clearly (TASK-017)', () => {
+      const validPool = validateSourceAssetList([
+        FIXTURE_SOURCE_ASSET,
+        { ...FIXTURE_SOURCE_ASSET, id: 'src_2', fileName: 'unbox.mp4', durationSec: 22 },
+      ]);
+      expect(validPool.ok).toBe(true);
+      if (validPool.ok) {
+        expect(validPool.value).toHaveLength(2);
+      }
+
+      const mixedInvalid = validateSourceAssetList([
+        FIXTURE_SOURCE_ASSET,
+        {
+          ...FIXTURE_SOURCE_ASSET,
+          id: 'src_mov',
+          fileName: 'clip-a.mov',
+          mimeType: 'video/quicktime',
+        },
+        {
+          ...FIXTURE_SOURCE_ASSET,
+          id: 'src_webm',
+          fileName: 'clip-b.webm',
+          mimeType: 'video/webm',
+        },
+        {
+          ...FIXTURE_SOURCE_ASSET,
+          id: 'src_avi',
+          fileName: 'clip-c.avi',
+          mimeType: 'video/x-msvideo',
+        },
+      ]);
+      expect(mixedInvalid.ok).toBe(false);
+      if (!mixedInvalid.ok) {
+        const joined = mixedInvalid.issues.map((i) => i.message).join(' ');
+        expect(joined).toContain('clip-a.mov');
+        expect(joined).toContain('clip-b.webm');
+        expect(joined).toContain('clip-c.avi');
       }
     });
   });

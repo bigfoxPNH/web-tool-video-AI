@@ -52,6 +52,13 @@ export type AnalyzedSceneRoleTag = (typeof ANALYZED_SCENE_ROLE_TAGS)[number];
 export const LOGO_POSITIONS = ['top-left', 'top-right', 'bottom-left', 'bottom-right'] as const;
 export type LogoPosition = (typeof LOGO_POSITIONS)[number];
 
+export const MULTI_SOURCE_STRATEGIES = [
+  'cross-mix-all',
+  'balanced-rotation',
+  'per-video-focus',
+] as const;
+export type MultiSourceStrategy = (typeof MULTI_SOURCE_STRATEGIES)[number];
+
 export const TTS_VOICES = ['alloy', 'nova', 'shimmer', 'echo', 'onyx'] as const;
 export type TtsVoice = (typeof TTS_VOICES)[number];
 
@@ -112,6 +119,7 @@ export type QueueStatus = (typeof QUEUE_STATUSES)[number];
 export const LIMITS = {
   minVideoCount: 1,
   maxVideoCount: 50,
+  maxSourceAssets: 20,
   minClipDurationSec: 3,
   maxClipDurationSec: 180,
   maxSourceDurationSec: 2 * 60 * 60,
@@ -161,9 +169,11 @@ export interface SourceAssetContract {
   lastModified: number;
 }
 
-/** One detected scene inside the source MP4 with visual/audio quality scores. */
+/** One detected scene inside a source MP4 with visual/audio quality scores. */
 export interface AnalyzedSceneContract {
   sceneId: string;
+  /** Identifies which `.mp4` source asset in a multi-source pool owns this scene (TASK-017). */
+  sourceAssetId?: string;
   startSec: number;
   endSec: number;
   durationSec: number;
@@ -269,6 +279,8 @@ export interface BatchConfigContract {
   bgmConfig?: BgmConfigContract;
   /** Optional brand watermark logo & CTA end-card configuration (TASK-015). */
   brandKit?: BrandKitContract;
+  /** Multi-source montage strategy when pooling multiple `.mp4` files (TASK-017, default `'cross-mix-all'`). */
+  multiSourceStrategy?: MultiSourceStrategy;
 }
 
 // ─── 3. VideoScriptItem ───────────────────────────────────────────────────────
@@ -313,6 +325,8 @@ export interface VideoScriptItem {
 }
 
 export interface SceneShotContract {
+  /** Identifies which `.mp4` source asset supplies this shot in a multi-source montage (TASK-017). */
+  sourceAssetId?: string;
   sourceStartSec: number;
   sourceEndSec: number;
   /** Output duration; may differ from source span when a source segment is gently retimed. */
@@ -392,6 +406,10 @@ export interface BatchManifestContract {
   id: string;
   createdAt: string;
   source: SourceAssetContract;
+  /** Full pool of `.mp4` source assets for multi-source smart montage (TASK-017, up to 20). */
+  sourceAssets?: SourceAssetContract[];
+  /** Per-source deep analysis records keyed by `SourceAssetContract.id` (TASK-017). */
+  sourceAnalyses?: Record<string, SourceAnalysisContract>;
   config: BatchConfigContract;
   scripts: VideoScriptItem[];
   /** Generated independently for each script before the manifest enters the queue. */
@@ -447,6 +465,8 @@ export interface SessionDraft {
   contractVersion: ContractVersion;
   savedAt: string;
   sourceAsset: SourceAssetContract | null;
+  /** Optional multi-source MP4 pool metadata restored on reload (TASK-017). */
+  sourceAssets?: SourceAssetContract[];
   config: BatchConfigContract;
   scripts: VideoScriptItem[];
 }
@@ -536,6 +556,7 @@ export const DEFAULT_BATCH_CONFIG: Readonly<BatchConfigContract> = Object.freeze
   voiceConfig: DEFAULT_VOICE_CONFIG,
   bgmConfig: DEFAULT_BGM_CONFIG,
   brandKit: DEFAULT_BRAND_KIT,
+  multiSourceStrategy: 'cross-mix-all',
 });
 
 export function createEmptyVideoScriptItem(slotIndex: number): VideoScriptItem {

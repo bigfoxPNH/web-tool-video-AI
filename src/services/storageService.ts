@@ -21,6 +21,8 @@ const STORE_OUTPUTS = 'outputs';
 const SESSION_BGM_KEY = '__session_bgm__';
 const SESSION_LOGO_KEY = '__session_brand_logo__';
 const SESSION_BGM_HISTORY_ID = '__session_assets__';
+const SOURCE_BLOB_KEY_PREFIX = '__source_pool__:';
+const SOURCE_BLOB_HISTORY_ID = '__source_pool__';
 
 interface StoredOutputRecord {
   jobId: string;
@@ -49,6 +51,10 @@ export interface StorageService {
   saveLogoBlob(blob: Blob, fileName: string): Promise<void>;
   getLogoBlob(): Promise<{ blob: Blob; fileName: string } | null>;
   clearLogoBlob(): Promise<void>;
+  saveSourceBlobById(sourceAssetId: string, blob: Blob, fileName: string): Promise<void>;
+  getSourceBlobById(sourceAssetId: string): Promise<Blob | null>;
+  deleteSourceBlobById(sourceAssetId: string): Promise<void>;
+  clearAllSourceBlobs(): Promise<void>;
   estimate(): Promise<StorageEstimate | null>;
 }
 
@@ -269,8 +275,12 @@ export function createStorageService(deps: StorageDeps = {}): StorageService {
     async clearHistory() {
       if (local) local.removeItem(HISTORY_STORAGE_KEY);
       memoryHistoryJson = null;
+      const isProtectedKey = (key: string) =>
+        key === SESSION_BGM_KEY ||
+        key === SESSION_LOGO_KEY ||
+        key.startsWith(SOURCE_BLOB_KEY_PREFIX);
       for (const [key] of memoryOutputs) {
-        if (key !== SESSION_BGM_KEY && key !== SESSION_LOGO_KEY) memoryOutputs.delete(key);
+        if (!isProtectedKey(key)) memoryOutputs.delete(key);
       }
 
       const conn = getOutputsDb();
@@ -278,15 +288,18 @@ export function createStorageService(deps: StorageDeps = {}): StorageService {
       try {
         const db = await conn;
         const readStore = db.transaction(STORE_OUTPUTS).objectStore(STORE_OUTPUTS);
-        const bgmRecord = (await awaitRequest(readStore.get(SESSION_BGM_KEY))) as
-          StoredOutputRecord | undefined;
-        const logoRecord = (await awaitRequest(readStore.get(SESSION_LOGO_KEY))) as
-          StoredOutputRecord | undefined;
+        const allKeys = (await awaitRequest(readStore.getAllKeys())) as string[];
+        const preserved: StoredOutputRecord[] = [];
+        for (const key of allKeys) {
+          if (typeof key === 'string' && isProtectedKey(key)) {
+            const rec = (await awaitRequest(readStore.get(key))) as StoredOutputRecord | undefined;
+            if (rec) preserved.push(rec);
+          }
+        }
         const tx = db.transaction(STORE_OUTPUTS, 'readwrite');
         const store = tx.objectStore(STORE_OUTPUTS);
         store.clear();
-        if (bgmRecord) store.put(bgmRecord);
-        if (logoRecord) store.put(logoRecord);
+        for (const rec of preserved) store.put(rec);
         await awaitTransaction(tx);
       } catch {
         /* ignore cleanup failure */
@@ -385,6 +398,77 @@ export function createStorageService(deps: StorageDeps = {}): StorageService {
       try {
         const tx = (await conn).transaction(STORE_OUTPUTS, 'readwrite');
         tx.objectStore(STORE_OUTPUTS).delete(SESSION_LOGO_KEY);
+        await awaitTransaction(tx);
+      } catch {
+        /* ignore cleanup failure */
+      }
+    },
+
+    async saveSourceBlobById(sourceAssetId, blob, fileName) {
+      const key = `${SOURCE_BLOB_KEY_PREFIX}${sourceAssetId}`;
+      const record: StoredOutputRecord = {
+        jobId: key,
+        historyId: SOURCE_BLOB_HISTORY_ID,
+        fileName,
+        blob,
+      };
+      memoryOutputs.set(key, record);
+      const conn = getOutputsDb();
+      if (!conn) return;
+      try {
+        const tx = (await conn).transaction(STORE_OUTPUTS, 'readwrite');
+        tx.objectStore(STORE_OUTPUTS).put(record);
+        await awaitTransaction(tx);
+      } catch {
+        /* fallback already stored in memoryOutputs */
+      }
+    },
+
+    async getSourceBlobById(sourceAssetId) {
+      const key = `${SOURCE_BLOB_KEY_PREFIX}${sourceAssetId}`;
+      const cached = memoryOutputs.get(key);
+      if (cached) return cached.blob;
+      const conn = getOutputsDb();
+      if (!conn) return null;
+      try {
+        const row = (await awaitRequest(
+          (await conn).transaction(STORE_OUTPUTS).objectStore(STORE_OUTPUTS).get(key),
+        )) as StoredOutputRecord | undefined;
+        if (!row) return null;
+        memoryOutputs.set(key, row);
+        return row.blob;
+      } catch {
+        return null;
+      }
+    },
+
+    async deleteSourceBlobById(sourceAssetId) {
+      const key = `${SOURCE_BLOB_KEY_PREFIX}${sourceAssetId}`;
+      memoryOutputs.delete(key);
+      const conn = getOutputsDb();
+      if (!conn) return;
+      try {
+        const tx = (await conn).transaction(STORE_OUTPUTS, 'readwrite');
+        tx.objectStore(STORE_OUTPUTS).delete(key);
+        await awaitTransaction(tx);
+      } catch {
+        /* ignore cleanup failure */
+      }
+    },
+
+    async clearAllSourceBlobs() {
+      for (const [key] of memoryOutputs) {
+        if (key.startsWith(SOURCE_BLOB_KEY_PREFIX)) memoryOutputs.delete(key);
+      }
+      const conn = getOutputsDb();
+      if (!conn) return;
+      try {
+        const tx = (await conn).transaction(STORE_OUTPUTS, 'readwrite');
+        const store = tx.objectStore(STORE_OUTPUTS);
+        const keys = await awaitRequest(
+          store.index('historyId').getAllKeys(IDBKeyRange.only(SOURCE_BLOB_HISTORY_ID)),
+        );
+        keys.forEach((key) => store.delete(key));
         await awaitTransaction(tx);
       } catch {
         /* ignore cleanup failure */

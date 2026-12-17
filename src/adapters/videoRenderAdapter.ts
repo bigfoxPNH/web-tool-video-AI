@@ -24,14 +24,18 @@ export interface RenderRequest {
   slot: Readonly<VideoScriptItem>;
   segment: Readonly<TimeSegment>;
   editPlan?: Readonly<VideoEditPlanContract>;
-  /** Raw source video bytes (`File` or `Blob`) — stays local in Phase 1. */
+  /** Raw source video bytes (`File` or `Blob`) — stays local in Phase 1 (fallback when single-source). */
   source: Blob;
+  /** Multi-source MP4 Blobs keyed by `SourceAssetContract.id` for cross-video montage (TASK-017). */
+  sourceBlobsById?: Readonly<Record<string, Blob>>;
   /** Optional local `.mp3`/`.wav` background music Blob shared across the batch (TASK-014). */
   bgmSource?: Blob | null;
   /** Optional local `.png`/`.webp` brand watermark logo Blob (TASK-015). */
   logoSource?: Blob | null;
   /** Optional source analysis result used for audio auto-ducking windows (TASK-014). */
   sourceAnalysis?: SourceAnalysisContract | null;
+  /** Optional multi-source analysis map keyed by `SourceAssetContract.id` (TASK-017). */
+  sourceAnalyses?: Readonly<Record<string, SourceAnalysisContract>>;
   signal: AbortSignal;
   /** Progress callback with ratio in [0, 1]. */
   onProgress: (ratio: number, stageLabel?: string) => void;

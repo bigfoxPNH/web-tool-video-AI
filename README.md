@@ -1,6 +1,6 @@
-# `web-tool-video-AI` — AI Video Batch Studio (`v3.0.0`)
+# `web-tool-video-AI` — AI Video Batch Studio (`v3.1.0`)
 
-Web Tool sản xuất video ngắn hàng loạt chuyên nghiệp từ **01 video suộc gốc `.mp4`**, chạy **100% cục bộ trên trình duyệt** (Zero Backend, Local-First) theo kiến trúc **Client-Side Modular & Contract-Driven**.
+Web Tool sản xuất video ngắn hàng loạt chuyên nghiệp từ **01 hoặc nhiều video suộc gốc `.mp4` (tối đa 20 file)**, chạy **100% cục bộ trên trình duyệt** (Zero Backend, Local-First) theo kiến trúc **Client-Side Modular & Contract-Driven**.
 
 - **Live Demo (GitHub Pages)**: https://bigfoxpnh.github.io/web-tool-video-AI/
 
@@ -14,7 +14,9 @@ Workflow [.github/workflows/deploy-pages.yml](./.github/workflows/deploy-pages.y
 2. Ở mục **Build and deployment → Source**, chọn **GitHub Actions**.
 3. Push lên nhánh `main` (hoặc kích hoạt `workflow_dispatch`) — ứng dụng sẽ có mặt tại https://bigfoxpnh.github.io/web-tool-video-AI/.
 
-## Tính năng nổi bật (v3.0.0 — Hoàn tất 16/16 Task)
+## Tính năng nổi bật (v3.1.0 — Hoàn tất 17/17 Task)
+
+- **Multi-Source MP4 Pool & Cross-Video Smart Montage (`TASK-017`)**: Kéo thả cùng lúc tối đa 20 video `.mp4` (lưu cục bộ trên IndexedDB, phân tích tuần tự chống tràn RAM), hỗ trợ 3 chiến lược trộn nguồn (`Trộn chéo tất cả video`, `Xoay vòng cân bằng`, `Tập trung từng video`), tự cắt ghép xuyên suốt giữa nhiều file `.mp4` với chuyển cảnh mượt và cô lập âm thanh không chồng tiếng.
 
 - **Deep Source Video Analyzer (`TASK-011`)**: Quét offscreen `96×54` phát hiện chuyển cảnh thật, chấm điểm độ sáng/độ nét/chuyển động, tự động lọc cảnh tối/mờ (`low-quality`) và nhận diện đỉnh âm thanh cắt đúng nhịp.
 - **Smart Auto-Edit Planner (`TASK-010`, `TASK-013`, `TASK-015`)**: Tự lập tổ hợp cảnh độc bản không trùng lặp cho `N` video, hỗ trợ **Cinema Color Grading** (`Clean Bright`, `Warm Luxury`, `Viral Contrast`, `Film Matte`, `Auto-Rotate`), **Speed Ramp tự động** (`0.85x` cận cảnh, `1.2x`–`1.25x` B-roll, `1.0x` hành động), **Visual Shot Timeline** và nút **Đổi tổ hợp cảnh** 1 chạm cho từng video.

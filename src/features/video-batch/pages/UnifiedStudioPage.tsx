@@ -7,6 +7,7 @@ import {
   InboxOutlined,
   PictureOutlined,
   PlayCircleOutlined,
+  PlusOutlined,
   ReloadOutlined,
   RobotOutlined,
   StopOutlined,
@@ -45,9 +46,11 @@ import {
   DEFAULT_VOICE_CONFIG,
   LIMITS,
   LOGO_POSITIONS,
+  MULTI_SOURCE_STRATEGIES,
   type AnalyzedSceneRoleTag,
   type ColorGradePreset,
   type LogoPosition,
+  type MultiSourceStrategy,
   type RenderJobContract,
 } from '../../../domain/contracts';
 import { formatBytes, formatDuration, formatResolution } from '../../../shared/utils/formatters';
@@ -85,6 +88,22 @@ const ROLE_TAG_META: Record<AnalyzedSceneRoleTag, { label: string; color: string
   'low-quality': { label: 'Chất lượng thấp', color: '#8c8c8c' },
 };
 
+const MULTI_SOURCE_STRATEGY_LABELS: Record<MultiSourceStrategy, string> = {
+  'cross-mix-all': 'Trộn chéo tất cả video',
+  'balanced-rotation': 'Xoay vòng cân bằng',
+  'per-video-focus': 'Tập trung từng video',
+};
+
+function formatClockRange(startSec: number, endSec: number): string {
+  const fmt = (sec: number) => {
+    const s = Math.max(0, Math.round(sec));
+    const mm = String(Math.floor(s / 60)).padStart(2, '0');
+    const ss = String(s % 60).padStart(2, '0');
+    return `${mm}:${ss}`;
+  };
+  return `${fmt(startSec)}–${fmt(endSec)}`;
+}
+
 export default function UnifiedStudioPage() {
   const { message } = AntApp.useApp();
   const source = useBatchStudioStore((state) => state.source);
@@ -104,6 +123,18 @@ export default function UnifiedStudioPage() {
   const brandKit = { ...DEFAULT_BRAND_KIT, ...config.brandKit };
   const colorGradePreset = config.colorGradePreset ?? 'auto-rotate';
   const enableSpeedRamp = config.enableSpeedRamp ?? true;
+  const multiSourceStrategy: MultiSourceStrategy = config.multiSourceStrategy ?? 'cross-mix-all';
+  const totalPoolDurationSec = source.pool.reduce((sum, item) => sum + item.asset.durationSec, 0);
+  const totalPoolHighlights = source.pool.reduce(
+    (sum, item) => sum + (item.analysis?.summary.highlightScenes ?? 0),
+    0,
+  );
+  const sourceIndexById = new Map(
+    source.pool.map((item, idx) => [
+      item.asset.id,
+      { index: idx + 1, fileName: item.asset.fileName },
+    ]),
+  );
   const completedJobCount = queue.jobs.filter(
     (job) => job.status === 'completed' && job.output,
   ).length;
@@ -122,14 +153,16 @@ export default function UnifiedStudioPage() {
 
   const uploadProps: UploadProps = {
     accept: '.mp4,video/mp4',
-    multiple: false,
+    multiple: true,
     showUploadList: false,
-    disabled: running || source.status === 'inspecting',
-    beforeUpload: (file) => {
-      void batchStudioActions.loadSourceFile(file).then((result) => {
-        if (result.ok) void message.success(result.message);
-        else void message.error(result.message);
-      });
+    disabled: running || Boolean(source.batchAnalysis?.active),
+    beforeUpload: (file, fileList) => {
+      if (fileList[0]?.uid === file.uid) {
+        void batchStudioActions.addSourceFiles(fileList).then((result) => {
+          if (result.ok) void message.success(result.message);
+          else void message.warning(result.message);
+        });
+      }
       return false;
     },
   };
@@ -230,11 +263,37 @@ export default function UnifiedStudioPage() {
               <p className="ant-upload-drag-icon">
                 <UploadOutlined />
               </p>
-              <p className="ant-upload-text">Kéo thả video gốc định dạng .MP4 vào đây</p>
+              <p className="ant-upload-text">
+                Kéo thả 1 hoặc nhiều video gốc (.MP4) cùng lúc để tool tự tổng hợp &amp; cắt ghép
+              </p>
               <p className="ant-upload-hint">
-                Chỉ nhận file .mp4 (video/mp4). Video được xử lý cục bộ trên thiết bị.
+                Chỉ nhận file .mp4 (video/mp4), tối đa {LIMITS.maxSourceAssets} video/kho. Xử lý
+                100% cục bộ trên thiết bị.
               </p>
             </Upload.Dragger>
+            {source.batchAnalysis?.active && (
+              <Card
+                size="small"
+                style={{ marginTop: 12 }}
+                styles={{ body: { padding: '8px 12px' } }}
+              >
+                <Space orientation="vertical" size={4} style={{ width: '100%' }}>
+                  <Typography.Text style={{ fontSize: 12 }}>
+                    {source.batchAnalysis.label}
+                  </Typography.Text>
+                  <Progress percent={source.batchAnalysis.percent} size="small" status="active" />
+                </Space>
+              </Card>
+            )}
+            {source.rejectedFiles.length > 0 && (
+              <Alert
+                type="warning"
+                showIcon
+                title="Một số file đã bị bỏ qua khi nạp kho nguồn"
+                description={source.rejectedFiles.join(' · ')}
+                style={{ marginTop: 12 }}
+              />
+            )}
             {source.error && (
               <Alert type="error" showIcon title={source.error} style={{ marginTop: 12 }} />
             )}
@@ -340,6 +399,161 @@ export default function UnifiedStudioPage() {
             )}
           </Col>
         </Row>
+
+        {source.pool.length > 0 && (
+          <Card
+            size="small"
+            type="inner"
+            style={{ marginTop: 16 }}
+            title={
+              <Space wrap>
+                <Typography.Text strong>
+                  Kho video suộc MP4 ({source.pool.length}/{LIMITS.maxSourceAssets} file)
+                </Typography.Text>
+                <Tag color="blue">Tổng thời lượng: {formatDuration(totalPoolDurationSec)}</Tag>
+                {totalPoolHighlights > 0 && (
+                  <Tag color="green">{totalPoolHighlights} cảnh Highlight đẹp</Tag>
+                )}
+              </Space>
+            }
+            extra={
+              <Space wrap size="small">
+                <Select<MultiSourceStrategy>
+                  size="small"
+                  value={multiSourceStrategy}
+                  disabled={running}
+                  style={{ minWidth: 190 }}
+                  options={MULTI_SOURCE_STRATEGIES.map((strategy) => ({
+                    value: strategy,
+                    label: MULTI_SOURCE_STRATEGY_LABELS[strategy],
+                  }))}
+                  onChange={(strategy) =>
+                    batchStudioActions.updateConfig({ multiSourceStrategy: strategy })
+                  }
+                />
+                <Upload {...uploadProps}>
+                  <Button
+                    size="small"
+                    icon={<PlusOutlined />}
+                    disabled={
+                      running ||
+                      Boolean(source.batchAnalysis?.active) ||
+                      source.pool.length >= LIMITS.maxSourceAssets
+                    }
+                  >
+                    Thêm video .MP4
+                  </Button>
+                </Upload>
+                <Button
+                  size="small"
+                  danger
+                  icon={<DeleteOutlined />}
+                  disabled={running}
+                  onClick={() => batchStudioActions.clearSource()}
+                >
+                  Xóa toàn bộ kho
+                </Button>
+              </Space>
+            }
+          >
+            <Row gutter={[10, 10]}>
+              {source.pool.map((item, idx) => {
+                const isSelected = item.asset.id === source.activeSourceId;
+                return (
+                  <Col key={item.asset.id} xs={24} sm={12} md={8}>
+                    <div
+                      onClick={() => batchStudioActions.selectActiveSource(item.asset.id)}
+                      style={{
+                        display: 'flex',
+                        alignItems: 'center',
+                        gap: 10,
+                        padding: 8,
+                        borderRadius: 8,
+                        border: isSelected ? '1.5px solid #1677ff' : '1px solid #e5e7eb',
+                        background: isSelected ? '#f0f7ff' : '#fafafa',
+                        cursor: 'pointer',
+                      }}
+                    >
+                      {item.thumbnailUrl ? (
+                        <img
+                          src={item.thumbnailUrl}
+                          alt={item.asset.fileName}
+                          style={{
+                            width: 56,
+                            height: 40,
+                            objectFit: 'cover',
+                            borderRadius: 4,
+                            flexShrink: 0,
+                            background: '#111',
+                          }}
+                        />
+                      ) : (
+                        <div
+                          style={{
+                            width: 56,
+                            height: 40,
+                            borderRadius: 4,
+                            background: '#222',
+                            color: '#fff',
+                            fontSize: 11,
+                            display: 'flex',
+                            alignItems: 'center',
+                            justifyContent: 'center',
+                            flexShrink: 0,
+                          }}
+                        >
+                          MP4
+                        </div>
+                      )}
+                      <div style={{ flex: 1, minWidth: 0 }}>
+                        <Space size={4} style={{ display: 'flex', alignItems: 'center' }}>
+                          <Tag color="geekblue" style={{ marginInlineEnd: 0 }}>
+                            #{idx + 1}
+                          </Tag>
+                          <Typography.Text
+                            strong
+                            ellipsis={{ tooltip: item.asset.fileName }}
+                            style={{ fontSize: 12 }}
+                          >
+                            {item.asset.fileName}
+                          </Typography.Text>
+                        </Space>
+                        <Space size={6} wrap style={{ marginTop: 2 }}>
+                          <Typography.Text type="secondary" style={{ fontSize: 11 }}>
+                            {formatDuration(item.asset.durationSec)}
+                          </Typography.Text>
+                          {item.analysisStatus === 'analyzing' ? (
+                            <Tag color="processing" style={{ fontSize: 10, marginInlineEnd: 0 }}>
+                              Đang quét {Math.round(item.analysisProgress * 100)}%
+                            </Tag>
+                          ) : item.analysis ? (
+                            <Tag color="success" style={{ fontSize: 10, marginInlineEnd: 0 }}>
+                              {item.analysis.summary.highlightScenes} Highlight ·{' '}
+                              {item.analysis.summary.totalScenes} cảnh
+                            </Tag>
+                          ) : null}
+                        </Space>
+                      </div>
+                      <Button
+                        size="small"
+                        type="text"
+                        danger
+                        icon={<DeleteOutlined />}
+                        disabled={running}
+                        aria-label={`Xóa ${item.asset.fileName}`}
+                        onClick={(event) => {
+                          event.stopPropagation();
+                          void batchStudioActions.removeSourceFromPool(item.asset.id);
+                        }}
+                      />
+                    </div>
+                  </Col>
+                );
+              })}
+            </Row>
+          </Card>
+        )}
+
         <Row gutter={[16, 8]} align="middle" style={{ marginTop: 20 }}>
           <Col xs={24} md={8}>
             <Typography.Text strong>Số lượng video cần xuất</Typography.Text>
@@ -922,6 +1136,14 @@ export default function UnifiedStudioPage() {
                       {plan.shots.map((shot, shotIdx) => {
                         const role = shot.roleTag ?? 'b-roll';
                         const meta = ROLE_TAG_META[role];
+                        const srcInfo = shot.sourceAssetId
+                          ? sourceIndexById.get(shot.sourceAssetId)
+                          : undefined;
+                        const srcLabel = srcInfo
+                          ? `Suộc #${srcInfo.index} (${srcInfo.fileName})`
+                          : source.asset
+                            ? `Suộc #1 (${source.asset.fileName})`
+                            : `Cảnh #${shotIdx + 1}`;
                         const widthPct =
                           duration > 0
                             ? (shot.durationSec / duration) * 100
@@ -929,7 +1151,7 @@ export default function UnifiedStudioPage() {
                         return (
                           <Tooltip
                             key={`${script.slotIndex}-shot-${shotIdx}`}
-                            title={`Cảnh #${shotIdx + 1} (${meta.label}) • Nguồn ${shot.sourceStartSec.toFixed(1)}s–${shot.sourceEndSec.toFixed(1)}s • Tốc độ ${shot.playbackRate}x • Chuyển cảnh: ${shot.transitionIn}`}
+                            title={`${srcLabel} • ${formatClockRange(shot.sourceStartSec, shot.sourceEndSec)} • ${shot.transitionIn} • ${shot.playbackRate}x (${meta.label})`}
                           >
                             <div
                               style={{
@@ -950,7 +1172,9 @@ export default function UnifiedStudioPage() {
                                 paddingInline: 4,
                               }}
                             >
-                              #{shotIdx + 1} · {shot.playbackRate}x
+                              {source.pool.length > 1 && srcInfo
+                                ? `S${srcInfo.index} · ${shot.playbackRate}x`
+                                : `#${shotIdx + 1} · ${shot.playbackRate}x`}
                             </div>
                           </Tooltip>
                         );

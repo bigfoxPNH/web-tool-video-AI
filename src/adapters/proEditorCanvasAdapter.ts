@@ -44,6 +44,34 @@ import {
 export const PRO_EDITOR_CANVAS_ADAPTER_ID = 'pro-auto-editor';
 export const PRO_EDITOR_CANVAS_ADAPTER_LABEL = 'Pro Auto-Editor (Multi-Scene & FX)';
 
+/** Returns the deduplicated ordered list of `sourceAssetId`s referenced by a plan's shots. */
+export function resolveUniqueShotSourceIds(
+  plan: Readonly<VideoEditPlanContract>,
+  primarySourceId: string,
+): string[] {
+  const ids: string[] = [];
+  for (const shot of plan.shots) {
+    const id = shot.sourceAssetId || primarySourceId;
+    if (!ids.includes(id)) ids.push(id);
+  }
+  return ids.length > 0 ? ids : [primarySourceId];
+}
+
+/**
+ * Gates multi-source `<video>` audio channels so ONLY the active shot's source
+ * emits sound while all other loaded source videos stay muted at gain `0` (TASK-017).
+ */
+export function switchActiveSourceAudio(
+  sourceGains: ReadonlyMap<string, { gain: { value: number } }>,
+  activeSourceId: string,
+  activeVolume: number,
+): void {
+  const safeVol = Math.min(1, Math.max(0, activeVolume));
+  for (const [id, node] of sourceGains) {
+    node.gain.value = id === activeSourceId ? safeVol : 0;
+  }
+}
+
 export interface ProEditorCanvasAdapterOptions {
   fallbackMode?: 'auto' | 'always' | 'never';
   mediaTimeoutMs?: number;
@@ -625,6 +653,7 @@ function createFallbackResult(
           duckingWindows,
         })
       : [];
+  const usedSourceAssetIds = resolveUniqueShotSourceIds(plan, req.manifest.source.id);
   const descriptor = JSON.stringify({
     fallback: true,
     adapter: PRO_EDITOR_CANVAS_ADAPTER_ID,
@@ -632,6 +661,8 @@ function createFallbackResult(
     variationId: plan.variationId,
     variationSignature: plan.variationSignature,
     colorGradePreset: plan.colorGradePreset,
+    usedSourceAssetIds,
+    multiSourceCount: usedSourceAssetIds.length,
     shots: plan.shots,
     captions: plan.captions,
     durationSec,
@@ -701,6 +732,26 @@ export class ProEditorCanvasAdapter implements VideoRenderAdapter {
         retryable: false,
       });
     }
+    if (manifest.sourceAssets) {
+      for (const asset of manifest.sourceAssets) {
+        if (asset.mimeType !== 'video/mp4' || !asset.fileName.toLowerCase().endsWith('.mp4')) {
+          throw new RenderAdapterError(
+            `Video nguồn "${asset.fileName}" không phải định dạng .mp4 (video/mp4).`,
+            { retryable: false },
+          );
+        }
+      }
+    }
+    if (req.sourceBlobsById) {
+      for (const [assetId, blob] of Object.entries(req.sourceBlobsById)) {
+        if (blob.type && blob.type.toLowerCase() !== 'video/mp4') {
+          throw new RenderAdapterError(
+            `Dữ liệu nguồn "${assetId}" chỉ chấp nhận video/mp4 (nhận ${blob.type}).`,
+            { retryable: false },
+          );
+        }
+      }
+    }
 
     const plan = planForRequest(req);
     const durationSec = plan.shots.reduce((sum, shot) => sum + shot.durationSec, 0);
@@ -737,20 +788,33 @@ export class ProEditorCanvasAdapter implements VideoRenderAdapter {
     const disposers: Array<() => void> = [];
     let recorder: MediaRecorder | null = null;
     try {
-      const sourceUrl = URL.createObjectURL(source);
-      disposers.push(() => URL.revokeObjectURL(sourceUrl));
-      const video = document.createElement('video');
-      disposers.push(() => {
-        video.pause();
-        video.removeAttribute('src');
-        video.load();
-      });
-      video.preload = 'auto';
-      video.playsInline = true;
-      video.muted = true;
-      const metadata = waitForMediaEvent(video, 'loadeddata', signal, this.options.mediaTimeoutMs);
-      video.src = sourceUrl;
-      await metadata;
+      // Load one hidden <video> per unique sourceAssetId used in this plan and dispose all in finally.
+      const neededSourceIds = resolveUniqueShotSourceIds(plan, manifest.source.id);
+      const videosById = new Map<string, HTMLVideoElement>();
+      for (const sourceId of neededSourceIds) {
+        throwIfAborted(signal);
+        const blob = req.sourceBlobsById?.[sourceId] ?? source;
+        const sourceUrl = URL.createObjectURL(blob);
+        disposers.push(() => URL.revokeObjectURL(sourceUrl));
+        const video = document.createElement('video');
+        disposers.push(() => {
+          video.pause();
+          video.removeAttribute('src');
+          video.load();
+        });
+        video.preload = 'auto';
+        video.playsInline = true;
+        video.muted = true;
+        const metadata = waitForMediaEvent(
+          video,
+          'loadeddata',
+          signal,
+          this.options.mediaTimeoutMs,
+        );
+        video.src = sourceUrl;
+        await metadata;
+        videosById.set(sourceId, video);
+      }
 
       const canvas = document.createElement('canvas');
       canvas.width = width;
@@ -812,6 +876,9 @@ export class ProEditorCanvasAdapter implements VideoRenderAdapter {
         bgmBuffer = decodedBgm.buffer;
       }
 
+      const sourceGainsById = new Map<string, GainNode>();
+      const activeSourceVolume = voiceConfig.enabled ? voiceConfig.sourceAudioVolume : 1;
+
       if (
         typeof AudioContext !== 'undefined' &&
         (voiceConfig.enabled || Boolean(bgmBuffer) || tracks.length > 0)
@@ -820,7 +887,19 @@ export class ProEditorCanvasAdapter implements VideoRenderAdapter {
           audioContext ??= new AudioContext();
           addAudioContextCleanup();
           const destination = audioContext.createMediaStreamDestination();
-          const sourceAudio = audioContext.createMediaElementSource(video);
+          const sourceMixBus = audioContext.createGain();
+          sourceMixBus.gain.value = 1;
+
+          for (const [sourceId, vid] of videosById) {
+            const mediaSource = audioContext.createMediaElementSource(vid);
+            const perSourceGain = audioContext.createGain();
+            perSourceGain.gain.value = 0;
+            mediaSource.connect(perSourceGain);
+            perSourceGain.connect(sourceMixBus);
+            sourceGainsById.set(sourceId, perSourceGain);
+            vid.muted = false;
+          }
+
           const duckingWindows = detectSpeechDuckingWindows({
             targetDurationSec: durationSec,
             hasTtsVoice: Boolean(ttsBuffer),
@@ -836,14 +915,13 @@ export class ProEditorCanvasAdapter implements VideoRenderAdapter {
             bgmConfig,
             bgmBuffer,
             duckingWindows,
-            sourceAudioNode: sourceAudio,
-            sourceVolume: voiceConfig.enabled ? voiceConfig.sourceAudioVolume : 1,
+            sourceAudioNode: sourceMixBus,
+            sourceVolume: 1,
             ttsBuffer,
             ttsPlaybackRate: voiceConfig.speechRate,
           });
           disposers.push(() => masteringGraph?.stop());
           tracks.push(...destination.stream.getAudioTracks());
-          video.muted = false;
           await audioContext.resume();
           masteringGraph.start(audioContext.currentTime);
         } catch (error) {
@@ -881,13 +959,22 @@ export class ProEditorCanvasAdapter implements VideoRenderAdapter {
       for (let shotIndex = 0; shotIndex < plan.shots.length; shotIndex += 1) {
         throwIfAborted(signal);
         const shot = plan.shots[shotIndex]!;
+        const shotSourceId = shot.sourceAssetId ?? manifest.source.id;
+        const activeVideo = videosById.get(shotSourceId) ?? videosById.values().next().value!;
+
+        // Silence & pause all inactive source videos before playing the active shot's source.
+        for (const [id, vid] of videosById) {
+          if (id !== shotSourceId) vid.pause();
+        }
+        switchActiveSourceAudio(sourceGainsById, shotSourceId, activeSourceVolume);
+
         const effectiveRate = Math.max(
           LIMITS.minShotPlaybackRate,
           Math.min(LIMITS.maxShotPlaybackRate, shot.playbackRate),
         );
-        await seekVideo(video, shot.sourceStartSec, signal, this.options.mediaTimeoutMs);
-        video.playbackRate = effectiveRate;
-        await video.play();
+        await seekVideo(activeVideo, shot.sourceStartSec, signal, this.options.mediaTimeoutMs);
+        activeVideo.playbackRate = effectiveRate;
+        await activeVideo.play();
         const shotStart = performance.now();
         await new Promise<void>((resolve, reject) => {
           let rafId = 0;
@@ -904,13 +991,13 @@ export class ProEditorCanvasAdapter implements VideoRenderAdapter {
             // Smoothly loop inside the shot's source bounds if speed-ramped playback finishes early.
             if (
               elapsed < shot.durationSec - 0.04 &&
-              video.currentTime >= shot.sourceEndSec - 0.03
+              activeVideo.currentTime >= shot.sourceEndSec - 0.03
             ) {
-              video.currentTime = shot.sourceStartSec;
+              activeVideo.currentTime = shot.sourceStartSec;
             }
             drawShot(
               ctx,
-              video,
+              activeVideo,
               width,
               height,
               shot,
@@ -940,7 +1027,7 @@ export class ProEditorCanvasAdapter implements VideoRenderAdapter {
           signal.addEventListener('abort', onAbort, { once: true });
           rafId = requestAnimationFrame(frame);
         });
-        video.pause();
+        activeVideo.pause();
         previousContext.drawImage(canvas, 0, 0, width, height);
         outputElapsed += shot.durationSec;
       }

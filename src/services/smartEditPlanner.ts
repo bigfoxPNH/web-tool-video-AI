@@ -8,6 +8,7 @@ import {
   type AnalyzedSceneRoleTag,
   type ColorGradePreset,
   type EditStylePreset,
+  type MultiSourceStrategy,
   type PlannedCaptionContract,
   type SceneShotContract,
   type ShotTransition,
@@ -434,18 +435,268 @@ function createAnalyzedShots(params: {
   });
 }
 
+interface PooledScene {
+  scene: AnalyzedSceneContract;
+  sourceAssetId: string;
+  sourceDurationSec: number;
+  audioPeaks: readonly number[];
+}
+
+function buildSyntheticScenesForAsset(
+  asset: Pick<SourceAssetContract, 'id' | 'durationSec'>,
+): PooledScene[] {
+  const count = Math.min(4, Math.max(2, Math.round(asset.durationSec / 4)));
+  const span = asset.durationSec / count;
+  const roles: readonly AnalyzedSceneRoleTag[] = [
+    'hook-candidate',
+    'detail-closeup',
+    'b-roll',
+    'action-highlight',
+  ];
+  return Array.from({ length: count }, (_, idx) => {
+    const startSec = round3(idx * span);
+    const endSec = idx === count - 1 ? round3(asset.durationSec) : round3((idx + 1) * span);
+    return {
+      sourceAssetId: asset.id,
+      sourceDurationSec: asset.durationSec,
+      audioPeaks: [],
+      scene: {
+        sceneId: `${asset.id}-synth-${idx + 1}`,
+        sourceAssetId: asset.id,
+        startSec,
+        endSec,
+        durationSec: round3(Math.max(0.1, endSec - startSec)),
+        motionScore: idx % 2 === 0 ? 55 : 28,
+        brightnessScore: 86,
+        sharpnessScore: 80,
+        audioEnergyScore: 50,
+        qualityScore: idx === 0 ? 82 : 72,
+        roleTag: roles[idx % roles.length]!,
+      },
+    };
+  });
+}
+
+function buildMultiSourceScenePool(params: {
+  sourceAssets?: readonly SourceAssetContract[];
+  sourceAnalyses?: Readonly<Record<string, SourceAnalysisContract>>;
+  fallbackAnalysis?: SourceAnalysisContract | null;
+}): { pooledScenes: PooledScene[]; uniqueAssetIds: string[] } {
+  const assets = params.sourceAssets ?? [];
+  if (assets.length === 0) {
+    return { pooledScenes: [], uniqueAssetIds: [] };
+  }
+
+  const pooledScenes: PooledScene[] = [];
+  const uniqueAssetIds: string[] = [];
+
+  for (const asset of assets) {
+    if (!uniqueAssetIds.includes(asset.id)) uniqueAssetIds.push(asset.id);
+    const analysis =
+      params.sourceAnalyses?.[asset.id] ??
+      (params.fallbackAnalysis?.sourceId === asset.id ? params.fallbackAnalysis : undefined);
+    const rawScenes = analysis?.scenes ?? [];
+    if (rawScenes.length > 0) {
+      const usable = rawScenes.filter((scene) => scene.roleTag !== 'low-quality');
+      const kept = usable.length > 0 ? usable : rawScenes;
+      for (const scene of kept) {
+        pooledScenes.push({
+          scene: { ...scene, sourceAssetId: scene.sourceAssetId ?? asset.id },
+          sourceAssetId: asset.id,
+          sourceDurationSec: asset.durationSec,
+          audioPeaks: analysis?.audioPeakTimestampsSec ?? [],
+        });
+      }
+    } else {
+      pooledScenes.push(...buildSyntheticScenesForAsset(asset));
+    }
+  }
+
+  return { pooledScenes, uniqueAssetIds };
+}
+
+function createMultiSourceShots(params: {
+  script: Readonly<VideoScriptItem>;
+  pooledScenes: readonly PooledScene[];
+  uniqueAssetIds: readonly string[];
+  strategy: MultiSourceStrategy;
+  variationIndex: number;
+  variationCount: number;
+  enableSpeedRamp: boolean;
+  usedOpeningKeys: Set<string>;
+  random: () => number;
+}): SceneShotContract[] {
+  const {
+    script,
+    pooledScenes,
+    uniqueAssetIds,
+    strategy,
+    variationIndex,
+    variationCount,
+    enableSpeedRamp,
+    usedOpeningKeys,
+    random,
+  } = params;
+  const shotCount = Math.max(1, Math.ceil(script.targetDurationSec / LIMITS.maxShotDurationSec));
+  const shotDuration = script.targetDurationSec / shotCount;
+
+  // Group scenes by sourceAssetId, ranked by highlight quality first.
+  const bySource = new Map<string, PooledScene[]>();
+  for (const assetId of uniqueAssetIds) {
+    const list = pooledScenes
+      .filter((item) => item.sourceAssetId === assetId)
+      .sort((a, b) => {
+        const aHi =
+          a.scene.roleTag === 'hook-candidate' || a.scene.roleTag === 'action-highlight' ? 1 : 0;
+        const bHi =
+          b.scene.roleTag === 'hook-candidate' || b.scene.roleTag === 'action-highlight' ? 1 : 0;
+        if (bHi !== aHi) return bHi - aHi;
+        return b.scene.qualityScore - a.scene.qualityScore;
+      });
+    if (list.length > 0) bySource.set(assetId, list);
+  }
+  const activeAssetIds = [...bySource.keys()];
+  const rotatedAssets = activeAssetIds.map(
+    (_, offset) => activeAssetIds[(variationIndex + offset) % activeAssetIds.length]!,
+  );
+  const focusAssetId = rotatedAssets[0]!;
+
+  // Track per-source cursor so consecutive picks from the same pool stay varied.
+  const sourcePickCounters = new Map<string, number>();
+  const takeFromSource = (
+    assetId: string,
+    preferredRoles?: readonly AnalyzedSceneRoleTag[],
+  ): PooledScene => {
+    const list = bySource.get(assetId) ?? pooledScenes;
+    const count = sourcePickCounters.get(assetId) ?? 0;
+    sourcePickCounters.set(assetId, count + 1);
+    if (preferredRoles && preferredRoles.length > 0) {
+      const matching = list.filter((item) => preferredRoles.includes(item.scene.roleTag));
+      if (matching.length > 0) {
+        return matching[(count + variationIndex) % matching.length]!;
+      }
+    }
+    return list[(count + variationIndex) % list.length]!;
+  };
+
+  let prevSourceId: string | null = null;
+  const usedStartsBySource = new Map<string, Set<number>>();
+  for (const key of usedOpeningKeys) {
+    const sep = key.lastIndexOf('@');
+    if (sep > 0) {
+      const srcId = key.slice(0, sep);
+      const start = Number(key.slice(sep + 1));
+      if (Number.isFinite(start)) {
+        const set = usedStartsBySource.get(srcId) ?? new Set<number>();
+        set.add(start);
+        usedStartsBySource.set(srcId, set);
+      }
+    }
+  }
+
+  return Array.from({ length: shotCount }, (_, index) => {
+    const roundedShotDuration = round3(shotDuration);
+    const durationSec =
+      index === shotCount - 1
+        ? round3(script.targetDurationSec - roundedShotDuration * (shotCount - 1))
+        : roundedShotDuration;
+
+    let chosenAssetId: string;
+    if (index === 0) {
+      chosenAssetId = focusAssetId;
+    } else if (strategy === 'per-video-focus') {
+      chosenAssetId = focusAssetId;
+    } else if (strategy === 'balanced-rotation') {
+      chosenAssetId = rotatedAssets[index % rotatedAssets.length]!;
+    } else {
+      // 'cross-mix-all': strictly avoid two consecutive shots from the same MP4 when >= 2 sources exist.
+      const candidates =
+        activeAssetIds.length >= 2
+          ? rotatedAssets.filter((id) => id !== prevSourceId)
+          : rotatedAssets;
+      const pickIdx = (index + Math.floor(random() * candidates.length)) % candidates.length;
+      chosenAssetId = candidates[pickIdx]!;
+    }
+
+    const preferredRoles: readonly AnalyzedSceneRoleTag[] | undefined =
+      index === 0
+        ? ['hook-candidate', 'action-highlight']
+        : index % 3 === 1
+          ? ['detail-closeup', 'b-roll']
+          : index % 3 === 2
+            ? ['b-roll', 'action-highlight']
+            : undefined;
+
+    const chosen = takeFromSource(chosenAssetId, preferredRoles);
+    prevSourceId = chosen.sourceAssetId;
+
+    const cycleCount = Math.max(1, Math.ceil(variationCount / Math.max(1, activeAssetIds.length)));
+    const cycleIndex = Math.floor(variationIndex / Math.max(1, activeAssetIds.length));
+    const staggerRatio = index === 0 ? (cycleCount > 1 ? cycleIndex / cycleCount : 0) : random();
+    const targetPlaybackRate = resolveShotPlaybackRate(
+      chosen.scene.roleTag,
+      enableSpeedRamp,
+      index,
+    );
+    const avoidStarts = index === 0 ? usedStartsBySource.get(chosen.sourceAssetId) : undefined;
+
+    const segment = selectSegmentFromScene({
+      scene: chosen.scene,
+      sourceDurationSec: chosen.sourceDurationSec,
+      outputDurationSec: durationSec,
+      targetPlaybackRate,
+      audioPeaks: chosen.audioPeaks,
+      staggerRatio,
+      random,
+      avoidStarts,
+    });
+
+    if (index === 0) {
+      const openingKey = `${chosen.sourceAssetId}@${segment.startSec}`;
+      usedOpeningKeys.add(openingKey);
+      const set = usedStartsBySource.get(chosen.sourceAssetId) ?? new Set<number>();
+      set.add(segment.startSec);
+      usedStartsBySource.set(chosen.sourceAssetId, set);
+    }
+
+    return {
+      sourceAssetId: chosen.sourceAssetId,
+      sourceStartSec: segment.startSec,
+      sourceEndSec: segment.endSec,
+      durationSec,
+      playbackRate: segment.playbackRate,
+      transitionIn:
+        PRO_TRANSITION_CYCLE[(variationIndex + index * 2) % PRO_TRANSITION_CYCLE.length]!,
+      motionEffect: SHOT_MOTION_EFFECTS[(variationIndex * 3 + index) % SHOT_MOTION_EFFECTS.length]!,
+      roleTag: chosen.scene.roleTag,
+    };
+  });
+}
+
 export function buildUniqueEditPlans(params: {
   sourceDurationSec: number;
   scripts: readonly VideoScriptItem[];
   seed?: number;
   sourceAnalysis?: SourceAnalysisContract | null;
+  sourceAssets?: readonly SourceAssetContract[];
+  sourceAnalyses?: Readonly<Record<string, SourceAnalysisContract>>;
+  multiSourceStrategy?: MultiSourceStrategy;
   colorGradePreset?: ColorGradePreset;
   enableSpeedRamp?: boolean;
 }): VideoEditPlanContract[] {
   const random = createRandom(params.seed ?? 42);
   const signatures = new Set<string>();
   const usedOpeningStarts = new Set<number>();
+  const usedOpeningKeys = new Set<string>();
   const enableSpeedRamp = params.enableSpeedRamp ?? true;
+  const strategy: MultiSourceStrategy = params.multiSourceStrategy ?? 'cross-mix-all';
+
+  const multiPool = buildMultiSourceScenePool({
+    sourceAssets: params.sourceAssets,
+    sourceAnalyses: params.sourceAnalyses,
+    fallbackAnalysis: params.sourceAnalysis,
+  });
+  const useMultiSource = multiPool.pooledScenes.length > 0 && multiPool.uniqueAssetIds.length > 0;
 
   const analyzedScenes = params.sourceAnalysis?.scenes ?? [];
   const hasAnalysis = analyzedScenes.length > 0;
@@ -469,33 +720,46 @@ export function buildUniqueEditPlans(params: {
     const colorFilter = { ...CINEMA_COLOR_GRADES[resolvedGrade] };
 
     const buildShotsForAttempt = (attemptIndex: number): SceneShotContract[] =>
-      hasAnalysis
-        ? createAnalyzedShots({
+      useMultiSource
+        ? createMultiSourceShots({
             script,
-            sourceDurationSec: params.sourceDurationSec,
-            usableScenes,
-            rankedOpeningScenes,
-            audioPeaks,
+            pooledScenes: multiPool.pooledScenes,
+            uniqueAssetIds: multiPool.uniqueAssetIds,
+            strategy,
             variationIndex: variationIndex + attemptIndex * params.scripts.length,
             variationCount: params.scripts.length,
             enableSpeedRamp,
-            usedOpeningStarts,
+            usedOpeningKeys,
             random,
           })
-        : createShots(
-            script,
-            params.sourceDurationSec,
-            variationIndex + attemptIndex * params.scripts.length,
-            params.scripts.length,
-            enableSpeedRamp,
-            random,
-          );
+        : hasAnalysis
+          ? createAnalyzedShots({
+              script,
+              sourceDurationSec: params.sourceDurationSec,
+              usableScenes,
+              rankedOpeningScenes,
+              audioPeaks,
+              variationIndex: variationIndex + attemptIndex * params.scripts.length,
+              variationCount: params.scripts.length,
+              enableSpeedRamp,
+              usedOpeningStarts,
+              random,
+            })
+          : createShots(
+              script,
+              params.sourceDurationSec,
+              variationIndex + attemptIndex * params.scripts.length,
+              params.scripts.length,
+              enableSpeedRamp,
+              random,
+            );
 
     let shots = buildShotsForAttempt(0);
     let variationSignature = '';
     let attempt = 0;
     while (attempt < 8) {
       const candidate = JSON.stringify({
+        openingSource: shots[0]?.sourceAssetId,
         opening: shots[0]?.sourceStartSec,
         shots,
         stylePreset,
@@ -521,9 +785,10 @@ export function buildUniqueEditPlans(params: {
 }
 
 /**
- * TASK-015: Reshuffles the scene/FX combination for a single video slot without
- * altering any other video's plan, while guaranteeing its opening shot and
- * variation signature remain distinct from every other plan in the batch.
+ * TASK-015 & TASK-017: Reshuffles the scene/FX combination for a single video slot
+ * (supporting both single-source and multi-source MP4 pools) without altering any
+ * other video's plan, while guaranteeing its opening shot and variation signature
+ * remain distinct from every other plan in the batch.
  */
 export function reshuffleSingleVideoPlan(
   sourceAsset: Pick<SourceAssetContract, 'durationSec'>,
@@ -531,9 +796,16 @@ export function reshuffleSingleVideoPlan(
   script: Readonly<VideoScriptItem>,
   existingPlans: readonly VideoEditPlanContract[],
   nextSeed: number,
-  options: { colorGradePreset?: ColorGradePreset; enableSpeedRamp?: boolean } = {},
+  options: {
+    colorGradePreset?: ColorGradePreset;
+    enableSpeedRamp?: boolean;
+    sourceAssets?: readonly SourceAssetContract[];
+    sourceAnalyses?: Readonly<Record<string, SourceAnalysisContract>>;
+    multiSourceStrategy?: MultiSourceStrategy;
+  } = {},
 ): VideoEditPlanContract {
   const enableSpeedRamp = options.enableSpeedRamp ?? true;
+  const strategy: MultiSourceStrategy = options.multiSourceStrategy ?? 'cross-mix-all';
   const random = createRandom(nextSeed);
   const slotIndex = script.slotIndex;
   const currentPlan = existingPlans[slotIndex];
@@ -542,13 +814,28 @@ export function reshuffleSingleVideoPlan(
     existingPlans.map((plan) => plan.variationSignature).filter(Boolean),
   );
   const blockedOpenings = new Set<number>();
+  const blockedOpeningKeys = new Set<string>();
   existingPlans.forEach((plan, idx) => {
-    const start = plan.shots[0]?.sourceStartSec;
-    if (start !== undefined && idx !== slotIndex) {
-      blockedOpenings.add(round3(start));
+    const first = plan.shots[0];
+    if (first && idx !== slotIndex) {
+      blockedOpenings.add(round3(first.sourceStartSec));
+      if (first.sourceAssetId) {
+        blockedOpeningKeys.add(`${first.sourceAssetId}@${round3(first.sourceStartSec)}`);
+      }
     }
   });
   const currentOpening = currentPlan?.shots[0]?.sourceStartSec;
+  const currentOpeningKey =
+    currentPlan?.shots[0]?.sourceAssetId && currentOpening !== undefined
+      ? `${currentPlan.shots[0].sourceAssetId}@${round3(currentOpening)}`
+      : null;
+
+  const multiPool = buildMultiSourceScenePool({
+    sourceAssets: options.sourceAssets,
+    sourceAnalyses: options.sourceAnalyses,
+    fallbackAnalysis: analysis,
+  });
+  const useMultiSource = multiPool.pooledScenes.length > 0 && multiPool.uniqueAssetIds.length > 0;
 
   const analyzedScenes = analysis?.scenes ?? [];
   const hasAnalysis = analyzedScenes.length > 0;
@@ -577,31 +864,48 @@ export function reshuffleSingleVideoPlan(
     if (currentOpening !== undefined && attempt < 10) {
       avoidStarts.add(round3(currentOpening));
     }
+    const avoidKeys = new Set<string>(blockedOpeningKeys);
+    if (currentOpeningKey && attempt < 10) {
+      avoidKeys.add(currentOpeningKey);
+    }
 
-    const shots = hasAnalysis
-      ? createAnalyzedShots({
+    const shots = useMultiSource
+      ? createMultiSourceShots({
           script,
-          sourceDurationSec: sourceAsset.durationSec,
-          usableScenes,
-          rankedOpeningScenes,
-          audioPeaks,
+          pooledScenes: multiPool.pooledScenes,
+          uniqueAssetIds: multiPool.uniqueAssetIds,
+          strategy,
           variationIndex,
           variationCount: totalCount + attempt + 1,
           enableSpeedRamp,
-          usedOpeningStarts: avoidStarts,
+          usedOpeningKeys: avoidKeys,
           random,
         })
-      : createShots(
-          script,
-          sourceAsset.durationSec,
-          variationIndex,
-          totalCount + attempt + 1,
-          enableSpeedRamp,
-          random,
-        );
+      : hasAnalysis
+        ? createAnalyzedShots({
+            script,
+            sourceDurationSec: sourceAsset.durationSec,
+            usableScenes,
+            rankedOpeningScenes,
+            audioPeaks,
+            variationIndex,
+            variationCount: totalCount + attempt + 1,
+            enableSpeedRamp,
+            usedOpeningStarts: avoidStarts,
+            random,
+          })
+        : createShots(
+            script,
+            sourceAsset.durationSec,
+            variationIndex,
+            totalCount + attempt + 1,
+            enableSpeedRamp,
+            random,
+          );
 
     const candidateSignature = hashSignature(
       JSON.stringify({
+        openingSource: shots[0]?.sourceAssetId,
         opening: shots[0]?.sourceStartSec,
         shots,
         stylePreset,
@@ -621,9 +925,11 @@ export function reshuffleSingleVideoPlan(
     };
 
     bestPlan = candidatePlan;
-    const candidateOpening = shots[0]?.sourceStartSec;
-    const openingIsUnique =
-      candidateOpening === undefined || !blockedOpenings.has(round3(candidateOpening));
+    const first = shots[0];
+    const openingIsUnique = useMultiSource
+      ? !first?.sourceAssetId ||
+        !blockedOpeningKeys.has(`${first.sourceAssetId}@${round3(first.sourceStartSec)}`)
+      : first === undefined || !blockedOpenings.has(round3(first.sourceStartSec));
     if (!blockedSignatures.has(candidateSignature) && openingIsUnique) {
       return candidatePlan;
     }

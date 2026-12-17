@@ -115,9 +115,11 @@ export class BatchQueueEngine {
   private snapshot: QueueSnapshot = IDLE_SNAPSHOT;
   private manifest: ValidatedBatchManifest | null = null;
   private source: Blob | null = null;
+  private sourceBlobsById: Readonly<Record<string, Blob>> | undefined = undefined;
   private bgmSource: Blob | null = null;
   private logoSource: Blob | null = null;
   private sourceAnalysis: SourceAnalysisContract | null = null;
+  private sourceAnalyses: Readonly<Record<string, SourceAnalysisContract>> | undefined = undefined;
   private controller: AbortController | null = null;
 
   constructor(adapter: VideoRenderAdapter, options: QueueEngineOptions = {}) {
@@ -159,9 +161,11 @@ export class BatchQueueEngine {
     manifest: ValidatedBatchManifest,
     source: Blob,
     options: {
+      sourceBlobsById?: Readonly<Record<string, Blob>>;
       bgmSource?: Blob | null;
       logoSource?: Blob | null;
       sourceAnalysis?: SourceAnalysisContract | null;
+      sourceAnalyses?: Readonly<Record<string, SourceAnalysisContract>>;
     } = {},
   ): QueueSnapshot {
     assertValidatedManifest(manifest);
@@ -174,9 +178,11 @@ export class BatchQueueEngine {
 
     this.manifest = manifest;
     this.source = source;
+    this.sourceBlobsById = options.sourceBlobsById;
     this.bgmSource = options.bgmSource ?? null;
     this.logoSource = options.logoSource ?? null;
     this.sourceAnalysis = options.sourceAnalysis ?? null;
+    this.sourceAnalyses = options.sourceAnalyses;
     this.outputs.clear();
 
     const segments = planSegments(manifest);
@@ -332,9 +338,11 @@ export class BatchQueueEngine {
     this.cancel();
     this.manifest = null;
     this.source = null;
+    this.sourceBlobsById = undefined;
     this.bgmSource = null;
     this.logoSource = null;
     this.sourceAnalysis = null;
+    this.sourceAnalyses = undefined;
     this.outputs.clear();
     this.emit(IDLE_SNAPSHOT);
   }
@@ -374,9 +382,11 @@ export class BatchQueueEngine {
           segment: initialJob.segment,
           editPlan: manifest.editPlans?.[slot.slotIndex],
           source,
+          sourceBlobsById: this.sourceBlobsById,
           bgmSource: this.bgmSource,
           logoSource: this.logoSource,
           sourceAnalysis: this.sourceAnalysis,
+          sourceAnalyses: this.sourceAnalyses,
           signal,
           onProgress: (ratio, stageLabel) => {
             const clamped = Math.min(1, Math.max(0, ratio));

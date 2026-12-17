@@ -1,27 +1,28 @@
 # TASKS — Lộ trình phát triển `ai-video-batch-studio`
 
-Lộ trình dự án được tổ chức theo cấu trúc **7 Core MVP + 2 Nâng cao + Core v2.0 + 6 hạng mục Phase v2.1 → v3.0** (tổng cộng **16/16 task `[DONE]` — Hoàn tất mốc `v3.0.0`**), tuân thủ nghiêm ngặt kiến trúc **Client-Side Modular, Contract-Driven & Local-First** trong [AGENTS.md](../AGENTS.md) và [DATA-CONTRACT.md](./DATA-CONTRACT.md).
+Lộ trình dự án được tổ chức theo cấu trúc **7 Core MVP + 2 Nâng cao + Core v2.0 + 6 hạng mục Phase v2.1 → v3.0 + Phase v3.1** (tổng cộng **17/17 task `[DONE]` — Hoàn tất mốc `v3.1.0`**), tuân thủ nghiêm ngặt kiến trúc **Client-Side Modular, Contract-Driven & Local-First** trong [AGENTS.md](../AGENTS.md) và [DATA-CONTRACT.md](./DATA-CONTRACT.md).
 
 ## Tổng quan trạng thái
 
-| Mã Task  | Nhóm         | Tên hạng mục                                                                                              | Trạng thái |
-| -------- | ------------ | --------------------------------------------------------------------------------------------------------- | ---------- |
-| TASK-001 | Core MVP     | Khởi tạo nền tảng dự án, CI & Git Hygiene                                                                 | `[DONE]`   |
-| TASK-002 | Core MVP     | Thiết kế 4 hợp đồng `DATA-CONTRACT`, Validators & Fixtures chuẩn                                          | `[DONE]`   |
-| TASK-003 | Core MVP     | Inspection video nguồn cục bộ & màn hình `SourceSetupPage`                                                | `[DONE]`   |
-| TASK-004 | Core MVP     | Import kịch bản hàng loạt từ CSV/Excel + tải file CSV mẫu                                                 | `[DONE]`   |
-| TASK-005 | Core MVP     | Bật/tắt lưới Safe-Zone 9:16 (TikTok/Shopee) & kiểu nền chữ overlay                                        | `[DONE]`   |
-| TASK-006 | Core MVP     | Hàng đợi `BatchQueueEngine` & `BrowserCanvasAdapter` cục bộ                                               | `[DONE]`   |
-| TASK-007 | Core MVP     | Lưu trữ cục bộ (`localStorage` + `IndexedDB`) & `ExportHistoryPage`                                       | `[DONE]`   |
-| TASK-008 | Nâng cao     | AI sinh biến thể kịch bản / hook hàng loạt (BYOK)                                                         | `[DONE]`   |
-| TASK-009 | Nâng cao     | Adapter giọng đọc AI TTS & khớp phụ đề theo mốc thời gian                                                 | `[DONE]`   |
-| TASK-010 | Core v2.0    | Core Pro Auto-Editor: planner độc bản, dựng đa cảnh & studio thống nhất                                   | `[DONE]`   |
-| TASK-011 | Phase v2.1–3 | Deep Source Video Analyzer (quét chuyển cảnh, độ nét, năng lượng chuyển động & đỉnh âm thanh từ suộc MP4) | `[DONE]`   |
-| TASK-012 | Phase v2.1–3 | Bottom-Locked CapCut Subtitle Engine (khóa phụ đề dưới cùng, tối đa 2 dòng, karaoke highlight & cách đáy) | `[DONE]`   |
-| TASK-013 | Phase v2.1–3 | Cinema Color Grading, Speed Ramp & Whip FX                                                                | `[DONE]`   |
-| TASK-014 | Phase v2.1–3 | Nhạc nền (BGM) & Auto-Ducking Audio Mastering                                                             | `[DONE]`   |
-| TASK-015 | Phase v2.1–3 | Brand Kit Watermark, CTA End-Card & Visual Shot Timeline                                                  | `[DONE]`   |
-| TASK-016 | Phase v2.1–3 | Production Turbo (Batch ZIP Export, Screen Wake Lock & WebCodecs)                                         | `[DONE]`   |
+| Mã Task  | Nhóm         | Tên hạng mục                                                                                                | Trạng thái |
+| -------- | ------------ | ----------------------------------------------------------------------------------------------------------- | ---------- |
+| TASK-001 | Core MVP     | Khởi tạo nền tảng dự án, CI & Git Hygiene                                                                   | `[DONE]`   |
+| TASK-002 | Core MVP     | Thiết kế 4 hợp đồng `DATA-CONTRACT`, Validators & Fixtures chuẩn                                            | `[DONE]`   |
+| TASK-003 | Core MVP     | Inspection video nguồn cục bộ & màn hình `SourceSetupPage`                                                  | `[DONE]`   |
+| TASK-004 | Core MVP     | Import kịch bản hàng loạt từ CSV/Excel + tải file CSV mẫu                                                   | `[DONE]`   |
+| TASK-005 | Core MVP     | Bật/tắt lưới Safe-Zone 9:16 (TikTok/Shopee) & kiểu nền chữ overlay                                          | `[DONE]`   |
+| TASK-006 | Core MVP     | Hàng đợi `BatchQueueEngine` & `BrowserCanvasAdapter` cục bộ                                                 | `[DONE]`   |
+| TASK-007 | Core MVP     | Lưu trữ cục bộ (`localStorage` + `IndexedDB`) & `ExportHistoryPage`                                         | `[DONE]`   |
+| TASK-008 | Nâng cao     | AI sinh biến thể kịch bản / hook hàng loạt (BYOK)                                                           | `[DONE]`   |
+| TASK-009 | Nâng cao     | Adapter giọng đọc AI TTS & khớp phụ đề theo mốc thời gian                                                   | `[DONE]`   |
+| TASK-010 | Core v2.0    | Core Pro Auto-Editor: planner độc bản, dựng đa cảnh & studio thống nhất                                     | `[DONE]`   |
+| TASK-011 | Phase v2.1–3 | Deep Source Video Analyzer (quét chuyển cảnh, độ nét, năng lượng chuyển động & đỉnh âm thanh từ suộc MP4)   | `[DONE]`   |
+| TASK-012 | Phase v2.1–3 | Bottom-Locked CapCut Subtitle Engine (khóa phụ đề dưới cùng, tối đa 2 dòng, karaoke highlight & cách đáy)   | `[DONE]`   |
+| TASK-013 | Phase v2.1–3 | Cinema Color Grading, Speed Ramp & Whip FX                                                                  | `[DONE]`   |
+| TASK-014 | Phase v2.1–3 | Nhạc nền (BGM) & Auto-Ducking Audio Mastering                                                               | `[DONE]`   |
+| TASK-015 | Phase v2.1–3 | Brand Kit Watermark, CTA End-Card & Visual Shot Timeline                                                    | `[DONE]`   |
+| TASK-016 | Phase v2.1–3 | Production Turbo (Batch ZIP Export, Screen Wake Lock & WebCodecs)                                           | `[DONE]`   |
+| TASK-017 | Phase v3.1   | Multi-Source MP4 Pool & Cross-Video Smart Montage (kho tối đa 20 MP4, trộn chéo đa nguồn không chồng tiếng) | `[DONE]`   |
 
 ---
 
@@ -289,3 +290,18 @@ Lộ trình dự án được tổ chức theo cấu trúc **7 Core MVP + 2 Nân
   - Tạo `src/services/wakeLockService.ts`: tự động giữ sáng màn hình (`navigator.wakeLock.request('screen')`) trong `BatchQueueEngine.run()` và giải phóng sạch ở `finally`, kèm cảnh báo nhẹ khi chuyển tab qua `document.visibilitychange`.
   - Tạo `src/adapters/webCodecsAdapter.ts` (`WebCodecsTurboAdapter`, đăng ký nhãn `"WebCodecs Turbo Renderer (Experimental)"` kèm `isWebCodecsSupported()` và fallback liền mạch sang `ProEditorCanvasAdapter`).
   - Khóa `zipExportService.ts`, `wakeLockService.ts` và `webCodecsAdapter.ts` trong `eslint.config.js`; hoàn tất 16/16 task mốc `v3.0.0`.
+
+---
+
+## Phần E — Phase v3.1 — Multi-Source Montage
+
+### `[DONE]` TASK-017 — Multi-Source MP4 Pool & Cross-Video Smart Montage
+
+- **Đầu vào**: 1 đến tối đa 20 file video nguồn `.mp4` kéo thả cùng lúc (hoặc bổ sung từng đợt) và chiến lược trộn nguồn `multiSourceStrategy` (`cross-mix-all` / `balanced-rotation` / `per-video-focus`).
+- **Đầu ra**:
+  - Mở rộng `DATA-CONTRACT` (`src/domain/contracts.ts`, `validators.ts`, `fixtures.ts`, `docs/DATA-CONTRACT.md`): bổ sung `sourceAssets`, `sourceAnalyses`, `sourceAssetId` trên `AnalyzedSceneContract` & `SceneShotContract`, `multiSourceStrategy` trên `BatchConfigContract` và `validateSourceAssetList()` cưỡng chế `.mp4` kèm báo lỗi tên file sai định dạng.
+  - Lưu trữ nhiều Blob video nguồn trong IndexedDB qua `storageService.ts` (`saveSourceBlobById`, `getSourceBlobById`, `deleteSourceBlobById`, `clearAllSourceBlobs`), nạp & phân tích **tuần tự từng file** chống tràn RAM và chống nạp trùng theo `(fileName + fileSize)` trong `useBatchStudioStore.ts`.
+  - Nâng cấp `smartEditPlanner.ts` (`buildUniqueEditPlans` & `reshuffleSingleVideoPlan`) gộp kho cảnh đạt chất lượng từ mọi `.mp4`, hỗ trợ 3 chiến lược trộn nguồn (mặc định `cross-mix-all` tránh 2 shot liền nhau từ cùng một file khi kho có ≥ 2 video), giữ Speed Ramp theo `roleTag` và không trùng cảnh mở đầu giữa `N` video.
+  - Nâng cấp `proEditorCanvasAdapter.ts` (và đồng bộ `videoRenderAdapter.ts`, `batchQueueEngine.ts`, `webCodecsAdapter.ts`) quản lý bản đồ `<video>` theo `sourceAssetId`, chuyển cảnh mượt xuyên suốt giữa các file `.mp4` khác nhau, khóa âm thanh chỉ phát đúng nguồn đang chạy (`switchActiveSourceAudio`, tránh chồng tiếng) và giải phóng sạch toàn bộ `ObjectURL` / `<video>` trong `finally`.
+  - Nâng cấp `UnifiedStudioPage.tsx`: `Upload.Dragger` hỗ trợ kéo thả nhiều `.mp4`, hiển thị **Kho video suộc MP4** (tổng số file, tổng thời lượng, thumbnail, cảnh Highlight, nút xóa từng clip / xóa toàn bộ kho, chọn chiến lược trộn nguồn) và hiển thị tên/số thứ tự file `.mp4` nguồn ngay trên tooltip **Visual Shot Timeline**.
+  - Unit test đầy đủ cho kiểm định đa file `.mp4`, lập lịch trộn chéo đa nguồn & reshuffle, và render/cô lập âm thanh đa nguồn; đạt đủ 5 cổng chất lượng (17/17 task — mốc `v3.1.0`).

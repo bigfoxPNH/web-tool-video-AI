@@ -25,6 +25,7 @@ import {
   JOB_STATUSES,
   LIMITS,
   LOGO_POSITIONS,
+  MULTI_SOURCE_STRATEGIES,
   OUTPUT_FORMATS,
   OVERLAY_BACKDROP_STYLES,
   OVERLAY_POSITIONS,
@@ -43,6 +44,7 @@ import {
   type ColorGradePreset,
   type JobStatus,
   type LogoPosition,
+  type MultiSourceStrategy,
   type OverlayBackdropStyle,
   type OverlayStyle,
   type RenderJobContract,
@@ -242,11 +244,16 @@ export function validateSourceAssetContract(
     true,
   );
   checkEnum(c, `${path}.mimeType`, mimeType, SUPPORTED_SOURCE_MIME_TYPES, 'Định dạng video nguồn');
+  const displayName = fileNameOk ? `"${fileName.trim()}"` : 'video nguồn';
   if (mimeType !== 'video/mp4') {
-    c.error(`${path}.mimeType`, 'format', 'Video nguồn chỉ chấp nhận định dạng MP4 (video/mp4).');
+    c.error(
+      `${path}.mimeType`,
+      'format',
+      `File ${displayName} không hợp lệ: chỉ chấp nhận định dạng MP4 (video/mp4).`,
+    );
   }
   if (fileNameOk && !fileName.trim().toLowerCase().endsWith('.mp4')) {
-    c.error(`${path}.fileName`, 'format', 'Tên file video nguồn phải kết thúc bằng .mp4.');
+    c.error(`${path}.fileName`, 'format', `File ${displayName} phải có phần mở rộng .mp4.`);
   }
   checkInt(c, `${path}.sizeBytes`, sizeBytes, 1, LIMITS.maxSourceSizeBytes, 'Dung lượng file');
   checkNumber(
@@ -285,6 +292,38 @@ export function validateSourceAssetContract(
     height: height as number,
     lastModified: lastModified as number,
   }));
+}
+
+/** Validates a multi-source MP4 pool (1..20 files, every item strictly `video/mp4` + `.mp4`). */
+export function validateSourceAssetList(
+  input: unknown,
+  path = 'sourceAssets',
+): ValidationResult<SourceAssetContract[]> {
+  const c = new IssueCollector();
+  if (!Array.isArray(input) || input.length === 0) {
+    c.error(path, 'required', 'Kho video nguồn phải có ít nhất 1 file .mp4.');
+    return c.result(() => [] as SourceAssetContract[]);
+  }
+  if (input.length > LIMITS.maxSourceAssets) {
+    c.error(
+      path,
+      'range',
+      `Kho video nguồn tối đa ${LIMITS.maxSourceAssets} file .mp4 (hiện có ${input.length}).`,
+    );
+  }
+
+  const assets: SourceAssetContract[] = [];
+  input.forEach((item, index) => {
+    const res = validateSourceAssetContract(item, `${path}[${index}]`);
+    if (res.ok) {
+      assets.push(res.value);
+      c.merge(res.warnings);
+    } else {
+      c.merge(res.issues);
+    }
+  });
+
+  return c.result(() => assets);
 }
 
 // ─── 2. BatchConfigContract ───────────────────────────────────────────────────
@@ -541,6 +580,7 @@ export function validateBatchConfigContract(
     voiceConfig,
     bgmConfig,
     brandKit,
+    multiSourceStrategy = DEFAULT_BATCH_CONFIG.multiSourceStrategy ?? 'cross-mix-all',
   } = input;
 
   const countOk = checkInt(
@@ -592,6 +632,13 @@ export function validateBatchConfigContract(
 
   const brandKitResult = validateBrandKitContract(brandKit, `${path}.brandKit`);
   c.merge(brandKitResult.ok ? brandKitResult.warnings : brandKitResult.issues);
+  checkEnum(
+    c,
+    `${path}.multiSourceStrategy`,
+    multiSourceStrategy,
+    MULTI_SOURCE_STRATEGIES,
+    'Chiến lược trộn đa nguồn',
+  );
 
   if (source && durationOk) {
     if (countOk && strategyOk && segmentStrategy !== 'random-seeded') {
@@ -620,6 +667,7 @@ export function validateBatchConfigContract(
     voiceConfig: (voiceResult as Extract<typeof voiceResult, { ok: true }>).value,
     bgmConfig: (bgmResult as Extract<typeof bgmResult, { ok: true }>).value,
     brandKit: (brandKitResult as Extract<typeof brandKitResult, { ok: true }>).value,
+    multiSourceStrategy: multiSourceStrategy as MultiSourceStrategy,
   }));
 }
 
@@ -717,6 +765,7 @@ export function validateAnalyzedSceneContract(
 
   const {
     sceneId,
+    sourceAssetId,
     startSec,
     endSec,
     durationSec,
@@ -729,6 +778,16 @@ export function validateAnalyzedSceneContract(
   } = input;
 
   checkText(c, `${path}.sceneId`, sceneId, LIMITS.maxIdLength, 'Mã cảnh', true);
+  if (sourceAssetId !== undefined) {
+    checkText(
+      c,
+      `${path}.sourceAssetId`,
+      sourceAssetId,
+      LIMITS.maxIdLength,
+      'ID video nguồn của cảnh',
+      true,
+    );
+  }
   const startOk = checkNumber(
     c,
     `${path}.startSec`,
@@ -775,6 +834,7 @@ export function validateAnalyzedSceneContract(
 
   return c.result(() => ({
     sceneId: (sceneId as string).trim(),
+    ...(isString(sourceAssetId) ? { sourceAssetId: sourceAssetId.trim() } : {}),
     startSec: startSec as number,
     endSec: endSec as number,
     durationSec: durationSec as number,
@@ -1025,6 +1085,7 @@ function validateSceneShot(
   input: unknown,
   source: Pick<SourceAssetContract, 'durationSec'>,
   path: string,
+  sourcesById?: ReadonlyMap<string, Pick<SourceAssetContract, 'durationSec'>>,
 ): ValidationResult<SceneShotContract> {
   const c = new IssueCollector();
   if (!isRecord(input)) {
@@ -1032,6 +1093,7 @@ function validateSceneShot(
     return c.result(() => input as never);
   }
   const {
+    sourceAssetId,
     sourceStartSec,
     sourceEndSec,
     durationSec,
@@ -1040,12 +1102,26 @@ function validateSceneShot(
     motionEffect,
     roleTag,
   } = input;
+  if (sourceAssetId !== undefined) {
+    checkText(
+      c,
+      `${path}.sourceAssetId`,
+      sourceAssetId,
+      LIMITS.maxIdLength,
+      'ID video nguồn của shot',
+      true,
+    );
+  }
+  const targetSource =
+    isString(sourceAssetId) && sourcesById?.has(sourceAssetId.trim())
+      ? sourcesById.get(sourceAssetId.trim())!
+      : source;
   const startOk = checkNumber(
     c,
     `${path}.sourceStartSec`,
     sourceStartSec,
     0,
-    source.durationSec,
+    targetSource.durationSec,
     'Mốc đầu cảnh',
   );
   const endOk = checkNumber(
@@ -1053,7 +1129,7 @@ function validateSceneShot(
     `${path}.sourceEndSec`,
     sourceEndSec,
     0,
-    source.durationSec,
+    targetSource.durationSec,
     'Mốc cuối cảnh',
   );
   checkNumber(
@@ -1081,6 +1157,7 @@ function validateSceneShot(
     c.error(`${path}.sourceEndSec`, 'range', 'Mốc cuối cảnh phải lớn hơn mốc đầu cảnh.');
   }
   return c.result(() => ({
+    ...(isString(sourceAssetId) ? { sourceAssetId: sourceAssetId.trim() } : {}),
     sourceStartSec: sourceStartSec as number,
     sourceEndSec: sourceEndSec as number,
     durationSec: durationSec as number,
@@ -1095,6 +1172,7 @@ function validateEditPlans(
   input: unknown,
   scripts: readonly VideoScriptItem[],
   source: SourceAssetContract,
+  sourcesById?: ReadonlyMap<string, Pick<SourceAssetContract, 'durationSec'>>,
 ): ValidationResult<VideoEditPlanContract[]> {
   const c = new IssueCollector();
   if (!Array.isArray(input)) {
@@ -1172,7 +1250,12 @@ function validateEditPlans(
       c.error(`${path}.shots`, 'required', 'Mỗi kế hoạch phải có ít nhất một cảnh.');
     } else {
       shots.forEach((shot, shotIndex) => {
-        const shotResult = validateSceneShot(shot, source, `${path}.shots[${shotIndex}]`);
+        const shotResult = validateSceneShot(
+          shot,
+          source,
+          `${path}.shots[${shotIndex}]`,
+          sourcesById,
+        );
         if (shotResult.ok) normalizedShots.push(shotResult.value);
         else c.merge(shotResult.issues);
       });
@@ -1489,6 +1572,32 @@ export function validateBatchManifest(input: unknown): ValidationResult<Validate
   c.merge(sourceRes.ok ? sourceRes.warnings : sourceRes.issues);
   const sourceValue = sourceRes.ok ? sourceRes.value : null;
 
+  let sourceAssetsValue: SourceAssetContract[] | undefined;
+  if (input.sourceAssets !== undefined) {
+    const assetsRes = validateSourceAssetList(input.sourceAssets, 'sourceAssets');
+    c.merge(assetsRes.ok ? assetsRes.warnings : assetsRes.issues);
+    if (assetsRes.ok) sourceAssetsValue = assetsRes.value;
+  }
+
+  let sourceAnalysesValue: Record<string, SourceAnalysisContract> | undefined;
+  if (input.sourceAnalyses !== undefined) {
+    if (!isRecord(input.sourceAnalyses)) {
+      c.error('sourceAnalyses', 'type', 'sourceAnalyses phải là bản đồ object theo sourceAssetId.');
+    } else {
+      const normalizedAnalyses: Record<string, SourceAnalysisContract> = {};
+      for (const [key, val] of Object.entries(input.sourceAnalyses)) {
+        const analysisRes = validateSourceAnalysisContract(val, `sourceAnalyses.${key}`);
+        if (analysisRes.ok) normalizedAnalyses[key] = analysisRes.value;
+        else c.merge(analysisRes.issues);
+      }
+      sourceAnalysesValue = normalizedAnalyses;
+    }
+  }
+
+  const sourcesById = new Map<string, Pick<SourceAssetContract, 'durationSec'>>();
+  if (sourceValue) sourcesById.set(sourceValue.id, sourceValue);
+  sourceAssetsValue?.forEach((asset) => sourcesById.set(asset.id, asset));
+
   const configRes = validateBatchConfigContract(input.config, sourceValue);
   c.merge(configRes.ok ? configRes.warnings : configRes.issues);
   const configValue = configRes.ok ? configRes.value : null;
@@ -1498,7 +1607,7 @@ export function validateBatchManifest(input: unknown): ValidationResult<Validate
   const scriptsValue = scriptsRes.ok ? scriptsRes.value : null;
   let editPlans: VideoEditPlanContract[] | undefined;
   if (input.editPlans !== undefined && scriptsValue && sourceValue) {
-    const plansRes = validateEditPlans(input.editPlans, scriptsValue, sourceValue);
+    const plansRes = validateEditPlans(input.editPlans, scriptsValue, sourceValue, sourcesById);
     c.merge(plansRes.ok ? plansRes.warnings : plansRes.issues);
     if (plansRes.ok) editPlans = plansRes.value;
   } else if (input.editPlans !== undefined) {
@@ -1515,6 +1624,8 @@ export function validateBatchManifest(input: unknown): ValidationResult<Validate
       id: (input.id as string).trim(),
       createdAt: input.createdAt as string,
       source: sourceValue as SourceAssetContract,
+      ...(sourceAssetsValue ? { sourceAssets: sourceAssetsValue } : {}),
+      ...(sourceAnalysesValue ? { sourceAnalyses: sourceAnalysesValue } : {}),
       config: configValue as BatchConfigContract,
       scripts: (scriptsRes as Extract<typeof scriptsRes, { ok: true }>).value,
       ...(editPlans ? { editPlans } : {}),
@@ -1611,6 +1722,13 @@ export function parseSessionDraft(raw: unknown): SessionDraft | null {
   if (!configRes.ok) return null;
 
   const sourceRes = raw.sourceAsset === null ? null : validateSourceAssetContract(raw.sourceAsset);
+  const restoredAssets: SourceAssetContract[] = [];
+  if (Array.isArray(raw.sourceAssets)) {
+    for (const item of raw.sourceAssets.slice(0, LIMITS.maxSourceAssets)) {
+      const res = validateSourceAssetContract(item);
+      if (res.ok) restoredAssets.push(res.value);
+    }
+  }
 
   // Keep in-progress scripts even when unfinished so the user does not lose edits on reload.
   const scripts: VideoScriptItem[] = raw.scripts.filter(isRecord).map((slot, index) => {
@@ -1637,7 +1755,8 @@ export function parseSessionDraft(raw: unknown): SessionDraft | null {
   return {
     contractVersion: CONTRACT_VERSION,
     savedAt: raw.savedAt,
-    sourceAsset: sourceRes?.ok ? sourceRes.value : null,
+    sourceAsset: sourceRes?.ok ? sourceRes.value : (restoredAssets[0] ?? null),
+    ...(restoredAssets.length > 0 ? { sourceAssets: restoredAssets } : {}),
     config: configRes.value,
     scripts,
   };

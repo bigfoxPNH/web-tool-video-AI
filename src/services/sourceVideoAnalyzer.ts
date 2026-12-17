@@ -436,6 +436,7 @@ export function analyzeSampledFrames(params: AnalyzeSampledFramesParams): Source
 
     return {
       sceneId: `scene-${sceneIdx + 1}`,
+      sourceAssetId: sourceId,
       startSec,
       endSec,
       durationSec: sceneDuration,
@@ -490,6 +491,7 @@ export function buildFallbackSourceAnalysis(params: {
       roleTag === 'hook-candidate' ? 84 : roleTag === 'action-highlight' ? 76 : 68;
     return {
       sceneId: `scene-${idx + 1}`,
+      sourceAssetId: params.sourceId,
       startSec,
       endSec,
       durationSec: sceneDuration,

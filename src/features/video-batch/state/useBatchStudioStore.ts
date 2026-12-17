@@ -100,9 +100,30 @@ import { buildBatchZipBlob } from '../../../services/zipExportService';
 
 export type StudioStep = 'source' | 'scripts' | 'run' | 'history';
 
+export interface SourcePoolItem {
+  asset: SourceAssetContract;
+  file: Blob | null;
+  previewUrl: string | null;
+  thumbnailUrl: string | null;
+  analysisStatus: 'idle' | 'analyzing' | 'ready' | 'error';
+  analysisProgress: number;
+  analysisStage: string | null;
+  analysis: SourceAnalysisContract | null;
+  error: string | null;
+}
+
+export interface BatchAnalysisProgress {
+  active: boolean;
+  currentIndex: number;
+  total: number;
+  fileName: string;
+  percent: number;
+  label: string;
+}
+
 export interface SourceState {
   status: 'empty' | 'inspecting' | 'generating' | 'ready' | 'error';
-  file: File | null;
+  file: Blob | null;
   asset: SourceAssetContract | null;
   previewUrl: string | null;
   thumbnailUrl: string | null;
@@ -116,6 +137,16 @@ export interface SourceState {
   analysisProgress: number;
   analysisStage: string | null;
   analysis: SourceAnalysisContract | null;
+  /** Multi-source MP4 pool (TASK-017, up to 20 files). */
+  pool: SourcePoolItem[];
+  /** Currently previewed `SourceAssetContract.id` in the pool. */
+  activeSourceId: string | null;
+  /** Map of deep source analyses keyed by `SourceAssetContract.id`. */
+  analysesById: Record<string, SourceAnalysisContract>;
+  /** Sequential multi-file inspection/analysis progress indicator. */
+  batchAnalysis: BatchAnalysisProgress | null;
+  /** Filenames skipped during drag-and-drop (wrong format or duplicate). */
+  rejectedFiles: string[];
 }
 
 export interface ValidationState {
@@ -317,7 +348,54 @@ const emptySource = (pendingReselect: SourceAssetContract | null = null): Source
   analysisProgress: 0,
   analysisStage: null,
   analysis: null,
+  pool: [],
+  activeSourceId: null,
+  analysesById: {},
+  batchAnalysis: null,
+  rejectedFiles: [],
 });
+
+function syncSourceStateFromPool(
+  pool: SourcePoolItem[],
+  base: SourceState,
+  overrides: Partial<SourceState> = {},
+): SourceState {
+  const active =
+    pool.find((item) => item.asset.id === (overrides.activeSourceId ?? base.activeSourceId)) ??
+    pool[0] ??
+    null;
+  const analysesById: Record<string, SourceAnalysisContract> = {};
+  for (const item of pool) {
+    if (item.analysis) analysesById[item.asset.id] = item.analysis;
+  }
+  const anyReady = pool.some((item) => item.file !== null);
+  const anyAnalyzing = pool.some((item) => item.analysisStatus === 'analyzing');
+  const allAnalyzed = pool.length > 0 && pool.every((item) => item.analysisStatus === 'ready');
+
+  return {
+    ...base,
+    pool,
+    activeSourceId: active?.asset.id ?? null,
+    analysesById,
+    status: pool.length === 0 ? 'empty' : anyReady ? 'ready' : 'error',
+    file: active?.file ?? null,
+    asset: active?.asset ?? null,
+    previewUrl: active?.previewUrl ?? null,
+    thumbnailUrl: active?.thumbnailUrl ?? null,
+    progress: pool.length > 0 ? 1 : 0,
+    error: active?.error ?? null,
+    pendingReselect: pool.length > 0 ? null : base.pendingReselect,
+    analysisStatus: anyAnalyzing
+      ? 'analyzing'
+      : allAnalyzed
+        ? 'ready'
+        : (active?.analysisStatus ?? 'idle'),
+    analysisProgress: active?.analysisProgress ?? 0,
+    analysisStage: active?.analysisStage ?? null,
+    analysis: active?.analysis ?? null,
+    ...overrides,
+  };
+}
 
 const errorMessage = (err: unknown): string => (err instanceof Error ? err.message : String(err));
 
@@ -331,6 +409,8 @@ function createInitialState(restoreDraft: boolean): BatchStudioState {
     ...rawConfig,
     colorGradePreset: rawConfig.colorGradePreset ?? DEFAULT_BATCH_CONFIG.colorGradePreset,
     enableSpeedRamp: rawConfig.enableSpeedRamp ?? DEFAULT_BATCH_CONFIG.enableSpeedRamp,
+    multiSourceStrategy:
+      rawConfig.multiSourceStrategy ?? DEFAULT_BATCH_CONFIG.multiSourceStrategy ?? 'cross-mix-all',
     voiceConfig: { ...DEFAULT_VOICE_CONFIG, ...rawConfig.voiceConfig },
     bgmConfig: { ...DEFAULT_BGM_CONFIG, ...rawConfig.bgmConfig },
     brandKit: { ...DEFAULT_BRAND_KIT, ...rawConfig.brandKit },
@@ -387,8 +467,10 @@ function setState(patch: Partial<BatchStudioState>): void {
 function schedulePersist(): void {
   if (persistTimer) clearTimeout(persistTimer);
   persistTimer = setTimeout(() => {
+    const poolAssets = state.source.pool.map((item) => item.asset);
     storage.saveDraft({
       sourceAsset: state.source.asset ?? state.source.pendingReselect,
+      ...(poolAssets.length > 0 ? { sourceAssets: poolAssets } : {}),
       config: state.config,
       scripts: state.scripts,
     });
@@ -411,7 +493,17 @@ function commitInputs(
 }
 
 function revokeSourcePreview(source: SourceState): void {
-  if (source.previewUrl) URL.revokeObjectURL(source.previewUrl);
+  const revoked = new Set<string>();
+  if (source.previewUrl) {
+    URL.revokeObjectURL(source.previewUrl);
+    revoked.add(source.previewUrl);
+  }
+  for (const item of source.pool) {
+    if (item.previewUrl && !revoked.has(item.previewUrl)) {
+      URL.revokeObjectURL(item.previewUrl);
+      revoked.add(item.previewUrl);
+    }
+  }
 }
 
 function subscribe(listener: () => void): () => void {
@@ -556,141 +648,305 @@ export const batchStudioActions = {
     setState({ step });
   },
 
-  // ── Source Asset ──────────────────────────────────────────────────────────
+  // ── Source Asset & Multi-Source MP4 Pool (TASK-017) ───────────────────────
 
   async loadSourceFile(file: File): Promise<ActionResult> {
-    if (!file.name.toLowerCase().endsWith('.mp4') || file.type.toLowerCase() !== 'video/mp4') {
+    return batchStudioActions.addSourceFiles([file]);
+  },
+
+  async addSourceFiles(
+    incomingFiles: readonly File[],
+    options: { replace?: boolean } = {},
+  ): Promise<ActionResult> {
+    if (incomingFiles.length === 0) {
+      return { ok: false, message: 'Chưa có file video nào được chọn.' };
+    }
+
+    const existingPool = options.replace ? [] : [...state.source.pool];
+    const existingKeys = new Set(
+      existingPool.map((item) => `${item.asset.fileName.toLowerCase()}::${item.asset.sizeBytes}`),
+    );
+
+    const invalidFiles: string[] = [];
+    const duplicateFiles: string[] = [];
+    const overflowFiles: string[] = [];
+    const acceptedFiles: File[] = [];
+
+    for (const file of incomingFiles) {
+      const isMp4Ext = file.name.toLowerCase().endsWith('.mp4');
+      const lowerMime = file.type.trim().toLowerCase();
+      const isMp4Mime = lowerMime === 'video/mp4';
+      if (!isMp4Ext || !isMp4Mime) {
+        invalidFiles.push(file.name);
+        continue;
+      }
+      const dedupeKey = `${file.name.toLowerCase()}::${file.size}`;
+      if (existingKeys.has(dedupeKey)) {
+        duplicateFiles.push(file.name);
+        continue;
+      }
+      if (existingPool.length + acceptedFiles.length >= LIMITS.maxSourceAssets) {
+        overflowFiles.push(file.name);
+        continue;
+      }
+      existingKeys.add(dedupeKey);
+      acceptedFiles.push(file);
+    }
+
+    const rejectedNotes: string[] = [];
+    if (invalidFiles.length > 0) {
+      rejectedNotes.push(
+        `Đã bỏ qua ${invalidFiles.length} file không phải .mp4 (video/mp4): ${invalidFiles.join(', ')}`,
+      );
+    }
+    if (duplicateFiles.length > 0) {
+      rejectedNotes.push(
+        `Đã bỏ qua ${duplicateFiles.length} file trùng lặp: ${duplicateFiles.join(', ')}`,
+      );
+    }
+    if (overflowFiles.length > 0) {
+      rejectedNotes.push(
+        `Kho nguồn tối đa ${LIMITS.maxSourceAssets} video — đã bỏ qua: ${overflowFiles.join(', ')}`,
+      );
+    }
+
+    if (acceptedFiles.length === 0) {
+      const msg =
+        rejectedNotes.join(' · ') ||
+        'Chỉ chấp nhận video suộc gốc định dạng .mp4 với MIME type video/mp4.';
+      setState({ source: { ...state.source, rejectedFiles: rejectedNotes } });
       return {
         ok: false,
-        message: 'Chỉ chấp nhận video suộc gốc định dạng .mp4 với MIME type video/mp4.',
+        message: msg,
         issues: [
           {
             path: 'source',
             code: 'format',
-            message: 'Vui lòng chọn file có đuôi .mp4 và MIME type video/mp4.',
+            message: msg,
             severity: 'error',
           },
         ],
       };
     }
+
     const token = ++sourceToken;
     if (analysisAbortController) {
       analysisAbortController.abort();
       analysisAbortController = null;
     }
-    const previous = state.source;
-    revokeSourcePreview(previous);
+
+    if (options.replace) {
+      revokeSourcePreview(state.source);
+      await storage.clearAllSourceBlobs();
+    }
+
+    const workingPool: SourcePoolItem[] = options.replace ? [] : [...state.source.pool];
+    const controller = new AbortController();
+    analysisAbortController = controller;
 
     commitInputs({
-      source: { ...emptySource(previous.pendingReselect), status: 'inspecting', file },
+      source: syncSourceStateFromPool(workingPool, state.source, {
+        status: workingPool.length > 0 ? 'ready' : 'inspecting',
+        rejectedFiles: rejectedNotes,
+        batchAnalysis: {
+          active: true,
+          currentIndex: 1,
+          total: acceptedFiles.length,
+          fileName: acceptedFiles[0]!.name,
+          percent: 0,
+          label: `Đang phân tích video 1/${acceptedFiles.length}: ${acceptedFiles[0]!.name} (0%)`,
+        },
+      }),
     });
     setState({ planOverrides: {} });
 
+    let addedCount = 0;
+    const failedFiles: string[] = [];
+
     try {
-      const rawMeta = await inspectSourceFile(file);
-      const thumbnailUrl = await captureThumbnail(file, Math.min(1, rawMeta.durationSec / 2));
-      if (token !== sourceToken) return { ok: false, message: 'Đã chuyển sang chọn file khác.' };
+      // Strictly sequential inspection + deep analysis to avoid blowing up browser video decoder RAM.
+      for (let idx = 0; idx < acceptedFiles.length; idx += 1) {
+        if (token !== sourceToken || controller.signal.aborted) {
+          return { ok: false, message: 'Đã dừng nạp kho video nguồn.' };
+        }
+        const file = acceptedFiles[idx]!;
+        const stepNo = idx + 1;
+        const totalSteps = acceptedFiles.length;
 
-      const validated = validateSourceAssetContract(rawMeta);
-      const isSameAsDraft = previous.pendingReselect?.id === rawMeta.id;
-
-      commitInputs({
-        source: {
-          status: validated.ok ? 'ready' : 'error',
-          file,
-          asset: validated.ok ? validated.value : (rawMeta as SourceAssetContract),
-          previewUrl: URL.createObjectURL(file),
-          thumbnailUrl,
-          progress: 1,
-          error: validated.ok ? null : 'Video suộc gốc chưa đạt DATA-CONTRACT.',
-          pendingReselect: null,
-          analysisStatus: validated.ok ? 'analyzing' : 'idle',
-          analysisProgress: 0,
-          analysisStage: validated.ok ? 'Đang quét chuyển cảnh & chất lượng suộc gốc…' : null,
-          analysis: null,
-        },
-      });
-
-      if (!validated.ok) {
-        return {
-          ok: false,
-          message: 'Video suộc gốc không đạt yêu cầu DATA-CONTRACT.',
-          issues: validated.issues,
-        };
-      }
-
-      // Launch deep source analysis asynchronously with AbortSignal cancellation.
-      const controller = new AbortController();
-      analysisAbortController = controller;
-      let lastBucket = -1;
-      void analyzeSourceVideo({
-        sourceId: validated.value.id,
-        file,
-        durationSec: validated.value.durationSec,
-        signal: controller.signal,
-        onAnalyzeProgress: (ratio, stageLabel) => {
-          if (token !== sourceToken) return;
-          const bucket = Math.floor(ratio * 50);
-          if (bucket !== lastBucket || ratio >= 1) {
-            lastBucket = bucket;
-            setState({
-              source: {
-                ...state.source,
-                analysisStatus: 'analyzing',
-                analysisProgress: ratio,
-                analysisStage: stageLabel ?? state.source.analysisStage,
-              },
-            });
-          }
-        },
-      })
-        .then((analysis) => {
-          if (token !== sourceToken) return;
-          setState({
-            source: {
-              ...state.source,
-              analysisStatus: 'ready',
-              analysisProgress: 1,
-              analysisStage: 'Hoàn tất phân tích suộc gốc',
-              analysis,
+        setState({
+          source: syncSourceStateFromPool(workingPool, state.source, {
+            status: workingPool.length > 0 ? 'ready' : 'inspecting',
+            rejectedFiles: rejectedNotes,
+            batchAnalysis: {
+              active: true,
+              currentIndex: stepNo,
+              total: totalSteps,
+              fileName: file.name,
+              percent: 5,
+              label: `Đang đọc metadata video ${stepNo}/${totalSteps}: ${file.name} (5%)`,
             },
-          });
-        })
-        .catch((err: unknown) => {
-          if (token !== sourceToken || err instanceof SourceAnalysisAbortedError) return;
-          setState({
-            source: {
-              ...state.source,
-              analysisStatus: 'error',
-              analysisProgress: 0,
-              analysisStage: errorMessage(err),
-              analysis: null,
-            },
-          });
-        })
-        .finally(() => {
-          if (analysisAbortController === controller) {
-            analysisAbortController = null;
-          }
+          }),
         });
 
+        try {
+          const rawMeta = await inspectSourceFile(file);
+          const thumbnailUrl = await captureThumbnail(file, Math.min(1, rawMeta.durationSec / 2));
+          if (token !== sourceToken || controller.signal.aborted) {
+            return { ok: false, message: 'Đã chuyển sang phiên chọn file khác.' };
+          }
+          const validated = validateSourceAssetContract(rawMeta);
+          if (!validated.ok) {
+            failedFiles.push(`${file.name} (${validated.issues[0]?.message ?? 'không đạt chuẩn'})`);
+            continue;
+          }
+
+          await storage.saveSourceBlobById(validated.value.id, file, validated.value.fileName);
+          const previewUrl =
+            typeof URL !== 'undefined' && typeof URL.createObjectURL === 'function'
+              ? URL.createObjectURL(file)
+              : null;
+
+          const newItem: SourcePoolItem = {
+            asset: validated.value,
+            file,
+            previewUrl,
+            thumbnailUrl,
+            analysisStatus: 'analyzing',
+            analysisProgress: 0,
+            analysisStage: `Đang phân tích video ${stepNo}/${totalSteps}: ${file.name} (0%)`,
+            analysis: null,
+            error: null,
+          };
+          workingPool.push(newItem);
+          addedCount += 1;
+
+          commitInputs({
+            source: syncSourceStateFromPool(workingPool, state.source, {
+              activeSourceId: state.source.activeSourceId ?? validated.value.id,
+              rejectedFiles: rejectedNotes,
+              batchAnalysis: {
+                active: true,
+                currentIndex: stepNo,
+                total: totalSteps,
+                fileName: file.name,
+                percent: 10,
+                label: `Đang phân tích video ${stepNo}/${totalSteps}: ${file.name} (10%)`,
+              },
+            }),
+          });
+
+          let lastBucket = -1;
+          const analysis = await analyzeSourceVideo({
+            sourceId: validated.value.id,
+            file,
+            durationSec: validated.value.durationSec,
+            signal: controller.signal,
+            onAnalyzeProgress: (ratio) => {
+              if (token !== sourceToken) return;
+              const pct = Math.round(ratio * 100);
+              const bucket = Math.floor(ratio * 25);
+              if (bucket !== lastBucket || ratio >= 1) {
+                lastBucket = bucket;
+                const label = `Đang phân tích video ${stepNo}/${totalSteps}: ${file.name} (${pct}%)`;
+                newItem.analysisProgress = ratio;
+                newItem.analysisStage = label;
+                setState({
+                  source: syncSourceStateFromPool([...workingPool], state.source, {
+                    rejectedFiles: rejectedNotes,
+                    batchAnalysis: {
+                      active: true,
+                      currentIndex: stepNo,
+                      total: totalSteps,
+                      fileName: file.name,
+                      percent: pct,
+                      label,
+                    },
+                  }),
+                });
+              }
+            },
+          });
+
+          if (token !== sourceToken)
+            return { ok: false, message: 'Đã chuyển sang chọn file khác.' };
+          newItem.analysisStatus = 'ready';
+          newItem.analysisProgress = 1;
+          newItem.analysisStage = 'Hoàn tất phân tích';
+          newItem.analysis = analysis;
+
+          commitInputs({
+            source: syncSourceStateFromPool([...workingPool], state.source, {
+              rejectedFiles: rejectedNotes,
+              batchAnalysis: stepNo < totalSteps ? state.source.batchAnalysis : null,
+            }),
+          });
+        } catch (err) {
+          if (err instanceof SourceAnalysisAbortedError || controller.signal.aborted) {
+            return { ok: false, message: 'Đã huỷ phân tích video nguồn.' };
+          }
+          failedFiles.push(`${file.name} (${errorMessage(err)})`);
+        }
+      }
+
+      const finalNotes = [
+        ...rejectedNotes,
+        ...(failedFiles.length > 0 ? [`Không đọc được: ${failedFiles.join(', ')}`] : []),
+      ];
+      commitInputs({
+        source: syncSourceStateFromPool([...workingPool], state.source, {
+          batchAnalysis: null,
+          rejectedFiles: finalNotes,
+        }),
+      });
+
+      if (addedCount === 0) {
+        return {
+          ok: false,
+          message: finalNotes.join(' · ') || 'Không nạp được video MP4 nào.',
+        };
+      }
+      const successMsg =
+        addedCount === 1
+          ? `Đã nạp & phân tích video "${workingPool[workingPool.length - 1]?.asset.fileName}" (tổng ${workingPool.length} video trong kho).`
+          : `Đã nạp & phân tích ${addedCount} video .MP4 (tổng ${workingPool.length} video trong kho).`;
       return {
         ok: true,
-        message: isSameAsDraft
-          ? `Đã khôi phục phiên với video "${validated.value.fileName}".`
-          : `Đã nạp video nguồn "${validated.value.fileName}".`,
+        message: finalNotes.length > 0 ? `${successMsg} ${finalNotes.join(' · ')}` : successMsg,
       };
-    } catch (err) {
-      if (token !== sourceToken) return { ok: false, message: 'Đã chuyển sang chọn file khác.' };
-      commitInputs({
-        source: {
-          ...emptySource(previous.pendingReselect),
-          status: 'error',
-          error: errorMessage(err),
-        },
-      });
-      return { ok: false, message: errorMessage(err) };
+    } finally {
+      if (analysisAbortController === controller) {
+        analysisAbortController = null;
+      }
     }
+  },
+
+  selectActiveSource(sourceAssetId: string): void {
+    if (!state.source.pool.some((item) => item.asset.id === sourceAssetId)) return;
+    setState({
+      source: syncSourceStateFromPool(state.source.pool, state.source, {
+        activeSourceId: sourceAssetId,
+      }),
+    });
+  },
+
+  async removeSourceFromPool(sourceAssetId: string): Promise<void> {
+    const target = state.source.pool.find((item) => item.asset.id === sourceAssetId);
+    if (!target) return;
+    if (target.previewUrl) URL.revokeObjectURL(target.previewUrl);
+    await storage.deleteSourceBlobById(sourceAssetId);
+    const remaining = state.source.pool.filter((item) => item.asset.id !== sourceAssetId);
+    commitInputs({
+      source:
+        remaining.length === 0
+          ? emptySource()
+          : syncSourceStateFromPool(remaining, state.source, {
+              activeSourceId:
+                state.source.activeSourceId === sourceAssetId
+                  ? remaining[0]!.asset.id
+                  : state.source.activeSourceId,
+            }),
+    });
+    setState({ planOverrides: {} });
   },
 
   /** Generates a synthetic demo source video in-browser and loads fixture config + scripts. */
@@ -717,7 +973,7 @@ export const batchStudioActions = {
         },
       });
       if (token !== sourceToken) return { ok: false, message: 'Đã huỷ tạo video mẫu.' };
-      return await batchStudioActions.loadSourceFile(file);
+      return await batchStudioActions.addSourceFiles([file], { replace: true });
     } catch (err) {
       commitInputs({ source: { ...emptySource(), status: 'error', error: errorMessage(err) } });
       return { ok: false, message: errorMessage(err) };
@@ -731,7 +987,9 @@ export const batchStudioActions = {
       analysisAbortController = null;
     }
     revokeSourcePreview(state.source);
+    void storage.clearAllSourceBlobs();
     commitInputs({ source: emptySource() });
+    setState({ planOverrides: {} });
   },
 
   // ── Batch Config & Scripts ────────────────────────────────────────────────
@@ -755,6 +1013,7 @@ export const batchStudioActions = {
       patch.videoCount !== undefined ||
       patch.colorGradePreset !== undefined ||
       patch.enableSpeedRamp !== undefined ||
+      patch.multiSourceStrategy !== undefined ||
       patch.seed !== undefined;
     commitInputs({ config, scripts: nextScripts });
     if (shouldClearOverrides) {
@@ -880,11 +1139,16 @@ export const batchStudioActions = {
 
   previewEditPlans(): VideoEditPlanContract[] {
     if (!state.source.asset || state.scripts.length === 0) return [];
+    const poolAssets = state.source.pool.map((item) => item.asset);
     const basePlans = buildUniqueEditPlans({
       sourceDurationSec: state.source.asset.durationSec,
       scripts: state.scripts,
       seed: state.config.seed,
       sourceAnalysis: state.source.analysis,
+      sourceAssets: poolAssets.length > 0 ? poolAssets : undefined,
+      sourceAnalyses:
+        Object.keys(state.source.analysesById).length > 0 ? state.source.analysesById : undefined,
+      multiSourceStrategy: state.config.multiSourceStrategy,
       colorGradePreset: state.config.colorGradePreset,
       enableSpeedRamp: state.config.enableSpeedRamp,
     });
@@ -907,6 +1171,7 @@ export const batchStudioActions = {
       return { ok: false, message: `Không tìm thấy video #${slotIndex + 1}.` };
     }
     const currentPlans = batchStudioActions.previewEditPlans();
+    const poolAssets = state.source.pool.map((item) => item.asset);
     reshuffleNonce += 1;
     const nextSeed = state.config.seed + reshuffleNonce * 97 + slotIndex * 31;
     const reshuffled = reshuffleSingleVideoPlan(
@@ -918,6 +1183,10 @@ export const batchStudioActions = {
       {
         colorGradePreset: state.config.colorGradePreset,
         enableSpeedRamp: state.config.enableSpeedRamp,
+        sourceAssets: poolAssets.length > 0 ? poolAssets : undefined,
+        sourceAnalyses:
+          Object.keys(state.source.analysesById).length > 0 ? state.source.analysesById : undefined,
+        multiSourceStrategy: state.config.multiSourceStrategy,
       },
     );
     setState({
@@ -1189,11 +1458,16 @@ export const batchStudioActions = {
         script.contentText.trim() ||
         [script.hook, script.body, script.caption].filter(Boolean).join(' ').trim(),
     }));
+    const poolAssets = state.source.pool.map((item) => item.asset);
+    const hasAnalyses = Object.keys(state.source.analysesById).length > 0;
     const basePlans = buildUniqueEditPlans({
       sourceDurationSec: state.source.asset.durationSec,
       scripts,
       seed: state.config.seed,
       sourceAnalysis: state.source.analysis,
+      sourceAssets: poolAssets.length > 0 ? poolAssets : undefined,
+      sourceAnalyses: hasAnalyses ? state.source.analysesById : undefined,
+      multiSourceStrategy: state.config.multiSourceStrategy,
       colorGradePreset: state.config.colorGradePreset,
       enableSpeedRamp: state.config.enableSpeedRamp,
     });
@@ -1210,6 +1484,8 @@ export const batchStudioActions = {
       id: `batch_${Date.now().toString(36)}_${crypto.randomUUID().slice(0, 8)}`,
       createdAt: new Date().toISOString(),
       source: state.source.asset,
+      ...(poolAssets.length > 0 ? { sourceAssets: poolAssets } : {}),
+      ...(hasAnalyses ? { sourceAnalyses: state.source.analysesById } : {}),
       config: state.config,
       scripts,
       editPlans,
@@ -1233,10 +1509,20 @@ export const batchStudioActions = {
       };
     }
     try {
+      const sourceBlobsById: Record<string, Blob> = {};
+      for (const item of state.source.pool) {
+        if (item.file) sourceBlobsById[item.asset.id] = item.file;
+      }
+      if (state.source.asset && state.source.file && !sourceBlobsById[state.source.asset.id]) {
+        sourceBlobsById[state.source.asset.id] = state.source.file;
+      }
       engine.load(prepared.value, state.source.file, {
+        sourceBlobsById,
         bgmSource: state.bgm.blob,
         logoSource: state.logo.blob,
         sourceAnalysis: state.source.analysis,
+        sourceAnalyses:
+          Object.keys(state.source.analysesById).length > 0 ? state.source.analysesById : undefined,
       });
       setState({ step: 'run' });
       return await executeQueue(prepared.value);

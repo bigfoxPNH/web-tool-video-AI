@@ -57,6 +57,7 @@ export const FIXTURE_BATCH_CONFIG: Readonly<BatchConfigContract> = Object.freeze
   voiceConfig: Object.freeze({ ...DEFAULT_VOICE_CONFIG }),
   bgmConfig: Object.freeze({ ...DEFAULT_BGM_CONFIG }),
   brandKit: Object.freeze({ ...DEFAULT_BRAND_KIT }),
+  multiSourceStrategy: 'cross-mix-all',
 });
 
 /** 3. Golden `VideoScriptItem[]` (contiguous `slotIndex` 0..2, fits 6s clips cleanly). */
