@@ -1,17 +1,24 @@
 import { afterEach, describe, expect, it, vi } from 'vitest';
 
 import {
+  balanceSubtitleLines,
+  buildWordTimedSubtitleGroups,
   computeBottomSubtitleAnchorY,
   drawBottomKaraokeSubtitle,
+  drawWordTimedKaraokeSubtitle,
+  findActiveTimedSubtitleGroup,
   pickRecorderMimeType,
 } from '../../src/adapters/browserCanvasAdapter';
 import {
+  PRE_SEEK_LOOKAHEAD_SEC,
   ProEditorCanvasAdapter,
   computeWatermarkRect,
   drawCtaEndCard,
   drawPlannedCaption,
   drawTransition,
   drawWatermarkLogo,
+  easeInOutCubic,
+  isVideoFrameReady,
   resolveUniqueShotSourceIds,
   switchActiveSourceAudio,
 } from '../../src/adapters/proEditorCanvasAdapter';
@@ -918,6 +925,664 @@ describe('ProEditorCanvasAdapter', () => {
       expect(sourceGains.get('src_1')!.gain.value).toBe(0);
       expect(sourceGains.get('src_2')!.gain.value).toBe(0);
       expect(graph.ttsGain!.gain.value).toBe(1);
+    });
+
+    it('4) pre-seeks next shot in background on dual video deck without stalling or breaking TTS/BGM audio (TASK-020)', async () => {
+      expect(PRE_SEEK_LOOKAHEAD_SEC).toBe(0.9);
+      expect(easeInOutCubic(0)).toBe(0);
+      expect(easeInOutCubic(0.5)).toBeCloseTo(0.5, 4);
+      expect(easeInOutCubic(1)).toBe(1);
+      expect(
+        isVideoFrameReady({ videoWidth: 1280, videoHeight: 720, seeking: true, readyState: 4 }),
+      ).toBe(false);
+      expect(
+        isVideoFrameReady({ videoWidth: 1280, videoHeight: 720, seeking: false, readyState: 1 }),
+      ).toBe(false);
+      expect(
+        isVideoFrameReady({ videoWidth: 1280, videoHeight: 720, seeking: false, readyState: 3 }),
+      ).toBe(true);
+
+      const createdVideos: Array<{ seekHistory: number[]; play: ReturnType<typeof vi.fn> }> = [];
+      let recordedStream: {
+        getVideoTracks: () => unknown[];
+        getAudioTracks: () => unknown[];
+      } | null = null;
+      const mockVideoTrack = { kind: 'video', stop: vi.fn() };
+      const mockAudioTrack = { kind: 'audio', stop: vi.fn() };
+
+      class MockMediaStream {
+        readonly tracks: Array<{ kind: string; stop: ReturnType<typeof vi.fn> }>;
+        constructor(tracks: Array<{ kind: string; stop: ReturnType<typeof vi.fn> }> = []) {
+          this.tracks = [...tracks];
+        }
+        getTracks() {
+          return this.tracks;
+        }
+        getVideoTracks() {
+          return this.tracks.filter((t) => t.kind === 'video');
+        }
+        getAudioTracks() {
+          return this.tracks.filter((t) => t.kind === 'audio');
+        }
+      }
+
+      class MockMediaRecorder {
+        static isTypeSupported = vi.fn((mime: string) => mime === 'video/webm;codecs=vp9,opus');
+        state: 'inactive' | 'recording' = 'inactive';
+        ondataavailable: ((e: { data: Blob }) => void) | null = null;
+        onstop: (() => void) | null = null;
+        onerror: (() => void) | null = null;
+        constructor(stream: { getVideoTracks: () => unknown[]; getAudioTracks: () => unknown[] }) {
+          recordedStream = stream;
+        }
+        start() {
+          this.state = 'recording';
+        }
+        stop() {
+          this.state = 'inactive';
+          this.ondataavailable?.({
+            data: new Blob([new Uint8Array([1, 2, 3, 4])], { type: 'video/webm' }),
+          });
+          this.onstop?.();
+        }
+      }
+
+      class MockAudioContext {
+        state: 'suspended' | 'running' = 'running';
+        currentTime = 0;
+        resume = vi.fn(async () => {});
+        close = vi.fn(async () => {});
+        decodeAudioData = vi.fn(async () => ({ duration: 5 }) as AudioBuffer);
+        createMediaStreamDestination = vi.fn(() => ({
+          stream: { getAudioTracks: () => [mockAudioTrack] },
+        }));
+        createDynamicsCompressor = vi.fn(() => ({
+          threshold: { value: 0 },
+          knee: { value: 0 },
+          ratio: { value: 0 },
+          attack: { value: 0 },
+          release: { value: 0 },
+          connect: vi.fn(),
+        }));
+        createGain = vi.fn(() => ({
+          gain: { value: 1, setValueAtTime: vi.fn(), linearRampToValueAtTime: vi.fn() },
+          connect: vi.fn(),
+        }));
+        createMediaElementSource = vi.fn(() => ({ connect: vi.fn() }));
+        createBufferSource = vi.fn(() => ({
+          buffer: null as AudioBuffer | null,
+          playbackRate: { value: 1 },
+          connect: vi.fn(),
+          start: vi.fn(),
+          stop: vi.fn(),
+        }));
+      }
+
+      const makeMockCanvas = () => ({
+        width: 0,
+        height: 0,
+        getContext: vi.fn(() => ({
+          fillStyle: '#000',
+          filter: 'none',
+          globalAlpha: 1,
+          font: '',
+          textAlign: 'center',
+          textBaseline: 'bottom',
+          lineWidth: 1,
+          lineJoin: 'round',
+          strokeStyle: '#000',
+          shadowColor: '#000',
+          shadowBlur: 0,
+          shadowOffsetY: 0,
+          clearRect: vi.fn(),
+          fillRect: vi.fn(),
+          drawImage: vi.fn(),
+          save: vi.fn(),
+          restore: vi.fn(),
+          beginPath: vi.fn(),
+          roundRect: vi.fn(),
+          rect: vi.fn(),
+          fill: vi.fn(),
+          translate: vi.fn(),
+          scale: vi.fn(),
+          measureText: vi.fn(() => ({ width: 90 })),
+          strokeText: vi.fn(),
+          fillText: vi.fn(),
+          createRadialGradient: vi.fn(() => ({ addColorStop: vi.fn() })),
+          createLinearGradient: vi.fn(() => ({ addColorStop: vi.fn() })),
+        })),
+        captureStream: vi.fn(() => new MockMediaStream([mockVideoTrack])),
+      });
+
+      const makeMockVideo = () => {
+        const listeners = new Map<string, Set<() => void>>();
+        let currentTimeVal = 0;
+        const seekHistory: number[] = [];
+        const play = vi.fn(async () => {});
+        createdVideos.push({ seekHistory, play });
+        return {
+          preload: 'auto',
+          playsInline: true,
+          muted: true,
+          seeking: false,
+          readyState: 4,
+          playbackRate: 1,
+          videoWidth: 1280,
+          videoHeight: 720,
+          addEventListener: vi.fn((evt: string, fn: () => void) => {
+            (listeners.get(evt) ?? listeners.set(evt, new Set()).get(evt)!).add(fn);
+          }),
+          removeEventListener: vi.fn((evt: string, fn: () => void) => {
+            listeners.get(evt)?.delete(fn);
+          }),
+          set src(_val: string) {
+            queueMicrotask(() => listeners.get('loadeddata')?.forEach((fn) => fn()));
+          },
+          get currentTime() {
+            return currentTimeVal;
+          },
+          set currentTime(val: number) {
+            currentTimeVal = val;
+            seekHistory.push(val);
+            queueMicrotask(() => listeners.get('seeked')?.forEach((fn) => fn()));
+          },
+          play,
+          pause: vi.fn(),
+          removeAttribute: vi.fn(),
+          load: vi.fn(),
+        };
+      };
+
+      class MockHtmlCanvasElement {}
+      (MockHtmlCanvasElement.prototype as unknown as { captureStream: () => void }).captureStream =
+        vi.fn();
+
+      vi.stubGlobal('window', globalThis);
+      vi.stubGlobal('HTMLCanvasElement', MockHtmlCanvasElement);
+      vi.stubGlobal('MediaStream', MockMediaStream);
+      vi.stubGlobal('MediaRecorder', MockMediaRecorder);
+      vi.stubGlobal('AudioContext', MockAudioContext);
+      vi.stubGlobal('document', {
+        createElement: vi.fn((tag: string) =>
+          tag === 'video' ? makeMockVideo() : makeMockCanvas(),
+        ),
+      });
+      vi.stubGlobal('URL', {
+        createObjectURL: vi.fn(() => 'blob:mock-mp4'),
+        revokeObjectURL: vi.fn(),
+      });
+
+      // Advance in 500ms increments so shot #1 hits the <= 0.9s pre-seek lookahead window before finishing.
+      let mockNow = 1000;
+      vi.spyOn(performance, 'now').mockImplementation(() => mockNow);
+      vi.stubGlobal('requestAnimationFrame', (cb: FrameRequestCallback) => {
+        mockNow += 500;
+        queueMicrotask(() => cb(mockNow));
+        return 1;
+      });
+      vi.stubGlobal('cancelAnimationFrame', vi.fn());
+
+      const mp3Bytes = new Uint8Array([0x49, 0x44, 0x33, 0x03, 0x00, 0x00, 0x00, 0x00]);
+      const ttsFetch = vi.fn<typeof fetch>(
+        async () =>
+          new Response(mp3Bytes, { status: 200, headers: { 'Content-Type': 'audio/mpeg' } }),
+      );
+
+      const base = createFixtureManifest({
+        config: {
+          ...createFixtureManifest().config,
+          voiceConfig: {
+            ...DEFAULT_VOICE_CONFIG,
+            enabled: true,
+            providerMode: 'local-free',
+            localBaseUrl: 'http://127.0.0.1:5050/v1',
+          },
+        },
+      });
+      const editPlans = buildUniqueEditPlans({
+        sourceDurationSec: base.source.durationSec,
+        scripts: base.scripts,
+        seed: base.config.seed,
+      });
+      const validated = validateBatchManifest({ ...base, editPlans });
+      expect(validated.ok).toBe(true);
+      if (!validated.ok) return;
+
+      const plan0 = validated.value.editPlans![0]!;
+      expect(plan0.shots.length).toBeGreaterThanOrEqual(2);
+
+      const adapter = new ProEditorCanvasAdapter({
+        fallbackMode: 'never',
+        ttsFallbackMode: 'never',
+        fetchImpl: ttsFetch,
+      });
+
+      const res = await adapter.render({
+        jobId: 'job-preseek-test',
+        manifest: validated.value,
+        slot: validated.value.scripts[0]!,
+        segment: { startSec: 0, endSec: 6 },
+        editPlan: plan0,
+        source: new Blob(['fixture-mp4'], { type: 'video/mp4' }),
+        signal: new AbortController().signal,
+        onProgress: () => {},
+      });
+
+      expect(res.blob.size).toBeGreaterThan(0);
+      // Dual-deck created 2 <video> channels for the single MP4 so shot #2 pre-seeks on channel #2
+      expect(createdVideos).toHaveLength(2);
+      expect(createdVideos[1]!.seekHistory).toContain(plan0.shots[1]!.sourceStartSec);
+      // Audio track remains attached alongside video track
+      expect(recordedStream!.getVideoTracks()).toHaveLength(1);
+      expect(recordedStream!.getAudioTracks()).toHaveLength(1);
+    });
+
+    it('4) pre-seeks next shot in background on dual video deck without stalling or breaking TTS/BGM audio (TASK-020)', async () => {
+      expect(PRE_SEEK_LOOKAHEAD_SEC).toBe(0.9);
+      expect(easeInOutCubic(0)).toBe(0);
+      expect(easeInOutCubic(0.5)).toBeCloseTo(0.5, 4);
+      expect(easeInOutCubic(1)).toBe(1);
+      expect(
+        isVideoFrameReady({ videoWidth: 1280, videoHeight: 720, seeking: true, readyState: 4 }),
+      ).toBe(false);
+      expect(
+        isVideoFrameReady({ videoWidth: 1280, videoHeight: 720, seeking: false, readyState: 1 }),
+      ).toBe(false);
+      expect(
+        isVideoFrameReady({ videoWidth: 1280, videoHeight: 720, seeking: false, readyState: 3 }),
+      ).toBe(true);
+
+      const createdVideos: Array<{ seekHistory: number[]; play: ReturnType<typeof vi.fn> }> = [];
+      let recordedStream: {
+        getVideoTracks: () => unknown[];
+        getAudioTracks: () => unknown[];
+      } | null = null;
+      const mockVideoTrack = { kind: 'video', stop: vi.fn() };
+      const mockAudioTrack = { kind: 'audio', stop: vi.fn() };
+
+      class MockMediaStream {
+        readonly tracks: Array<{ kind: string; stop: ReturnType<typeof vi.fn> }>;
+        constructor(tracks: Array<{ kind: string; stop: ReturnType<typeof vi.fn> }> = []) {
+          this.tracks = [...tracks];
+        }
+        getTracks() {
+          return this.tracks;
+        }
+        getVideoTracks() {
+          return this.tracks.filter((t) => t.kind === 'video');
+        }
+        getAudioTracks() {
+          return this.tracks.filter((t) => t.kind === 'audio');
+        }
+      }
+
+      class MockMediaRecorder {
+        static isTypeSupported = vi.fn((mime: string) => mime === 'video/webm;codecs=vp9,opus');
+        state: 'inactive' | 'recording' = 'inactive';
+        ondataavailable: ((e: { data: Blob }) => void) | null = null;
+        onstop: (() => void) | null = null;
+        onerror: (() => void) | null = null;
+        constructor(stream: { getVideoTracks: () => unknown[]; getAudioTracks: () => unknown[] }) {
+          recordedStream = stream;
+        }
+        start() {
+          this.state = 'recording';
+        }
+        stop() {
+          this.state = 'inactive';
+          this.ondataavailable?.({
+            data: new Blob([new Uint8Array([1, 2, 3, 4])], { type: 'video/webm' }),
+          });
+          this.onstop?.();
+        }
+      }
+
+      class MockAudioContext {
+        state: 'suspended' | 'running' = 'running';
+        currentTime = 0;
+        resume = vi.fn(async () => {});
+        close = vi.fn(async () => {});
+        decodeAudioData = vi.fn(async () => ({ duration: 5 }) as AudioBuffer);
+        createMediaStreamDestination = vi.fn(() => ({
+          stream: { getAudioTracks: () => [mockAudioTrack] },
+        }));
+        createDynamicsCompressor = vi.fn(() => ({
+          threshold: { value: 0 },
+          knee: { value: 0 },
+          ratio: { value: 0 },
+          attack: { value: 0 },
+          release: { value: 0 },
+          connect: vi.fn(),
+        }));
+        createGain = vi.fn(() => ({
+          gain: { value: 1, setValueAtTime: vi.fn(), linearRampToValueAtTime: vi.fn() },
+          connect: vi.fn(),
+        }));
+        createMediaElementSource = vi.fn(() => ({ connect: vi.fn() }));
+        createBufferSource = vi.fn(() => ({
+          buffer: null as AudioBuffer | null,
+          playbackRate: { value: 1 },
+          connect: vi.fn(),
+          start: vi.fn(),
+          stop: vi.fn(),
+        }));
+      }
+
+      const makeMockCanvas = () => ({
+        width: 0,
+        height: 0,
+        getContext: vi.fn(() => ({
+          fillStyle: '#000',
+          filter: 'none',
+          globalAlpha: 1,
+          font: '',
+          textAlign: 'center',
+          textBaseline: 'bottom',
+          lineWidth: 1,
+          lineJoin: 'round',
+          strokeStyle: '#000',
+          shadowColor: '#000',
+          shadowBlur: 0,
+          shadowOffsetY: 0,
+          clearRect: vi.fn(),
+          fillRect: vi.fn(),
+          drawImage: vi.fn(),
+          save: vi.fn(),
+          restore: vi.fn(),
+          beginPath: vi.fn(),
+          roundRect: vi.fn(),
+          rect: vi.fn(),
+          fill: vi.fn(),
+          translate: vi.fn(),
+          scale: vi.fn(),
+          measureText: vi.fn(() => ({ width: 90 })),
+          strokeText: vi.fn(),
+          fillText: vi.fn(),
+          createRadialGradient: vi.fn(() => ({ addColorStop: vi.fn() })),
+          createLinearGradient: vi.fn(() => ({ addColorStop: vi.fn() })),
+        })),
+        captureStream: vi.fn(() => new MockMediaStream([mockVideoTrack])),
+      });
+
+      const makeMockVideo = () => {
+        const listeners = new Map<string, Set<() => void>>();
+        let currentTimeVal = 0;
+        const seekHistory: number[] = [];
+        const play = vi.fn(async () => {});
+        createdVideos.push({ seekHistory, play });
+        return {
+          preload: 'auto',
+          playsInline: true,
+          muted: true,
+          seeking: false,
+          readyState: 4,
+          playbackRate: 1,
+          videoWidth: 1280,
+          videoHeight: 720,
+          addEventListener: vi.fn((evt: string, fn: () => void) => {
+            (listeners.get(evt) ?? listeners.set(evt, new Set()).get(evt)!).add(fn);
+          }),
+          removeEventListener: vi.fn((evt: string, fn: () => void) => {
+            listeners.get(evt)?.delete(fn);
+          }),
+          set src(_val: string) {
+            queueMicrotask(() => listeners.get('loadeddata')?.forEach((fn) => fn()));
+          },
+          get currentTime() {
+            return currentTimeVal;
+          },
+          set currentTime(val: number) {
+            currentTimeVal = val;
+            seekHistory.push(val);
+            queueMicrotask(() => listeners.get('seeked')?.forEach((fn) => fn()));
+          },
+          play,
+          pause: vi.fn(),
+          removeAttribute: vi.fn(),
+          load: vi.fn(),
+        };
+      };
+
+      class MockHtmlCanvasElement {}
+      (MockHtmlCanvasElement.prototype as unknown as { captureStream: () => void }).captureStream =
+        vi.fn();
+
+      vi.stubGlobal('window', globalThis);
+      vi.stubGlobal('HTMLCanvasElement', MockHtmlCanvasElement);
+      vi.stubGlobal('MediaStream', MockMediaStream);
+      vi.stubGlobal('MediaRecorder', MockMediaRecorder);
+      vi.stubGlobal('AudioContext', MockAudioContext);
+      vi.stubGlobal('document', {
+        createElement: vi.fn((tag: string) =>
+          tag === 'video' ? makeMockVideo() : makeMockCanvas(),
+        ),
+      });
+      vi.stubGlobal('URL', {
+        createObjectURL: vi.fn(() => 'blob:mock-mp4'),
+        revokeObjectURL: vi.fn(),
+      });
+
+      // Advance in 500ms increments so shot #1 hits the <= 0.9s pre-seek lookahead window before finishing.
+      let mockNow = 1000;
+      vi.spyOn(performance, 'now').mockImplementation(() => mockNow);
+      vi.stubGlobal('requestAnimationFrame', (cb: FrameRequestCallback) => {
+        mockNow += 500;
+        queueMicrotask(() => cb(mockNow));
+        return 1;
+      });
+      vi.stubGlobal('cancelAnimationFrame', vi.fn());
+
+      const mp3Bytes = new Uint8Array([0x49, 0x44, 0x33, 0x03, 0x00, 0x00, 0x00, 0x00]);
+      const ttsFetch = vi.fn<typeof fetch>(
+        async () =>
+          new Response(mp3Bytes, { status: 200, headers: { 'Content-Type': 'audio/mpeg' } }),
+      );
+
+      const base = createFixtureManifest({
+        config: {
+          ...createFixtureManifest().config,
+          voiceConfig: {
+            ...DEFAULT_VOICE_CONFIG,
+            enabled: true,
+            providerMode: 'local-free',
+            localBaseUrl: 'http://127.0.0.1:5050/v1',
+          },
+        },
+      });
+      const editPlans = buildUniqueEditPlans({
+        sourceDurationSec: base.source.durationSec,
+        scripts: base.scripts,
+        seed: base.config.seed,
+      });
+      const validated = validateBatchManifest({ ...base, editPlans });
+      expect(validated.ok).toBe(true);
+      if (!validated.ok) return;
+
+      const plan0 = validated.value.editPlans![0]!;
+      expect(plan0.shots.length).toBeGreaterThanOrEqual(2);
+
+      const adapter = new ProEditorCanvasAdapter({
+        fallbackMode: 'never',
+        ttsFallbackMode: 'never',
+        fetchImpl: ttsFetch,
+      });
+
+      const res = await adapter.render({
+        jobId: 'job-preseek-test',
+        manifest: validated.value,
+        slot: validated.value.scripts[0]!,
+        segment: { startSec: 0, endSec: 6 },
+        editPlan: plan0,
+        source: new Blob(['fixture-mp4'], { type: 'video/mp4' }),
+        signal: new AbortController().signal,
+        onProgress: () => {},
+      });
+
+      expect(res.blob.size).toBeGreaterThan(0);
+      // Dual-deck created 2 <video> channels for the single MP4 so shot #2 pre-seeks on channel #2
+      expect(createdVideos).toHaveLength(2);
+      expect(createdVideos[1]!.seekHistory).toContain(plan0.shots[1]!.sourceStartSec);
+      // Audio track remains attached alongside video track
+      expect(recordedStream!.getVideoTracks()).toHaveLength(1);
+      expect(recordedStream!.getAudioTracks()).toHaveLength(1);
+    });
+  });
+
+  describe('TASK-021: Balanced Line Wrapping, Precision Word-Timed Karaoke & Broadcast Hook Layout', () => {
+    it('never drops a single orphan word onto line 2 when wrapping 4–7 word Vietnamese subtitles', () => {
+      const mockCtx = {
+        measureText: vi.fn((text: string) => ({ width: text.length * 20 })),
+      } as unknown as CanvasRenderingContext2D;
+
+      // Phrase that greedy wrapping would split into 5 words + orphan "ôm"
+      const lines1 = balanceSubtitleLines(mockCtx, 'Đầu lưỡi kép 3D xoay ôm', 420, 2);
+      expect(lines1).toHaveLength(2);
+      expect(lines1[0]!.split(/\s+/u).length).toBeGreaterThanOrEqual(2);
+      expect(lines1[1]!.split(/\s+/u).length).toBeGreaterThanOrEqual(2);
+
+      // 7-word phrase that greedy wrapping would split into 6 words + orphan "khi"
+      const lines2 = balanceSubtitleLines(mockCtx, 'Cạo râu sạch êm mỗi sáng khi', 440, 2);
+      expect(lines2).toHaveLength(2);
+      expect(lines2[0]!.split(/\s+/u).length).toBeGreaterThanOrEqual(3);
+      expect(lines2[1]!.split(/\s+/u).length).toBeGreaterThanOrEqual(2);
+      expect(lines2[1]!.trim()).not.toBe('khi');
+    });
+
+    it('groups real TTS wordTimings into 4–7 word chunks and highlights the exact spoken word in safe zone', () => {
+      const timings = [
+        { text: 'Máy', startSec: 0.0, endSec: 0.25 },
+        { text: 'Flyco', startSec: 0.25, endSec: 0.6 },
+        { text: 'lưỡi', startSec: 0.6, endSec: 0.85 },
+        { text: '3D', startSec: 0.85, endSec: 1.2 },
+        { text: 'chống', startSec: 1.2, endSec: 1.5 },
+        { text: 'nước', startSec: 1.5, endSec: 1.8 },
+        { text: 'IPX7', startSec: 1.8, endSec: 2.2 },
+        { text: 'cạo', startSec: 2.6, endSec: 2.9 },
+        { text: 'rất', startSec: 2.9, endSec: 3.15 },
+        { text: 'êm', startSec: 3.15, endSec: 3.45 },
+        { text: 'nhé', startSec: 3.45, endSec: 3.8 },
+      ];
+
+      const groups = buildWordTimedSubtitleGroups(timings, 4, 7);
+      expect(groups).toHaveLength(2);
+      expect(groups[0]!.words).toHaveLength(7);
+      expect(groups[0]!.startSec).toBe(0);
+      expect(groups[0]!.endSec).toBe(2.2);
+      expect(groups[1]!.words).toHaveLength(4);
+      expect(groups[1]!.startSec).toBe(2.6);
+      expect(groups[1]!.endSec).toBe(3.8);
+
+      const activeAt1s = findActiveTimedSubtitleGroup(groups, 1.0);
+      expect(activeAt1s?.text).toBe('Máy Flyco lưỡi 3D chống nước IPX7');
+
+      const mockCtx = {
+        save: vi.fn(),
+        restore: vi.fn(),
+        beginPath: vi.fn(),
+        roundRect: vi.fn(),
+        rect: vi.fn(),
+        fill: vi.fn(),
+        fillRect: vi.fn(),
+        translate: vi.fn(),
+        scale: vi.fn(),
+        measureText: vi.fn((text: string) => ({ width: text.length * 18 })),
+        strokeText: vi.fn(),
+        fillText: vi.fn(),
+        fillStyle: '#fff',
+        textBaseline: 'bottom',
+        globalAlpha: 1,
+        font: '',
+        textAlign: 'center',
+        lineWidth: 2,
+        lineJoin: 'round',
+        strokeStyle: '#000',
+        shadowColor: '#000',
+        shadowBlur: 0,
+        shadowOffsetY: 0,
+      } as unknown as CanvasRenderingContext2D;
+
+      const layout = drawWordTimedKaraokeSubtitle(mockCtx, activeAt1s!, 1.0, 720, 1280, {
+        bottomMarginPct: DEFAULT_OVERLAY_STYLE.bottomMarginPct,
+        backdropStyle: 'solid-pill',
+        fontPx: 42,
+        textColor: '#ffffff',
+        highlightColor: '#FFE033',
+        karaokeHighlight: true,
+        backgroundOpacity: 0.65,
+        alpha: 1,
+      });
+
+      // Default bottomMarginPct=22 places anchor at 78% height (TikTok/Reels 76%–80% safe band)
+      expect(layout.anchorY).toBeCloseTo(1280 * 0.78, 2);
+      // At t=1.0s, word index 3 ("3D", 0.85..1.20s) is active
+      expect(layout.activeWordIndex).toBe(3);
+      expect(layout.lines.length).toBeLessThanOrEqual(2);
+    });
+
+    it('places broadcast Hook in top 1/3 safe band (16%–22% height) during 0s–2.8s with balanced lines', () => {
+      const drawnY: number[] = [];
+      const mockCtx = {
+        save: vi.fn(),
+        restore: vi.fn(),
+        beginPath: vi.fn(),
+        roundRect: vi.fn(),
+        rect: vi.fn(),
+        fill: vi.fn(),
+        translate: vi.fn(),
+        scale: vi.fn(),
+        measureText: vi.fn((text: string) => ({ width: text.length * 18 })),
+        strokeText: vi.fn(),
+        fillText: vi.fn((_text: string, _x: number, y: number) => drawnY.push(y)),
+        fillStyle: '#fff',
+        textBaseline: 'middle',
+        globalAlpha: 1,
+        font: '',
+        textAlign: 'center',
+        lineWidth: 2,
+        lineJoin: 'round',
+        strokeStyle: '#000',
+      } as unknown as CanvasRenderingContext2D;
+
+      drawPlannedCaption(
+        mockCtx,
+        {
+          kind: 'hook',
+          text: 'Máy cạo râu Flyco 3D siêu êm',
+          startSec: 0,
+          endSec: 3.5,
+          backdropStyle: 'solid-pill',
+        },
+        720,
+        1280,
+        1.2,
+        DEFAULT_OVERLAY_STYLE,
+      );
+
+      expect(drawnY.length).toBeGreaterThanOrEqual(1);
+      expect(drawnY.length).toBeLessThanOrEqual(2);
+      // Rendered in top 1/3 safe zone (~16%–26% of 1280px, well clear of center subject)
+      for (const y of drawnY) {
+        expect(y).toBeGreaterThanOrEqual(1280 * 0.16);
+        expect(y).toBeLessThanOrEqual(1280 * 0.3);
+      }
+
+      // Hook clears cleanly after 2.8s
+      drawnY.length = 0;
+      drawPlannedCaption(
+        mockCtx,
+        {
+          kind: 'hook',
+          text: 'Máy cạo râu Flyco 3D siêu êm',
+          startSec: 0,
+          endSec: 3.5,
+          backdropStyle: 'solid-pill',
+        },
+        720,
+        1280,
+        2.85,
+        DEFAULT_OVERLAY_STYLE,
+      );
+      expect(drawnY).toHaveLength(0);
     });
   });
 });

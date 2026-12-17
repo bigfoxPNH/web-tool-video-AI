@@ -1,30 +1,32 @@
 # TASKS — Lộ trình phát triển `ai-video-batch-studio`
 
-Lộ trình dự án được tổ chức theo cấu trúc **7 Core MVP + 2 Nâng cao + Core v2.0 + 6 hạng mục Phase v2.1 → v3.0 + Phase v3.1 → v3.1.2** (tổng cộng **18/18 task `[DONE]` — Hoàn tất mốc `v3.1.2`**), tuân thủ nghiêm ngặt kiến trúc **Client-Side Modular, Contract-Driven & Local-First** trong [AGENTS.md](../AGENTS.md) và [DATA-CONTRACT.md](./DATA-CONTRACT.md).
+Lộ trình dự án được tổ chức theo cấu trúc **7 Core MVP + 2 Nâng cao + Core v2.0 + 6 hạng mục Phase v2.1 → v3.0 + Phase v3.1 → v3.1.2 + Phase v4.0 → v4.1** (tổng cộng **21/21 task `[DONE]` — Hoàn tất mốc `v4.1.0`**), tuân thủ nghiêm ngặt kiến trúc **Client-Side Modular, Contract-Driven & Local-First** trong [AGENTS.md](../AGENTS.md) và [DATA-CONTRACT.md](./DATA-CONTRACT.md).
 
 ## Tổng quan trạng thái
 
-| Mã Task  | Nhóm         | Tên hạng mục                                                                                                                            | Trạng thái |
-| -------- | ------------ | --------------------------------------------------------------------------------------------------------------------------------------- | ---------- |
-| TASK-001 | Core MVP     | Khởi tạo nền tảng dự án, CI & Git Hygiene                                                                                               | `[DONE]`   |
-| TASK-002 | Core MVP     | Thiết kế 4 hợp đồng `DATA-CONTRACT`, Validators & Fixtures chuẩn                                                                        | `[DONE]`   |
-| TASK-003 | Core MVP     | Inspection video nguồn cục bộ & màn hình `SourceSetupPage`                                                                              | `[DONE]`   |
-| TASK-004 | Core MVP     | Import kịch bản hàng loạt từ CSV/Excel + tải file CSV mẫu                                                                               | `[DONE]`   |
-| TASK-005 | Core MVP     | Bật/tắt lưới Safe-Zone 9:16 (TikTok/Shopee) & kiểu nền chữ overlay                                                                      | `[DONE]`   |
-| TASK-006 | Core MVP     | Hàng đợi `BatchQueueEngine` & `BrowserCanvasAdapter` cục bộ                                                                             | `[DONE]`   |
-| TASK-007 | Core MVP     | Lưu trữ cục bộ (`localStorage` + `IndexedDB`) & `ExportHistoryPage`                                                                     | `[DONE]`   |
-| TASK-008 | Nâng cao     | AI sinh biến thể kịch bản / hook hàng loạt (BYOK)                                                                                       | `[DONE]`   |
-| TASK-009 | Nâng cao     | Adapter giọng đọc AI TTS & khớp phụ đề theo mốc thời gian                                                                               | `[DONE]`   |
-| TASK-010 | Core v2.0    | Core Pro Auto-Editor: planner độc bản, dựng đa cảnh & studio thống nhất                                                                 | `[DONE]`   |
-| TASK-011 | Phase v2.1–3 | Deep Source Video Analyzer (quét chuyển cảnh, độ nét, năng lượng chuyển động & đỉnh âm thanh từ suộc MP4)                               | `[DONE]`   |
-| TASK-012 | Phase v2.1–3 | Bottom-Locked CapCut Subtitle Engine (khóa phụ đề dưới cùng, tối đa 2 dòng, karaoke highlight & cách đáy)                               | `[DONE]`   |
-| TASK-013 | Phase v2.1–3 | Cinema Color Grading, Speed Ramp & Whip FX                                                                                              | `[DONE]`   |
-| TASK-014 | Phase v2.1–3 | Nhạc nền (BGM) & Auto-Ducking Audio Mastering                                                                                           | `[DONE]`   |
-| TASK-015 | Phase v2.1–3 | Brand Kit Watermark, CTA End-Card & Visual Shot Timeline                                                                                | `[DONE]`   |
-| TASK-016 | Phase v2.1–3 | Production Turbo (Batch ZIP Export, Screen Wake Lock & WebCodecs)                                                                       | `[DONE]`   |
-| TASK-017 | Phase v3.1   | Multi-Source MP4 Pool & Cross-Video Smart Montage (kho tối đa 20 MP4, trộn chéo đa nguồn không chồng tiếng)                             | `[DONE]`   |
-| TASK-018 | Phase v3.1.2 | Seamless Local Vietnamese TTS & Inline Voice Control (Server Local miễn phí không cần BYOK, health check & chọn 6 giọng Việt trực tiếp) | `[DONE]`   |
-| TASK-018 | Phase v3.1.2 | Seamless Local Vietnamese TTS & Inline Voice Control (Server Local miễn phí không cần BYOK, health check & chọn 6 giọng Việt trực tiếp) | `[DONE]`   |
+| Mã Task  | Nhóm         | Tên hạng mục                                                                                                                                   | Trạng thái |
+| -------- | ------------ | ---------------------------------------------------------------------------------------------------------------------------------------------- | ---------- |
+| TASK-001 | Core MVP     | Khởi tạo nền tảng dự án, CI & Git Hygiene                                                                                                      | `[DONE]`   |
+| TASK-002 | Core MVP     | Thiết kế 4 hợp đồng `DATA-CONTRACT`, Validators & Fixtures chuẩn                                                                               | `[DONE]`   |
+| TASK-003 | Core MVP     | Inspection video nguồn cục bộ & màn hình `SourceSetupPage`                                                                                     | `[DONE]`   |
+| TASK-004 | Core MVP     | Import kịch bản hàng loạt từ CSV/Excel + tải file CSV mẫu                                                                                      | `[DONE]`   |
+| TASK-005 | Core MVP     | Bật/tắt lưới Safe-Zone 9:16 (TikTok/Shopee) & kiểu nền chữ overlay                                                                             | `[DONE]`   |
+| TASK-006 | Core MVP     | Hàng đợi `BatchQueueEngine` & `BrowserCanvasAdapter` cục bộ                                                                                    | `[DONE]`   |
+| TASK-007 | Core MVP     | Lưu trữ cục bộ (`localStorage` + `IndexedDB`) & `ExportHistoryPage`                                                                            | `[DONE]`   |
+| TASK-008 | Nâng cao     | AI sinh biến thể kịch bản / hook hàng loạt (BYOK)                                                                                              | `[DONE]`   |
+| TASK-009 | Nâng cao     | Adapter giọng đọc AI TTS & khớp phụ đề theo mốc thời gian                                                                                      | `[DONE]`   |
+| TASK-010 | Core v2.0    | Core Pro Auto-Editor: planner độc bản, dựng đa cảnh & studio thống nhất                                                                        | `[DONE]`   |
+| TASK-011 | Phase v2.1–3 | Deep Source Video Analyzer (quét chuyển cảnh, độ nét, năng lượng chuyển động & đỉnh âm thanh từ suộc MP4)                                      | `[DONE]`   |
+| TASK-012 | Phase v2.1–3 | Bottom-Locked CapCut Subtitle Engine (khóa phụ đề dưới cùng, tối đa 2 dòng, karaoke highlight & cách đáy)                                      | `[DONE]`   |
+| TASK-013 | Phase v2.1–3 | Cinema Color Grading, Speed Ramp & Whip FX                                                                                                     | `[DONE]`   |
+| TASK-014 | Phase v2.1–3 | Nhạc nền (BGM) & Auto-Ducking Audio Mastering                                                                                                  | `[DONE]`   |
+| TASK-015 | Phase v2.1–3 | Brand Kit Watermark, CTA End-Card & Visual Shot Timeline                                                                                       | `[DONE]`   |
+| TASK-016 | Phase v2.1–3 | Production Turbo (Batch ZIP Export, Screen Wake Lock & WebCodecs)                                                                              | `[DONE]`   |
+| TASK-017 | Phase v3.1   | Multi-Source MP4 Pool & Cross-Video Smart Montage (kho tối đa 20 MP4, trộn chéo đa nguồn không chồng tiếng)                                    | `[DONE]`   |
+| TASK-018 | Phase v3.1.2 | Seamless Local Vietnamese TTS & Inline Voice Control (Server Local miễn phí không cần BYOK, health check & chọn 6 giọng Việt trực tiếp)        | `[DONE]`   |
+| TASK-019 | Phase v3.1.3 | Fix Audio Track Muxing & Opus Codec Guarantee (gắn combinedStream video+audio vào MediaRecorder, resume AudioContext & start TTS sau recorder) | `[DONE]`   |
+| TASK-020 | Phase v4.0   | Content-Aware Cinema Engine: Deep Scene Quality, Script-Matched Zero-Repeat Montage & Zero-Stutter Render Pipeline                             | `[DONE]`   |
+| TASK-021 | Phase v4.1   | Precision TTS Word-Timing Sync, Clean Audio Mix & Broadcast Hook/Subtitle Polish                                                               | `[DONE]`   |
 
 ---
 
@@ -318,3 +320,39 @@ Lộ trình dự án được tổ chức theo cấu trúc **7 Core MVP + 2 Nân
   - Chuẩn hóa `src/adapters/ttsAdapter.ts` (đồng bộ `aiVoiceCanvasAdapter.ts` & `proEditorCanvasAdapter.ts`): thêm `isLocalhostUrl()` (`localhost`, `127.0.0.1`, `[::1]`), `normalizeTtsBaseUrl()` (tự cắt `/` thừa và thêm `/v1` nếu thiếu), `checkLocalTtsHealth()` (`GET` tới origin với timeout `2500ms`), `loadTtsSettings()` / `saveTtsSettings()` lưu bền vững cấu hình không nhạy cảm vào `localStorage` (tuyệt đối chỉ lưu `apiKey` ở `sessionStorage`), bỏ qua kiểm tra BYOK khi dùng `local-free` / localhost và trả thông báo tiếng Việt hướng dẫn kiểm tra cửa sổ PowerShell chạy `uvicorn` khi mất kết nối local.
   - Nâng cấp `useBatchStudioStore.ts`, `UnifiedStudioPage.tsx` (Mục 3) và `BatchRunnerPage.tsx` (Drawer Nâng cao): khung cấu hình giọng đọc trực tiếp dưới công tắc **Giọng đọc AI TTS** gồm Segmented chọn `Server Local (6 giọng Việt miễn phí)` / `Cloud API (BYOK)`, thẻ trạng thái kết nối realtime + nút **Kiểm tra lại**, ô chỉnh nhanh URL & `Input.Password` lưu thẳng vào `sessionStorage`, dropdown đủ 6 giọng Việt kèm thanh tốc độ đọc; đồng bộ 100% nguồn cấu hình giữa **Nghe thử giọng (3s)**, **Bắt đầu dựng & xuất video** và Drawer Nâng cao.
   - Bổ sung đầy đủ unit test trong `tests/adapters/aiVoiceCanvasAdapter.test.ts` (local-free không cần `sessionStorage`, chuẩn hóa URL `/v1`, chặn BYOK trống key trước `fetch`, `checkLocalTtsHealth` ok/timeout/offline, đồng bộ `previewTtsVoice` & `BatchQueueEngine`); vượt qua đủ 5 cổng chất lượng (18/18 task — mốc `v3.1.2`).
+
+---
+
+### `[DONE]` TASK-019 — Audio Track Muxing & Opus Codec Guarantee (Phase v3.1.3)
+
+- **Đầu vào**: Lỗi video xuất ra mất tiếng (biểu tượng loa mờ trên trình phát) dù AI TTS tổng hợp thành công.
+- **Đầu ra**:
+  - Sửa `ProEditorCanvasAdapter` (và đồng bộ `AiVoiceCanvasAdapter`, `WebCodecsTurboAdapter`, `audioMasteringService`, `browserCanvasAdapter`): tạo `combinedStream = new MediaStream([...videoTracks, ...audioTracks])` truyền trực tiếp vào `MediaRecorder`, ép chọn codec có âm thanh (`video/webm;codecs=vp9,opus` → `vp8,opus` → `video/webm`), gọi `audioContext.resume()` khi `suspended`, phát `masteringGraph.start(audioContext.currentTime + 0.05)` sau `mediaRecorder.start(250)`, khóa `ttsPlaybackRate = 1` và tách biệt `ttsGain` khỏi `switchActiveSourceAudio`.
+  - Bổ sung unit test xác nhận mạch audio trong `tests/adapters/proEditorCanvasAdapter.test.ts`.
+
+---
+
+## Phần F — Phase v4.0 — Content-Aware Cinema Engine
+
+### `[DONE]` TASK-020 — Content-Aware Cinema Engine: Deep Scene Quality, Script-Matched Zero-Repeat Montage & Zero-Stutter Render Pipeline
+
+- **Đầu vào**: Kho video suộc `.mp4` và kịch bản tiếng Việt cần cắt ghép khớp nội dung từng câu, không lặp cảnh và dựng mượt không khựng frame 100% trên trình duyệt.
+- **Đầu ra**:
+  - **Hợp đồng dữ liệu (`src/domain/contracts.ts`, `validators.ts`, `docs/DATA-CONTRACT.md`)**: Bổ sung `NarrativeBeatIntent`, `ScriptBeatContract`, các chỉ số chất lượng chuyên sâu (`exposureScore`, `stabilityScore`, `visualSignature`, `bestForIntents`) trên `AnalyzedSceneContract`, và metadata khớp nhịp (`matchedBeatIndex`, `matchedBeatText`, `matchedIntent`, `qualityScore`, `selectionReason`) trên `SceneShotContract` (tương thích ngược 100%).
+  - **Deep Source Analyzer (`src/services/sourceVideoAnalyzer.ts`)**: Lấy mẫu mật độ cao `0.5s`–`0.75s` (giới hạn an toàn 140 mẫu cho video dài), chia các cảnh dài thành **Moment Window** `2.5s`–`4.5s` (tránh `0.2s` mép chuyển cảnh nhòe), chấm điểm độ nét toàn khung/trung tâm, phơi sáng, độ ổn định, vector chữ ký thị giác 4×3 (12 phần tử) và gắn nhãn `bestForIntents`.
+  - **Script Beat Analyzer (`src/services/scriptBeatAnalyzer.ts`)**: Pure service mới tách kịch bản tiếng Việt thành các nhịp `2.2s`–`5.5s` tỷ lệ thuận âm tiết + dấu câu khớp `totalDurationSec`, tự phân loại 5 ý định hình ảnh kèm `matchedKeywords` (khóa cấm UI import trực tiếp trong `eslint.config.js`).
+  - **Content-Aware Zero-Repeat Director (`src/services/smartEditPlanner.ts`)**: Chấm điểm chọn cảnh theo `intentScore + qualityScore + visualDiversityBonus`, khóa chống lặp tuyệt đối (`gap >= 1.5s`, độ tương đồng `visualSignature <= 0.92` trong 3 shot gần nhất, `globalUsageMap` chống lặp chéo giữa các video và bắt buộc mở đầu Hook khác nhau), nhịp tốc độ Cinema Pacing (`hook-impact` `1.0x–1.05x`, `product-closeup` `0.9x–0.95x`, `action-demo` `1.05x–1.15x`, `cta-closing` `0.95x`).
+  - **Zero-Stutter Render Pipeline (`src/adapters/proEditorCanvasAdapter.ts`)**: Đệm kép Pre-Seek Lookahead (`<= 0.9s` trước khi chuyển cảnh), chuyển cảnh sống giữa 2 luồng video đang chạy (`0.32s`), Frame-Safety Guard (`lastGoodFrameCanvas`) chống nháy đen, đồng bộ thời gian bám `AudioContext`, chuyển động Ken Burns mượt `easeInOutCubic` không làm tròn tọa độ (chống rung 1px), và tối ưu GPU dùng canvas 1/4 tỉ lệ cho `whip-pan` / `zoom-blur`.
+  - **Director Timeline (`src/features/video-batch/pages/UnifiedStudioPage.tsx`)**: Tooltip chi tiết từng shot (nguồn, mốc cắt `mm:ss.s`, tốc độ, nhãn ý định, câu kịch bản khớp, điểm chất lượng & lý do chọn cảnh) cùng badge tổng hợp `Khớp X nhịp kịch bản • 0% lặp cảnh • Điểm cảnh TB`.
+  - **Kiểm thử đầy đủ**: Thêm `tests/services/scriptBeatAnalyzer.test.ts` và mở rộng `tests/services/smartEditPlanner.test.ts`, `tests/adapters/proEditorCanvasAdapter.test.ts`; vượt qua đủ 5 cổng chất lượng (20/20 task — mốc `v4.0.0`).
+
+---
+
+### `[DONE]` TASK-021 — Precision TTS Word-Timing Sync, Clean Audio Mix & Broadcast Hook/Subtitle Polish (Phase v4.1)
+
+- **Đầu vào**: Nhu cầu đồng bộ phụ đề Karaoke từng từ theo mốc thời gian thật từ Local TTS Server v2 (`/v1/audio/speech-with-timings`), tắt mặc định tiếng gốc suộc MP4 khi dùng AI Voice để không lẫn nhạc nền từng clip, chống rớt chữ lẻ trên phụ đề 2 dòng và bố cục Hook/phụ đề chuẩn an toàn TikTok/Reels.
+- **Đầu ra**:
+  - **Hợp đồng & mặc định âm thanh sạch (`src/domain/contracts.ts`, `docs/DATA-CONTRACT.md`, `BatchRunnerPage.tsx`)**: Thêm `TtsWordTimingContract` (`{ text, startSec, endSec }`), đổi mặc định `DEFAULT_VOICE_CONFIG.sourceAudioVolume` về **`0`** (0% tiếng gốc khi bật AI Voice, vẫn cho phép kéo slider lên) và đặt mặc định `DEFAULT_OVERLAY_STYLE.bottomMarginPct = 22` (neo phụ đề tại ~78% chiều cao khung hình — vùng an toàn TikTok/Reels).
+  - **Local Server v2 Word Timings & Display-Text Alignment (`src/adapters/ttsAdapter.ts`)**: Ưu tiên gọi `POST {baseUrl}/audio/speech-with-timings` cho local/localhost để giải mã `audioBase64` + `timings`, tự động fallback mượt sang `POST {baseUrl}/audio/speech` nếu server cũ trả `404`, và ánh xạ mốc thời gian thật về đúng chữ gốc đẹp (`Flyco`, `3D`, `IPX7`) qua `alignWordTimingsToOriginalScript()`.
+  - **Phụ đề Karaoke cân dòng & Hook chuẩn Broadcast (`src/adapters/browserCanvasAdapter.ts`, `src/adapters/proEditorCanvasAdapter.ts`)**: Thêm `balanceSubtitleLines()` chia 2 dòng cân đối tuyệt đối không rớt 1 từ lẻ, `buildWordTimedSubtitleGroups()` gom cụm 4–7 từ theo `startSec`/`endSec` thật từ `wordTimings`, `drawWordTimedKaraokeSubtitle()` hiển thị chính xác từng từ đang đọc; tinh chỉnh Hook `0s–2.8s` lên vùng 1/3 trên (`~17.5%` chiều cao khung hình), tối đa 2 dòng cân đối, bo góc mềm với hiệu ứng `easeInOutCubic`.
+  - **Kiểm thử & 5 cổng chất lượng**: Bổ sung unit test cho `/audio/speech-with-timings` + fallback `404` + Display-Text Alignment, `sourceAudioVolume === 0`, thuật toán cân dòng không rớt từ lẻ và Hook/Karaoke trong `tests/adapters/aiVoiceCanvasAdapter.test.ts` & `tests/adapters/proEditorCanvasAdapter.test.ts` (21/21 task — mốc `v4.1.0`).

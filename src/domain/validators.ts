@@ -26,6 +26,7 @@ import {
   LIMITS,
   LOGO_POSITIONS,
   MULTI_SOURCE_STRATEGIES,
+  NARRATIVE_BEAT_INTENTS,
   OUTPUT_FORMATS,
   OVERLAY_BACKDROP_STYLES,
   OVERLAY_POSITIONS,
@@ -46,6 +47,7 @@ import {
   type JobStatus,
   type LogoPosition,
   type MultiSourceStrategy,
+  type NarrativeBeatIntent,
   type OverlayBackdropStyle,
   type OverlayStyle,
   type RenderJobContract,
@@ -836,6 +838,10 @@ export function validateAnalyzedSceneContract(
     motionScore,
     brightnessScore,
     sharpnessScore,
+    exposureScore,
+    stabilityScore,
+    visualSignature,
+    bestForIntents,
     audioEnergyScore,
     qualityScore,
     roleTag,
@@ -892,6 +898,56 @@ export function validateAnalyzedSceneContract(
   checkNumber(c, `${path}.motionScore`, motionScore, 0, 100, 'Điểm chuyển động');
   checkNumber(c, `${path}.brightnessScore`, brightnessScore, 0, 100, 'Điểm độ sáng');
   checkNumber(c, `${path}.sharpnessScore`, sharpnessScore, 0, 100, 'Điểm độ nét');
+  if (exposureScore !== undefined) {
+    checkNumber(c, `${path}.exposureScore`, exposureScore, 0, 100, 'Điểm cân bằng sáng');
+  }
+  if (stabilityScore !== undefined) {
+    checkNumber(c, `${path}.stabilityScore`, stabilityScore, 0, 100, 'Điểm ổn định khung hình');
+  }
+  let validSignature: number[] | undefined;
+  if (visualSignature !== undefined) {
+    if (
+      !Array.isArray(visualSignature) ||
+      visualSignature.length === 0 ||
+      visualSignature.length > 32
+    ) {
+      c.error(
+        `${path}.visualSignature`,
+        'type',
+        'visualSignature phải là mảng 1–32 số trong khoảng [0, 1].',
+      );
+    } else {
+      const normalizedSig: number[] = [];
+      visualSignature.forEach((val, idx) => {
+        if (checkNumber(c, `${path}.visualSignature[${idx}]`, val, 0, 1, 'Chữ ký thị giác')) {
+          normalizedSig.push(val);
+        }
+      });
+      validSignature = normalizedSig;
+    }
+  }
+  let validIntents: NarrativeBeatIntent[] | undefined;
+  if (bestForIntents !== undefined) {
+    if (!Array.isArray(bestForIntents)) {
+      c.error(`${path}.bestForIntents`, 'type', 'bestForIntents phải là một mảng ý định.');
+    } else {
+      const intents: NarrativeBeatIntent[] = [];
+      bestForIntents.forEach((intent, idx) => {
+        if (
+          checkEnum(
+            c,
+            `${path}.bestForIntents[${idx}]`,
+            intent,
+            NARRATIVE_BEAT_INTENTS,
+            'Ý định hình ảnh',
+          )
+        ) {
+          intents.push(intent);
+        }
+      });
+      validIntents = intents;
+    }
+  }
   checkNumber(c, `${path}.audioEnergyScore`, audioEnergyScore, 0, 100, 'Điểm năng lượng âm thanh');
   checkNumber(c, `${path}.qualityScore`, qualityScore, 0, 100, 'Điểm chất lượng tổng hợp');
   checkEnum(c, `${path}.roleTag`, roleTag, ANALYZED_SCENE_ROLE_TAGS, 'Nhãn vai trò cảnh');
@@ -905,6 +961,10 @@ export function validateAnalyzedSceneContract(
     motionScore: motionScore as number,
     brightnessScore: brightnessScore as number,
     sharpnessScore: sharpnessScore as number,
+    ...(exposureScore !== undefined ? { exposureScore: exposureScore as number } : {}),
+    ...(stabilityScore !== undefined ? { stabilityScore: stabilityScore as number } : {}),
+    ...(validSignature ? { visualSignature: validSignature } : {}),
+    ...(validIntents ? { bestForIntents: validIntents } : {}),
     audioEnergyScore: audioEnergyScore as number,
     qualityScore: qualityScore as number,
     roleTag: roleTag as AnalyzedSceneRoleTag,
@@ -1165,6 +1225,11 @@ function validateSceneShot(
     transitionIn,
     motionEffect,
     roleTag,
+    matchedBeatIndex,
+    matchedBeatText,
+    matchedIntent,
+    qualityScore,
+    selectionReason,
   } = input;
   if (sourceAssetId !== undefined) {
     checkText(
@@ -1217,6 +1282,21 @@ function validateSceneShot(
   if (roleTag !== undefined) {
     checkEnum(c, `${path}.roleTag`, roleTag, ANALYZED_SCENE_ROLE_TAGS, 'Nhãn vai trò cảnh');
   }
+  if (matchedBeatIndex !== undefined) {
+    checkInt(c, `${path}.matchedBeatIndex`, matchedBeatIndex, 0, 1000, 'Chỉ số nhịp kịch bản');
+  }
+  if (matchedBeatText !== undefined) {
+    checkText(c, `${path}.matchedBeatText`, matchedBeatText, 600, 'Câu kịch bản khớp');
+  }
+  if (matchedIntent !== undefined) {
+    checkEnum(c, `${path}.matchedIntent`, matchedIntent, NARRATIVE_BEAT_INTENTS, 'Ý định khớp');
+  }
+  if (qualityScore !== undefined) {
+    checkNumber(c, `${path}.qualityScore`, qualityScore, 0, 100, 'Điểm chất lượng cảnh');
+  }
+  if (selectionReason !== undefined) {
+    checkText(c, `${path}.selectionReason`, selectionReason, 400, 'Lý do chọn cảnh');
+  }
   if (startOk && endOk && sourceEndSec <= sourceStartSec) {
     c.error(`${path}.sourceEndSec`, 'range', 'Mốc cuối cảnh phải lớn hơn mốc đầu cảnh.');
   }
@@ -1229,6 +1309,11 @@ function validateSceneShot(
     transitionIn: transitionIn as SceneShotContract['transitionIn'],
     motionEffect: motionEffect as SceneShotContract['motionEffect'],
     ...(roleTag !== undefined ? { roleTag: roleTag as AnalyzedSceneRoleTag } : {}),
+    ...(matchedBeatIndex !== undefined ? { matchedBeatIndex: matchedBeatIndex as number } : {}),
+    ...(isString(matchedBeatText) ? { matchedBeatText: matchedBeatText.trim() } : {}),
+    ...(matchedIntent !== undefined ? { matchedIntent: matchedIntent as NarrativeBeatIntent } : {}),
+    ...(qualityScore !== undefined ? { qualityScore: qualityScore as number } : {}),
+    ...(isString(selectionReason) ? { selectionReason: selectionReason.trim() } : {}),
   }));
 }
 

@@ -15,6 +15,7 @@
 import type {
   AnalyzedSceneContract,
   AnalyzedSceneRoleTag,
+  NarrativeBeatIntent,
   SourceAnalysisContract,
 } from '../domain/contracts';
 
@@ -22,6 +23,10 @@ export const ANALYSIS_FRAME_WIDTH = 96;
 export const ANALYSIS_FRAME_HEIGHT = 54;
 const HISTOGRAM_BINS = 16;
 const MIN_SCENE_DURATION_SEC = 1.0;
+const MOMENT_WINDOW_TARGET_SEC = 3.5;
+const MOMENT_WINDOW_MAX_SEC = 4.6;
+const CUT_EDGE_GUARD_SEC = 0.2;
+const MAX_ANALYSIS_SAMPLES = 140;
 const SCENE_CUT_THRESHOLD = 36;
 const MAX_AUDIO_DECODE_BYTES = 64 * 1024 * 1024;
 
@@ -43,8 +48,12 @@ export interface SampledFrame {
 export interface FrameMetrics {
   timeSec: number;
   meanLuma: number;
+  contrastScore: number;
   brightnessScore: number;
+  exposureScore: number;
   sharpnessScore: number;
+  centerSharpnessScore: number;
+  visualSignature: number[];
   histogram: Float32Array;
   lumaGrid: Uint8Array;
 }
@@ -107,9 +116,27 @@ function isHeadlessTestEnv(): boolean {
 }
 
 export function resolveSampleIntervalSec(durationSec: number): number {
-  if (durationSec <= 25) return 0.5;
-  if (durationSec <= 75) return 0.75;
-  return 1.0;
+  if (durationSec <= 40) return 0.5;
+  if (durationSec <= 90) return 0.75;
+  return round3(Math.max(0.75, durationSec / MAX_ANALYSIS_SAMPLES));
+}
+
+/**
+ * Computes visual similarity in `[0, 1]` between two normalized 12-element scene
+ * signatures (`1.0` = visually identical, `0.0` = completely distinct).
+ */
+export function computeVisualSignatureSimilarity(
+  sigA?: readonly number[],
+  sigB?: readonly number[],
+): number {
+  if (!sigA || !sigB || sigA.length === 0 || sigB.length === 0) return 0;
+  const len = Math.min(sigA.length, sigB.length);
+  let diffSum = 0;
+  for (let i = 0; i < len; i += 1) {
+    diffSum += Math.abs((sigA[i] ?? 0) - (sigB[i] ?? 0));
+  }
+  const meanAbsDiff = diffSum / len;
+  return round3(clamp(1 - meanAbsDiff * 2.2, 0, 1));
 }
 
 // ─── Pure Frame & Audio Signal Processing ─────────────────────────────────────
@@ -143,23 +170,41 @@ export function computeFrameMetrics(frame: SampledFrame): FrameMetrics {
 
   const meanLuma = lumaSum / pixelCount;
 
-  // Exposure curve: dark (<25) and blown-out (>235) frames score below 20; well-exposed [70..190] = 100.
-  let brightnessScore: number;
-  if (meanLuma < 25) {
-    brightnessScore = (meanLuma / 25) * 20;
-  } else if (meanLuma < 70) {
-    brightnessScore = 20 + ((meanLuma - 25) / 45) * 80;
-  } else if (meanLuma <= 190) {
-    brightnessScore = 100;
-  } else if (meanLuma <= 235) {
-    brightnessScore = 100 - ((meanLuma - 190) / 45) * 80;
-  } else {
-    brightnessScore = Math.max(0, 20 - ((meanLuma - 235) / 20) * 20);
+  // Luminance variance / contrast score (0..100).
+  let lumaVarSum = 0;
+  for (let idx = 0; idx < pixelCount; idx += 1) {
+    const diff = (lumaGrid[idx] ?? 0) - meanLuma;
+    lumaVarSum += diff * diff;
   }
+  const lumaStdDev = Math.sqrt(lumaVarSum / pixelCount);
+  const contrastScore = clamp((lumaStdDev / 64) * 100, 0, 100);
 
-  // Discrete edge/Laplacian gradient magnitude for sharpness estimation.
+  // Exposure curve: penalize crushed dark (<35) & blown-out (>235); reward balanced midtones + clear contrast.
+  let rawExposure: number;
+  if (meanLuma < 35) {
+    rawExposure = (meanLuma / 35) * 24;
+  } else if (meanLuma < 72) {
+    rawExposure = 24 + ((meanLuma - 35) / 37) * 76;
+  } else if (meanLuma <= 192) {
+    rawExposure = 100;
+  } else if (meanLuma <= 235) {
+    rawExposure = 100 - ((meanLuma - 192) / 43) * 76;
+  } else {
+    rawExposure = Math.max(0, 24 - ((meanLuma - 235) / 20) * 24);
+  }
+  const exposureScore = clamp(rawExposure * 0.8 + contrastScore * 0.2, 0, 100);
+  const brightnessScore = rawExposure;
+
+  // Discrete Sobel/Laplacian edge gradient magnitude for global & center-region sharpness.
   let gradSum = 0;
   let gradSamples = 0;
+  let centerGradSum = 0;
+  let centerGradSamples = 0;
+  const xMin = Math.floor(width * 0.25);
+  const xMax = Math.ceil(width * 0.75);
+  const yMin = Math.floor(height * 0.25);
+  const yMax = Math.ceil(height * 0.75);
+
   if (width >= 3 && height >= 3) {
     for (let y = 1; y < height - 1; y += 1) {
       const rowOffset = y * width;
@@ -171,19 +216,59 @@ export function computeFrameMetrics(frame: SampledFrame): FrameMetrics {
         const down = lumaGrid[rowOffset + width + x] ?? center;
         const laplacian = Math.abs(4 * center - left - right - up - down);
         const edgeGrad = Math.abs(right - center) + Math.abs(down - center);
-        gradSum += edgeGrad * 0.65 + laplacian * 0.35;
+        const score = edgeGrad * 0.65 + laplacian * 0.35;
+        gradSum += score;
         gradSamples += 1;
+        if (x >= xMin && x < xMax && y >= yMin && y < yMax) {
+          centerGradSum += score;
+          centerGradSamples += 1;
+        }
       }
     }
   }
   const avgGrad = gradSamples > 0 ? gradSum / gradSamples : 0;
+  const avgCenterGrad = centerGradSamples > 0 ? centerGradSum / centerGradSamples : avgGrad;
   const sharpnessScore = clamp(avgGrad * 1.9, 0, 100);
+  const centerSharpnessScore = clamp(avgCenterGrad * 1.9, 0, 100);
+
+  // 4x3 = 12-element normalized visual signature (blending luminance + chromatic energy per cell).
+  const gridCols = 4;
+  const gridRows = 3;
+  const visualSignature: number[] = [];
+  for (let gy = 0; gy < gridRows; gy += 1) {
+    const startY = Math.floor((gy * height) / gridRows);
+    const endY = Math.max(startY + 1, Math.floor(((gy + 1) * height) / gridRows));
+    for (let gx = 0; gx < gridCols; gx += 1) {
+      const startX = Math.floor((gx * width) / gridCols);
+      const endX = Math.max(startX + 1, Math.floor(((gx + 1) * width) / gridCols));
+      let cellSum = 0;
+      let cellCount = 0;
+      for (let y = startY; y < endY; y += 1) {
+        const rowOffset = y * width;
+        for (let x = startX; x < endX; x += 1) {
+          const pxOffset = (rowOffset + x) * 4;
+          const r = pixels[pxOffset] ?? 0;
+          const g = pixels[pxOffset + 1] ?? 0;
+          const b = pixels[pxOffset + 2] ?? 0;
+          // Blend luma with subtle RGB warmth tilt so differently-colored frames remain distinct.
+          const cellVal = 0.7 * (lumaGrid[rowOffset + x] ?? 0) + 0.18 * r + 0.06 * g + 0.06 * b;
+          cellSum += cellVal;
+          cellCount += 1;
+        }
+      }
+      visualSignature.push(round3(clamp(cellSum / Math.max(1, cellCount) / 255, 0, 1)));
+    }
+  }
 
   return {
     timeSec,
     meanLuma: round1(meanLuma),
+    contrastScore: round1(contrastScore),
     brightnessScore: round1(clamp(brightnessScore, 0, 100)),
+    exposureScore: round1(exposureScore),
     sharpnessScore: round1(sharpnessScore),
+    centerSharpnessScore: round1(centerSharpnessScore),
+    visualSignature,
     histogram,
     lumaGrid,
   };
@@ -273,11 +358,95 @@ export function detectAudioPeaksFromPcm(
   return { audioPeakTimestampsSec, windowEnergies };
 }
 
+function computeStabilityScore(
+  motionValues: readonly number[],
+  durationSec: number,
+  sharpnessScore: number,
+): number {
+  if (motionValues.length === 0) return durationSec >= 3.5 ? 45 : 70;
+  const mean = motionValues.reduce((sum, v) => sum + v, 0) / motionValues.length;
+  const maxMotion = Math.max(...motionValues);
+  const variance = motionValues.reduce((sum, v) => sum + (v - mean) ** 2, 0) / motionValues.length;
+  const stdDev = Math.sqrt(variance);
+  const spikeDelta = maxMotion - mean;
+
+  // Dead static extended footage loses stability/engagement appeal.
+  if (mean < 2.5 && durationSec >= 3.0) {
+    return round1(clamp(32 + mean * 8, 20, 55));
+  }
+  // Penalize sudden camera jolt spikes and high-motion blur (high motion + low sharpness).
+  const spikePenalty = spikeDelta > 28 ? (spikeDelta - 28) * 1.8 : 0;
+  const jitterPenalty = stdDev > 16 ? (stdDev - 16) * 1.5 : 0;
+  const motionBlurPenalty = mean > 72 && sharpnessScore < 45 ? (mean - 72) * 1.6 : 0;
+
+  // Smooth steady motion earns high stability; crisp high-action footage stays well-rated.
+  const smoothnessBase =
+    mean >= 8 && mean <= 62
+      ? 92
+      : mean < 8
+        ? 78
+        : sharpnessScore >= 55
+          ? 76
+          : Math.max(40, 88 - (mean - 62));
+  return round1(clamp(smoothnessBase - spikePenalty - jitterPenalty - motionBlurPenalty, 5, 100));
+}
+
+function classifyBestIntents(params: {
+  roleTag: AnalyzedSceneRoleTag;
+  sharpnessScore: number;
+  centerSharpnessScore: number;
+  exposureScore: number;
+  contrastScore: number;
+  stabilityScore: number;
+  motionScore: number;
+  qualityScore: number;
+}): NarrativeBeatIntent[] {
+  const {
+    roleTag,
+    sharpnessScore,
+    centerSharpnessScore,
+    exposureScore,
+    contrastScore,
+    stabilityScore,
+    motionScore,
+    qualityScore,
+  } = params;
+
+  if (roleTag === 'low-quality') return [];
+
+  const intents: NarrativeBeatIntent[] = [];
+  if (
+    sharpnessScore >= 55 &&
+    motionScore >= 18 &&
+    motionScore <= 78 &&
+    (contrastScore >= 35 || qualityScore >= 68)
+  ) {
+    intents.push('hook-impact');
+  }
+  if (sharpnessScore >= 60 && stabilityScore >= 58 && centerSharpnessScore >= 50) {
+    intents.push('product-closeup');
+  }
+  if (motionScore >= 30 && stabilityScore >= 48) {
+    intents.push('action-demo');
+  }
+  if (exposureScore >= 55 && stabilityScore >= 45) {
+    intents.push('lifestyle-benefit');
+    intents.push('cta-closing');
+  }
+
+  if (intents.length === 0) {
+    intents.push(roleTag === 'detail-closeup' ? 'product-closeup' : 'lifestyle-benefit');
+  }
+  return intents;
+}
+
 function classifySceneRole(params: {
   durationSec: number;
   motionScore: number;
   brightnessScore: number;
+  exposureScore: number;
   sharpnessScore: number;
+  stabilityScore: number;
   audioEnergyScore: number;
   qualityScore: number;
 }): AnalyzedSceneRoleTag {
@@ -285,14 +454,18 @@ function classifySceneRole(params: {
     durationSec,
     motionScore,
     brightnessScore,
+    exposureScore,
     sharpnessScore,
+    stabilityScore,
     audioEnergyScore,
     qualityScore,
   } = params;
 
   if (
     brightnessScore < 28 ||
+    exposureScore < 28 ||
     sharpnessScore < 20 ||
+    (stabilityScore < 25 && motionScore > 75) ||
     (motionScore < 6 && durationSec >= 3.5 && sharpnessScore < 35) ||
     qualityScore < 35
   ) {
@@ -378,76 +551,164 @@ export function analyzeSampledFrames(params: AnalyzeSampledFramesParams): Source
     }
   }
 
-  const scenes: AnalyzedSceneContract[] = cutIndices.map((startIdx, sceneIdx) => {
-    const endIdx = cutIndices[sceneIdx + 1] ?? metrics.length;
-    const startSec = sceneIdx === 0 ? 0 : round3(metrics[startIdx]!.timeSec);
-    const endSec =
-      sceneIdx === cutIndices.length - 1 ? round3(durationSec) : round3(metrics[endIdx]!.timeSec);
-    const sceneDuration = Math.max(0.1, round3(endSec - startSec));
+  // Subdivide overly long real shots (> 4.6s) into Moment Windows (2.5s–4.5s) and trim 0.2s off blurry cut edges.
+  const scenes: AnalyzedSceneContract[] = [];
+  for (let cutPos = 0; cutPos < cutIndices.length; cutPos += 1) {
+    const startIdx = cutIndices[cutPos]!;
+    const endIdx = cutIndices[cutPos + 1] ?? metrics.length;
+    const rawStartSec = cutPos === 0 ? 0 : round3(metrics[startIdx]!.timeSec);
+    const rawEndSec =
+      cutPos === cutIndices.length - 1 ? round3(durationSec) : round3(metrics[endIdx]!.timeSec);
+    const rawSpan = Math.max(0.1, round3(rawEndSec - rawStartSec));
 
-    const sliceMetrics = metrics.slice(startIdx, endIdx);
-    // Skip the transition spike right at the scene cut frame when averaging intra-scene motion.
-    const motionSlice = diffs.slice(startIdx + 1, endIdx);
-    const motionScore =
-      motionSlice.length > 0
-        ? round1(motionSlice.reduce((sum, item) => sum + item.motionScore, 0) / motionSlice.length)
-        : 0;
-    const brightnessScore = round1(
-      sliceMetrics.reduce((sum, item) => sum + item.brightnessScore, 0) /
-        Math.max(1, sliceMetrics.length),
-    );
-    const sharpnessScore = round1(
-      sliceMetrics.reduce((sum, item) => sum + item.sharpnessScore, 0) /
-        Math.max(1, sliceMetrics.length),
-    );
-    const audioEnergyScore = averageAudioScoreInRange(
-      startSec,
-      endSec,
-      audioWindowEnergies,
-      validPeaks,
-    );
+    const trimStart =
+      cutPos > 0 && rawSpan >= 2.8 ? round3(rawStartSec + CUT_EDGE_GUARD_SEC) : rawStartSec;
+    const trimEnd =
+      cutPos < cutIndices.length - 1 && rawSpan >= 2.8
+        ? round3(rawEndSec - CUT_EDGE_GUARD_SEC)
+        : rawEndSec;
+    const safeSpan = Math.max(0.1, round3(trimEnd - trimStart));
+    const windowCount =
+      safeSpan > MOMENT_WINDOW_MAX_SEC
+        ? Math.max(2, Math.round(safeSpan / MOMENT_WINDOW_TARGET_SEC))
+        : 1;
+    const windowSpan = safeSpan / windowCount;
 
-    let qualityScore: number;
-    if (brightnessScore < 28 || sharpnessScore < 20) {
-      qualityScore = round1(
-        clamp(Math.min(brightnessScore, sharpnessScore) * 0.9 + motionScore * 0.1, 0, 34),
+    for (let w = 0; w < windowCount; w += 1) {
+      const startSec = round3(trimStart + w * windowSpan);
+      const endSec = w === windowCount - 1 ? trimEnd : round3(trimStart + (w + 1) * windowSpan);
+      const sceneDuration = Math.max(0.1, round3(endSec - startSec));
+
+      // Collect metrics & intra-window motion samples belonging to this moment window.
+      const windowMetricIndices: number[] = [];
+      for (let mIdx = startIdx; mIdx < endIdx; mIdx += 1) {
+        const t = metrics[mIdx]!.timeSec;
+        if (t >= startSec - 0.25 && t <= endSec + 0.25) {
+          windowMetricIndices.push(mIdx);
+        }
+      }
+      const sliceMetrics =
+        windowMetricIndices.length > 0
+          ? windowMetricIndices.map((idx) => metrics[idx]!)
+          : metrics.slice(startIdx, endIdx);
+      const motionValues: number[] = [];
+      for (let k = 1; k < windowMetricIndices.length; k += 1) {
+        const diffIdx = windowMetricIndices[k]!;
+        if (diffIdx > startIdx && diffs[diffIdx]) {
+          motionValues.push(diffs[diffIdx]!.motionScore);
+        }
+      }
+      if (motionValues.length === 0) {
+        for (let k = startIdx + 1; k < endIdx; k += 1) {
+          if (diffs[k]) motionValues.push(diffs[k]!.motionScore);
+        }
+      }
+
+      const motionScore =
+        motionValues.length > 0
+          ? round1(motionValues.reduce((sum, item) => sum + item, 0) / motionValues.length)
+          : 0;
+      const brightnessScore = round1(
+        sliceMetrics.reduce((sum, item) => sum + item.brightnessScore, 0) /
+          Math.max(1, sliceMetrics.length),
       );
-    } else {
-      qualityScore = round1(
-        clamp(
-          sharpnessScore * 0.34 +
-            brightnessScore * 0.28 +
-            motionScore * 0.23 +
-            audioEnergyScore * 0.15,
-          0,
-          100,
-        ),
+      const exposureScore = round1(
+        sliceMetrics.reduce((sum, item) => sum + item.exposureScore, 0) /
+          Math.max(1, sliceMetrics.length),
       );
+      const contrastScore = round1(
+        sliceMetrics.reduce((sum, item) => sum + item.contrastScore, 0) /
+          Math.max(1, sliceMetrics.length),
+      );
+      const sharpnessScore = round1(
+        sliceMetrics.reduce((sum, item) => sum + item.sharpnessScore, 0) /
+          Math.max(1, sliceMetrics.length),
+      );
+      const centerSharpnessScore = round1(
+        sliceMetrics.reduce((sum, item) => sum + item.centerSharpnessScore, 0) /
+          Math.max(1, sliceMetrics.length),
+      );
+      const stabilityScore = computeStabilityScore(motionValues, sceneDuration, sharpnessScore);
+      const audioEnergyScore = averageAudioScoreInRange(
+        startSec,
+        endSec,
+        audioWindowEnergies,
+        validPeaks,
+      );
+
+      // Average visual signature across frames in this moment window.
+      const sigLen = sliceMetrics[0]?.visualSignature.length ?? 12;
+      const visualSignature = Array.from({ length: sigLen }, (_, dim) => {
+        const avg =
+          sliceMetrics.reduce((sum, item) => sum + (item.visualSignature[dim] ?? 0), 0) /
+          Math.max(1, sliceMetrics.length);
+        return round3(clamp(avg, 0, 1));
+      });
+
+      let qualityScore: number;
+      if (brightnessScore < 28 || exposureScore < 28 || sharpnessScore < 20) {
+        qualityScore = round1(
+          clamp(
+            Math.min(brightnessScore, exposureScore, sharpnessScore) * 0.9 + motionScore * 0.1,
+            0,
+            34,
+          ),
+        );
+      } else {
+        qualityScore = round1(
+          clamp(
+            sharpnessScore * 0.3 +
+              exposureScore * 0.24 +
+              stabilityScore * 0.2 +
+              motionScore * 0.14 +
+              audioEnergyScore * 0.12,
+            0,
+            100,
+          ),
+        );
+      }
+
+      const roleTag = classifySceneRole({
+        durationSec: sceneDuration,
+        motionScore,
+        brightnessScore,
+        exposureScore,
+        sharpnessScore,
+        stabilityScore,
+        audioEnergyScore,
+        qualityScore,
+      });
+
+      const bestForIntents = classifyBestIntents({
+        roleTag,
+        sharpnessScore,
+        centerSharpnessScore,
+        exposureScore,
+        contrastScore,
+        stabilityScore,
+        motionScore,
+        qualityScore,
+      });
+
+      scenes.push({
+        sceneId: `scene-${scenes.length + 1}`,
+        sourceAssetId: sourceId,
+        startSec,
+        endSec,
+        durationSec: sceneDuration,
+        motionScore,
+        brightnessScore,
+        sharpnessScore,
+        exposureScore,
+        stabilityScore,
+        visualSignature,
+        bestForIntents,
+        audioEnergyScore,
+        qualityScore,
+        roleTag,
+      });
     }
-
-    const roleTag = classifySceneRole({
-      durationSec: sceneDuration,
-      motionScore,
-      brightnessScore,
-      sharpnessScore,
-      audioEnergyScore,
-      qualityScore,
-    });
-
-    return {
-      sceneId: `scene-${sceneIdx + 1}`,
-      sourceAssetId: sourceId,
-      startSec,
-      endSec,
-      durationSec: sceneDuration,
-      motionScore,
-      brightnessScore,
-      sharpnessScore,
-      audioEnergyScore,
-      qualityScore,
-      roleTag,
-    };
-  });
+  }
 
   return {
     sourceId,
@@ -481,6 +742,13 @@ export function buildFallbackSourceAnalysis(params: {
   const sceneCount = Math.min(8, Math.max(4, Math.round(durationSec / 3.5)));
   const span = durationSec / sceneCount;
 
+  const intentBuckets: readonly (readonly NarrativeBeatIntent[])[] = [
+    ['hook-impact', 'action-demo'],
+    ['product-closeup', 'lifestyle-benefit'],
+    ['action-demo', 'hook-impact'],
+    ['lifestyle-benefit', 'cta-closing'],
+  ];
+
   const scenes: AnalyzedSceneContract[] = Array.from({ length: sceneCount }, (_, idx) => {
     const startSec = round3(idx * span);
     const endSec = idx === sceneCount - 1 ? durationSec : round3((idx + 1) * span);
@@ -489,6 +757,9 @@ export function buildFallbackSourceAnalysis(params: {
       idx % 3 === 0 ? 'hook-candidate' : idx % 3 === 1 ? 'action-highlight' : 'detail-closeup';
     const qualityScore =
       roleTag === 'hook-candidate' ? 84 : roleTag === 'action-highlight' ? 76 : 68;
+    const visualSignature = Array.from({ length: 12 }, (_, dim) =>
+      round3(clamp(((idx * 3 + dim * 2) % 10) / 10 + 0.05, 0, 1)),
+    );
     return {
       sceneId: `scene-${idx + 1}`,
       sourceAssetId: params.sourceId,
@@ -497,7 +768,11 @@ export function buildFallbackSourceAnalysis(params: {
       durationSec: sceneDuration,
       motionScore: roleTag === 'detail-closeup' ? 24 : 58,
       brightnessScore: 88,
+      exposureScore: 86,
+      stabilityScore: roleTag === 'detail-closeup' ? 88 : 80,
       sharpnessScore: 79,
+      visualSignature,
+      bestForIntents: [...intentBuckets[idx % intentBuckets.length]!],
       audioEnergyScore: roleTag === 'hook-candidate' ? 74 : 56,
       qualityScore,
       roleTag,

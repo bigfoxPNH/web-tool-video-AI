@@ -58,7 +58,9 @@ import {
   type ColorGradePreset,
   type LogoPosition,
   type MultiSourceStrategy,
+  type NarrativeBeatIntent,
   type RenderJobContract,
+  type SceneShotContract,
   type TtsProviderMode,
   type TtsVoice,
 } from '../../../domain/contracts';
@@ -103,6 +105,14 @@ const ROLE_TAG_META: Record<AnalyzedSceneRoleTag, { label: string; color: string
   'low-quality': { label: 'Chất lượng thấp', color: '#8c8c8c' },
 };
 
+const INTENT_DISPLAY_META: Record<NarrativeBeatIntent, { label: string; color: string }> = {
+  'hook-impact': { label: 'Hook', color: '#fa8c16' },
+  'product-closeup': { label: 'Cận cảnh SP', color: '#13c2c2' },
+  'action-demo': { label: 'Hành động', color: '#722ed1' },
+  'lifestyle-benefit': { label: 'Lợi ích', color: '#52c41a' },
+  'cta-closing': { label: 'CTA', color: '#eb2f96' },
+};
+
 const MULTI_SOURCE_STRATEGY_LABELS: Record<MultiSourceStrategy, string> = {
   'cross-mix-all': 'Trộn chéo tất cả video',
   'balanced-rotation': 'Xoay vòng cân bằng',
@@ -111,12 +121,52 @@ const MULTI_SOURCE_STRATEGY_LABELS: Record<MultiSourceStrategy, string> = {
 
 function formatClockRange(startSec: number, endSec: number): string {
   const fmt = (sec: number) => {
-    const s = Math.max(0, Math.round(sec));
-    const mm = String(Math.floor(s / 60)).padStart(2, '0');
-    const ss = String(s % 60).padStart(2, '0');
+    const clamped = Math.max(0, sec);
+    const mm = String(Math.floor(clamped / 60)).padStart(2, '0');
+    const ss = (clamped % 60).toFixed(1).padStart(4, '0');
     return `${mm}:${ss}`;
   };
   return `${fmt(startSec)}–${fmt(endSec)}`;
+}
+
+function summarizeTimelineMetrics(shots: readonly SceneShotContract[]): {
+  beatCount: number;
+  repeatPct: number;
+  avgQuality: number | null;
+} {
+  if (shots.length === 0) return { beatCount: 0, repeatPct: 0, avgQuality: null };
+  const beatIndices = new Set<number>();
+  let overlappingCount = 0;
+  let qualitySum = 0;
+  let qualityCount = 0;
+
+  for (let i = 0; i < shots.length; i += 1) {
+    const shot = shots[i]!;
+    if (typeof shot.matchedBeatIndex === 'number') beatIndices.add(shot.matchedBeatIndex);
+    if (typeof shot.qualityScore === 'number') {
+      qualitySum += shot.qualityScore;
+      qualityCount += 1;
+    }
+    const srcA = shot.sourceAssetId ?? '__single__';
+    for (let j = 0; j < i; j += 1) {
+      const prev = shots[j]!;
+      const srcB = prev.sourceAssetId ?? '__single__';
+      if (
+        srcA === srcB &&
+        shot.sourceStartSec < prev.sourceEndSec - 0.05 &&
+        shot.sourceEndSec > prev.sourceStartSec + 0.05
+      ) {
+        overlappingCount += 1;
+        break;
+      }
+    }
+  }
+
+  return {
+    beatCount: beatIndices.size > 0 ? beatIndices.size : shots.length,
+    repeatPct: Math.round((overlappingCount / shots.length) * 100),
+    avgQuality: qualityCount > 0 ? Math.round(qualitySum / qualityCount) : null,
+  };
 }
 
 export default function UnifiedStudioPage() {
@@ -1130,84 +1180,142 @@ export default function UnifiedStudioPage() {
                     />
                   </Col>
                 </Row>
-                {plan && plan.shots.length > 0 && (
-                  <div style={{ marginTop: 12 }}>
-                    <Space
-                      style={{ width: '100%', justifyContent: 'space-between', marginBottom: 4 }}
-                    >
-                      <Typography.Text type="secondary" style={{ fontSize: 12 }}>
-                        Visual Shot Timeline ({plan.shots.length} cảnh ·{' '}
-                        {plan.colorGradePreset
-                          ? COLOR_GRADE_LABELS[plan.colorGradePreset]
-                          : STYLE_LABELS[plan.stylePreset]}
-                        )
-                      </Typography.Text>
-                      <Typography.Text type="secondary" style={{ fontSize: 11 }}>
-                        Rê chuột vào từng đoạn để xem mốc cắt &amp; tốc độ
-                      </Typography.Text>
-                    </Space>
-                    <div
-                      aria-label={`Visual Shot Timeline cho Video #${script.slotIndex + 1}`}
-                      style={{
-                        display: 'flex',
-                        gap: 3,
-                        height: 22,
-                        width: '100%',
-                        borderRadius: 6,
-                        overflow: 'hidden',
-                        background: '#f5f5f5',
-                        padding: 2,
-                      }}
-                    >
-                      {plan.shots.map((shot, shotIdx) => {
-                        const role = shot.roleTag ?? 'b-roll';
-                        const meta = ROLE_TAG_META[role];
-                        const srcInfo = shot.sourceAssetId
-                          ? sourceIndexById.get(shot.sourceAssetId)
-                          : undefined;
-                        const srcLabel = srcInfo
-                          ? `Suộc #${srcInfo.index} (${srcInfo.fileName})`
-                          : source.asset
-                            ? `Suộc #1 (${source.asset.fileName})`
-                            : `Cảnh #${shotIdx + 1}`;
-                        const widthPct =
-                          duration > 0
-                            ? (shot.durationSec / duration) * 100
-                            : 100 / plan.shots.length;
-                        return (
-                          <Tooltip
-                            key={`${script.slotIndex}-shot-${shotIdx}`}
-                            title={`${srcLabel} • ${formatClockRange(shot.sourceStartSec, shot.sourceEndSec)} • ${shot.transitionIn} • ${shot.playbackRate}x (${meta.label})`}
-                          >
-                            <div
-                              style={{
-                                width: `${widthPct}%`,
-                                minWidth: 16,
-                                height: '100%',
-                                background: meta.color,
-                                borderRadius: 4,
-                                color: '#fff',
-                                fontSize: 10,
-                                fontWeight: 700,
-                                display: 'flex',
-                                alignItems: 'center',
-                                justifyContent: 'center',
-                                cursor: 'default',
-                                whiteSpace: 'nowrap',
-                                overflow: 'hidden',
-                                paddingInline: 4,
-                              }}
-                            >
-                              {source.pool.length > 1 && srcInfo
-                                ? `S${srcInfo.index} · ${shot.playbackRate}x`
-                                : `#${shotIdx + 1} · ${shot.playbackRate}x`}
-                            </div>
-                          </Tooltip>
-                        );
-                      })}
-                    </div>
-                  </div>
-                )}
+                {plan &&
+                  plan.shots.length > 0 &&
+                  (() => {
+                    const metrics = summarizeTimelineMetrics(plan.shots);
+                    return (
+                      <div style={{ marginTop: 12 }}>
+                        <Space
+                          wrap
+                          style={{
+                            width: '100%',
+                            justifyContent: 'space-between',
+                            marginBottom: 6,
+                          }}
+                        >
+                          <Space wrap size={6}>
+                            <Typography.Text type="secondary" style={{ fontSize: 12 }}>
+                              Director Timeline ({plan.shots.length} cảnh ·{' '}
+                              {plan.colorGradePreset
+                                ? COLOR_GRADE_LABELS[plan.colorGradePreset]
+                                : STYLE_LABELS[plan.stylePreset]}
+                              )
+                            </Typography.Text>
+                            <Tag color="geekblue" style={{ marginInlineEnd: 0, fontSize: 11 }}>
+                              Khớp {metrics.beatCount} nhịp kịch bản • {metrics.repeatPct}% lặp cảnh
+                              {metrics.avgQuality !== null
+                                ? ` • Điểm cảnh TB ${metrics.avgQuality}/100`
+                                : ''}
+                            </Tag>
+                          </Space>
+                          <Typography.Text type="secondary" style={{ fontSize: 11 }}>
+                            Rê chuột vào từng đoạn để xem câu kịch bản khớp &amp; điểm chất lượng
+                          </Typography.Text>
+                        </Space>
+                        <div
+                          aria-label={`Visual Shot Timeline cho Video #${script.slotIndex + 1}`}
+                          style={{
+                            display: 'flex',
+                            gap: 3,
+                            height: 24,
+                            width: '100%',
+                            borderRadius: 6,
+                            overflow: 'hidden',
+                            background: '#f5f5f5',
+                            padding: 2,
+                          }}
+                        >
+                          {plan.shots.map((shot, shotIdx) => {
+                            const intentMeta = shot.matchedIntent
+                              ? INTENT_DISPLAY_META[shot.matchedIntent]
+                              : null;
+                            const role = shot.roleTag ?? 'b-roll';
+                            const roleMeta = ROLE_TAG_META[role];
+                            const barColor = intentMeta?.color ?? roleMeta.color;
+                            const srcInfo = shot.sourceAssetId
+                              ? sourceIndexById.get(shot.sourceAssetId)
+                              : undefined;
+                            const srcLabel = srcInfo
+                              ? `Suộc #${srcInfo.index} (${srcInfo.fileName})`
+                              : source.asset
+                                ? `Suộc #1 (${source.asset.fileName})`
+                                : `Cảnh #${shotIdx + 1}`;
+                            const widthPct =
+                              duration > 0
+                                ? (shot.durationSec / duration) * 100
+                                : 100 / plan.shots.length;
+                            const beatSnippet = shot.matchedBeatText
+                              ? shot.matchedBeatText.length > 72
+                                ? `${shot.matchedBeatText.slice(0, 72)}…`
+                                : shot.matchedBeatText
+                              : null;
+                            const tooltipNode = (
+                              <div style={{ fontSize: 12, lineHeight: 1.45 }}>
+                                <div>
+                                  <strong>
+                                    {srcLabel} •{' '}
+                                    {formatClockRange(shot.sourceStartSec, shot.sourceEndSec)} •{' '}
+                                    {shot.playbackRate}x
+                                  </strong>
+                                </div>
+                                <div>
+                                  Ý định: <strong>{intentMeta?.label ?? roleMeta.label}</strong> ·{' '}
+                                  Chuyển cảnh: {shot.transitionIn}
+                                </div>
+                                {beatSnippet && (
+                                  <div style={{ fontStyle: 'italic', marginTop: 2 }}>
+                                    &ldquo;{beatSnippet}&rdquo;
+                                  </div>
+                                )}
+                                {(shot.qualityScore !== undefined || shot.selectionReason) && (
+                                  <div style={{ opacity: 0.9, marginTop: 2 }}>
+                                    {shot.qualityScore !== undefined
+                                      ? `Chất lượng: ${Math.round(shot.qualityScore)}/100`
+                                      : ''}
+                                    {shot.qualityScore !== undefined && shot.selectionReason
+                                      ? ' — '
+                                      : ''}
+                                    {shot.selectionReason ?? ''}
+                                  </div>
+                                )}
+                              </div>
+                            );
+                            return (
+                              <Tooltip
+                                key={`${script.slotIndex}-shot-${shotIdx}`}
+                                title={tooltipNode}
+                              >
+                                <div
+                                  style={{
+                                    width: `${widthPct}%`,
+                                    minWidth: 16,
+                                    height: '100%',
+                                    background: barColor,
+                                    borderRadius: 4,
+                                    color: '#fff',
+                                    fontSize: 10,
+                                    fontWeight: 700,
+                                    display: 'flex',
+                                    alignItems: 'center',
+                                    justifyContent: 'center',
+                                    cursor: 'default',
+                                    whiteSpace: 'nowrap',
+                                    overflow: 'hidden',
+                                    paddingInline: 4,
+                                  }}
+                                >
+                                  {source.pool.length > 1 && srcInfo
+                                    ? `S${srcInfo.index} · ${intentMeta?.label ?? `#${shotIdx + 1}`}`
+                                    : `${intentMeta?.label ?? `#${shotIdx + 1}`} · ${shot.playbackRate}x`}
+                                </div>
+                              </Tooltip>
+                            );
+                          })}
+                        </div>
+                      </div>
+                    );
+                  })()}
                 {(!hasContent ||
                   duration < 3 ||
                   issues.some((issue) => issue.severity === 'error')) && (

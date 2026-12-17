@@ -20,6 +20,7 @@ import {
   TTS_VOICES,
   type TtsProviderMode,
   type TtsVoice,
+  type TtsWordTimingContract,
   type VoiceConfigContract,
 } from '../domain/contracts';
 import { countWords } from '../domain/validators';
@@ -95,6 +96,8 @@ export interface TtsSynthesizeResult {
   model: string;
   voice: TtsVoice;
   speed: number;
+  /** Optional real per-word timestamps aligned to the original display script (TASK-021). */
+  wordTimings?: TtsWordTimingContract[];
 }
 
 export type TtsErrorCode =
@@ -267,6 +270,123 @@ function safeProviderOrigin(baseUrl: string): string {
   } catch {
     return baseUrl;
   }
+}
+
+/** Decodes a Base64 string (standard or data-URI prefixed) into a binary `ArrayBuffer`. */
+export function decodeBase64ToArrayBuffer(base64Input: string): ArrayBuffer {
+  const cleaned = base64Input
+    .trim()
+    .replace(/^data:[^;]+;base64,/iu, '')
+    .replace(/\s+/gu, '');
+  if (!cleaned) return new ArrayBuffer(0);
+  const binary = atob(cleaned);
+  const bytes = new Uint8Array(binary.length);
+  for (let i = 0; i < binary.length; i += 1) {
+    bytes[i] = binary.charCodeAt(i);
+  }
+  return bytes.buffer;
+}
+
+function parseRawWordTimings(raw: unknown): TtsWordTimingContract[] {
+  if (!Array.isArray(raw)) return [];
+  const timings: TtsWordTimingContract[] = [];
+  for (const item of raw) {
+    if (typeof item !== 'object' || item === null || Array.isArray(item)) continue;
+    const rec = item as Record<string, unknown>;
+    const rawText =
+      typeof rec.text === 'string' ? rec.text : typeof rec.word === 'string' ? rec.word : '';
+    const text = rawText.trim();
+    const rawStart = typeof rec.startSec === 'number' ? rec.startSec : rec.start;
+    const rawEnd = typeof rec.endSec === 'number' ? rec.endSec : rec.end;
+    if (
+      text &&
+      typeof rawStart === 'number' &&
+      Number.isFinite(rawStart) &&
+      rawStart >= 0 &&
+      typeof rawEnd === 'number' &&
+      Number.isFinite(rawEnd) &&
+      rawEnd > rawStart
+    ) {
+      timings.push({
+        text,
+        startSec: round3(rawStart),
+        endSec: round3(rawEnd),
+      });
+    }
+  }
+  return timings.sort((a, b) => a.startSec - b.startSec);
+}
+
+function displayTokenSpeechWeight(token: string): number {
+  const core = token.replace(/^[^\p{L}\p{N}]+|[^\p{L}\p{N}]+$/gu, '');
+  if (!core) return 0.6;
+  // Brand / alphanumeric acronyms (e.g. "3D", "IPX7", "Flyco") expand into multiple spoken syllables.
+  const hasDigit = /\d/u.test(core);
+  const isAllCapsAcronym = /^[A-Z0-9]{2,}$/u.test(core);
+  const isForeignBrand =
+    /^[A-Za-z]{4,}$/u.test(core) &&
+    !/[àáạảãâầấậẩẫăằắặẳẵèéẹẻẽêềếệểễìíịỉĩòóọỏõôồốộổỗơờớợởỡùúụủũưừứựửữỳýỵỷỹđ]/iu.test(core);
+  let weight: number;
+  if (isAllCapsAcronym || hasDigit) {
+    weight = Math.max(1.5, Math.min(4, core.length * 0.85));
+  } else if (isForeignBrand) {
+    weight = Math.max(1.4, Math.min(3, core.length / 2.6));
+  } else {
+    weight = Math.max(0.85, Math.min(1.6, core.length / 4.2));
+  }
+  if (/[.!?…;]$/u.test(token)) weight += 0.45;
+  else if (/[,:]$/u.test(token)) weight += 0.2;
+  return weight;
+}
+
+/**
+ * Aligns spoken word timings returned by Local TTS Server v2 (which may speak
+ * phonetic forms such as `"flai cô"`, `"ba đê"`) back onto the clean display tokens
+ * of `originalScript` (`"Flyco"`, `"3D"`, `"IPX7"`), preserving real speech start/end
+ * timestamps and natural inter-clause pauses (TASK-021).
+ */
+export function alignWordTimingsToOriginalScript(
+  rawTimings: readonly TtsWordTimingContract[],
+  originalScript: string,
+): TtsWordTimingContract[] {
+  const displayTokens = originalScript.trim().split(/\s+/u).filter(Boolean);
+  if (rawTimings.length === 0 || displayTokens.length === 0) return [];
+
+  // Exact 1-to-1 token match: keep original clean typography with exact raw timestamps.
+  if (displayTokens.length === rawTimings.length) {
+    return displayTokens.map((text, idx) => ({
+      text,
+      startSec: round3(rawTimings[idx]!.startSec),
+      endSec: round3(rawTimings[idx]!.endSec),
+    }));
+  }
+
+  // Piecewise-linear projection over the real rawTimings curve preserves real TTS pauses & pacing.
+  const timeAtRatio = (ratio: number): number => {
+    const clamped = Math.min(1, Math.max(0, ratio));
+    const n = rawTimings.length;
+    if (clamped <= 0) return rawTimings[0]!.startSec;
+    if (clamped >= 1) return rawTimings[n - 1]!.endSec;
+    const pos = clamped * n;
+    const idx = Math.min(n - 1, Math.floor(pos));
+    const localFrac = pos - idx;
+    const slot = rawTimings[idx]!;
+    return slot.startSec + (slot.endSec - slot.startSec) * localFrac;
+  };
+
+  const weights = displayTokens.map(displayTokenSpeechWeight);
+  const totalWeight = weights.reduce((sum, w) => sum + w, 0) || displayTokens.length;
+
+  let cumulative = 0;
+  return displayTokens.map((text, idx) => {
+    const startRatio = cumulative / totalWeight;
+    cumulative += weights[idx]!;
+    const endRatio = idx === displayTokens.length - 1 ? 1 : cumulative / totalWeight;
+    const startSec = round3(timeAtRatio(startRatio));
+    const rawEndSec = round3(timeAtRatio(endRatio));
+    const endSec = round3(Math.max(startSec + 0.04, rawEndSec));
+    return { text, startSec, endSec };
+  });
 }
 
 /**
@@ -774,18 +894,112 @@ export async function synthesizeSpeechWithTtsAdapter(
 
   const providerHost = safeProviderHost(baseUrl);
   const providerOrigin = safeProviderOrigin(baseUrl);
+  const requestBody = JSON.stringify({
+    model,
+    input,
+    voice,
+    speed,
+    response_format: 'mp3',
+  });
+
+  // TASK-021: For Local TTS Server v2, try `/audio/speech-with-timings` first; fall back cleanly on 404.
+  if (isLocalRequest) {
+    let timingsResponse: Response;
+    try {
+      timingsResponse = await fetchFn(`${baseUrl}/audio/speech-with-timings`, {
+        method: 'POST',
+        headers,
+        body: requestBody,
+        signal,
+      });
+    } catch (err) {
+      if (signal?.aborted || isAbortLike(err)) {
+        throw new TtsAdapterError('aborted', 'Đã huỷ yêu cầu tổng hợp giọng đọc AI.', {
+          retryable: false,
+          cause: err,
+        });
+      }
+      throw new TtsAdapterError(
+        'network',
+        `Không kết nối được server giọng đọc cục bộ tại ${providerOrigin}. Hãy kiểm tra cửa sổ PowerShell chạy uvicorn đã mở chưa.`,
+        { retryable: true, cause: err },
+      );
+    }
+
+    if (timingsResponse.ok) {
+      try {
+        const jsonPayload = (await timingsResponse.json()) as Record<string, unknown>;
+        const audioBase64 =
+          typeof jsonPayload.audioBase64 === 'string'
+            ? jsonPayload.audioBase64
+            : typeof jsonPayload.audio_base64 === 'string'
+              ? jsonPayload.audio_base64
+              : '';
+        const rawTimings = parseRawWordTimings(jsonPayload.timings);
+        if (audioBase64) {
+          const decodedBytes = decodeBase64ToArrayBuffer(audioBase64);
+          if (decodedBytes.byteLength > 0) {
+            const payloadMime =
+              typeof jsonPayload.mimeType === 'string' && jsonPayload.mimeType.trim()
+                ? jsonPayload.mimeType.trim()
+                : typeof jsonPayload.mime_type === 'string' && jsonPayload.mime_type.trim()
+                  ? jsonPayload.mime_type.trim()
+                  : 'audio/mpeg';
+            const normalized = ensureDecodableAudioBuffer(decodedBytes, payloadMime);
+            const measuredDuration = await measureAudioDurationSec(
+              normalized.audioData,
+              input,
+              speed,
+            );
+            const alignedTimings = alignWordTimingsToOriginalScript(rawTimings, input);
+            const timingEndSec =
+              alignedTimings.length > 0 ? alignedTimings[alignedTimings.length - 1]!.endSec : 0;
+            const jsonDuration =
+              typeof jsonPayload.durationSec === 'number' &&
+              Number.isFinite(jsonPayload.durationSec) &&
+              jsonPayload.durationSec > 0
+                ? round3(jsonPayload.durationSec)
+                : 0;
+            const audioDurationSec = round3(Math.max(measuredDuration, timingEndSec, jsonDuration));
+            return {
+              audioData: normalized.audioData,
+              mimeType: normalized.mimeType,
+              audioDurationSec,
+              isFallback: false,
+              model,
+              voice,
+              speed,
+              ...(alignedTimings.length > 0 ? { wordTimings: alignedTimings } : {}),
+            };
+          }
+        }
+      } catch (parseErr) {
+        if (signal?.aborted || isAbortLike(parseErr)) {
+          throw new TtsAdapterError('aborted', 'Đã huỷ yêu cầu tổng hợp giọng đọc AI.', {
+            retryable: false,
+            cause: parseErr,
+          });
+        }
+        // If response wasn't valid speech-with-timings JSON, fall through cleanly to standard `/audio/speech`.
+      }
+    } else if (timingsResponse.status !== 404) {
+      // Non-404 error from local server -> reuse standard HTTP error path by falling through only on 404.
+      const detail = await extractHttpErrorDetail(timingsResponse, apiKey);
+      const suffix = detail ? ` Chi tiết: ${detail}` : '';
+      throw new TtsAdapterError(
+        timingsResponse.status === 429 ? 'rate-limit' : 'server',
+        `Server TTS cục bộ trả về lỗi (HTTP ${timingsResponse.status} — ${providerHost}).${suffix}`,
+        { status: timingsResponse.status, retryable: timingsResponse.status >= 500 },
+      );
+    }
+  }
+
   let response: Response;
   try {
     response = await fetchFn(`${baseUrl}/audio/speech`, {
       method: 'POST',
       headers,
-      body: JSON.stringify({
-        model,
-        input,
-        voice,
-        speed,
-        response_format: 'mp3',
-      }),
+      body: requestBody,
       signal,
     });
   } catch (err) {

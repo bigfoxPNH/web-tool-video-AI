@@ -16,6 +16,7 @@ import {
 import {
   TTS_SETTINGS_LOCAL_KEY,
   TtsAdapterError,
+  alignWordTimingsToOriginalScript,
   checkLocalTtsHealth,
   createSilentWavBuffer,
   ensureDecodableAudioBuffer,
@@ -637,13 +638,15 @@ describe('TASK-009: ttsAdapter & AiVoiceCanvasAdapter', () => {
     it('1) succeeds in local-free mode at http://127.0.0.1:5050/v1 even when sessionStorage is completely empty', async () => {
       const emptySession = createFakeStorage();
       const mp3Bytes = new Uint8Array([0x49, 0x44, 0x33, 0x03, 0x00, 0x00, 0x00, 0x00]);
-      const fetchMock = vi.fn<typeof fetch>(
-        async () =>
-          new Response(mp3Bytes, {
-            status: 200,
-            headers: { 'Content-Type': 'audio/mpeg' },
-          }),
-      );
+      const fetchMock = vi.fn<typeof fetch>(async (inputUrl) => {
+        if (String(inputUrl).endsWith('/audio/speech-with-timings')) {
+          return new Response('Not Found', { status: 404 });
+        }
+        return new Response(mp3Bytes, {
+          status: 200,
+          headers: { 'Content-Type': 'audio/mpeg' },
+        });
+      });
 
       const result = await synthesizeSpeechWithTtsAdapter({
         input: 'Xin chào từ server giọng đọc tiếng Việt cục bộ!',
@@ -656,8 +659,9 @@ describe('TASK-009: ttsAdapter & AiVoiceCanvasAdapter', () => {
         fallbackMode: 'never',
       });
 
-      expect(fetchMock).toHaveBeenCalledTimes(1);
-      const [url, init] = fetchMock.mock.calls[0]!;
+      const speechCall = fetchMock.mock.calls.find(([u]) => String(u).endsWith('/audio/speech'));
+      expect(speechCall).toBeDefined();
+      const [url, init] = speechCall!;
       expect(url).toBe('http://127.0.0.1:5050/v1/audio/speech');
       expect((init?.headers as Record<string, string>).Authorization).toBe('Bearer local-free');
       expect(JSON.parse(String(init?.body))).toMatchObject({
@@ -681,10 +685,12 @@ describe('TASK-009: ttsAdapter & AiVoiceCanvasAdapter', () => {
       expect(normalizeTtsBaseUrl('https://api.openai.com/v1/')).toBe('https://api.openai.com/v1');
 
       const mp3Bytes = new Uint8Array([0x49, 0x44, 0x33, 0x03, 0x00, 0x00, 0x00, 0x00]);
-      const fetchMock = vi.fn<typeof fetch>(
-        async () =>
-          new Response(mp3Bytes, { status: 200, headers: { 'Content-Type': 'audio/mpeg' } }),
-      );
+      const fetchMock = vi.fn<typeof fetch>(async (inputUrl) => {
+        if (String(inputUrl).endsWith('/audio/speech-with-timings')) {
+          return new Response('Not Found', { status: 404 });
+        }
+        return new Response(mp3Bytes, { status: 200, headers: { 'Content-Type': 'audio/mpeg' } });
+      });
 
       await synthesizeSpeechWithTtsAdapter({
         input: 'Kiểm tra tự động thêm /v1.',
@@ -695,7 +701,9 @@ describe('TASK-009: ttsAdapter & AiVoiceCanvasAdapter', () => {
         fetchImpl: fetchMock,
         fallbackMode: 'never',
       });
-      expect(fetchMock.mock.calls[0]?.[0]).toBe('http://127.0.0.1:5050/v1/audio/speech');
+      expect(
+        fetchMock.mock.calls.some(([u]) => u === 'http://127.0.0.1:5050/v1/audio/speech'),
+      ).toBe(true);
 
       // Failed to fetch -> clear Vietnamese uvicorn hint
       const offlineFetch = vi.fn<typeof fetch>(async () => {
@@ -828,13 +836,15 @@ describe('TASK-009: ttsAdapter & AiVoiceCanvasAdapter', () => {
       });
 
       const mp3Bytes = new Uint8Array([0x49, 0x44, 0x33, 0x03, 0x00, 0x00, 0x00, 0x00]);
-      const sharedFetch = vi.fn<typeof fetch>(
-        async () =>
-          new Response(mp3Bytes, {
-            status: 200,
-            headers: { 'Content-Type': 'audio/mpeg' },
-          }),
-      );
+      const sharedFetch = vi.fn<typeof fetch>(async (inputUrl) => {
+        if (String(inputUrl).endsWith('/audio/speech-with-timings')) {
+          return new Response('Not Found', { status: 404 });
+        }
+        return new Response(mp3Bytes, {
+          status: 200,
+          headers: { 'Content-Type': 'audio/mpeg' },
+        });
+      });
       const emptySession = createFakeStorage();
 
       const previewRes = await batchStudioActions.previewTtsVoice({
@@ -842,12 +852,15 @@ describe('TASK-009: ttsAdapter & AiVoiceCanvasAdapter', () => {
         storageOverride: emptySession,
       });
       expect(previewRes.ok).toBe(true);
-      expect(sharedFetch).toHaveBeenCalledTimes(1);
-      expect(sharedFetch.mock.calls[0]?.[0]).toBe('http://127.0.0.1:5050/v1/audio/speech');
+      const speechCallsAfterPreview = sharedFetch.mock.calls.filter(([u]) =>
+        String(u).endsWith('/audio/speech'),
+      );
+      expect(speechCallsAfterPreview).toHaveLength(1);
+      expect(speechCallsAfterPreview[0]?.[0]).toBe('http://127.0.0.1:5050/v1/audio/speech');
       expect(
-        (sharedFetch.mock.calls[0]?.[1]?.headers as Record<string, string>).Authorization,
+        (speechCallsAfterPreview[0]?.[1]?.headers as Record<string, string>).Authorization,
       ).toBe('Bearer local-free');
-      expect(JSON.parse(String(sharedFetch.mock.calls[0]?.[1]?.body))).toMatchObject({
+      expect(JSON.parse(String(speechCallsAfterPreview[0]?.[1]?.body))).toMatchObject({
         voice: 'onyx',
         speed: 1.1,
       });
@@ -875,11 +888,119 @@ describe('TASK-009: ttsAdapter & AiVoiceCanvasAdapter', () => {
       expect(summary.status).toBe('completed');
       expect(summary.completed).toBe(3);
       expect(summary.failed).toBe(0);
-      // 1 preview call + 3 batch jobs all hit the exact same normalized local endpoint
-      expect(sharedFetch).toHaveBeenCalledTimes(4);
-      for (const call of sharedFetch.mock.calls) {
+      // 1 preview call + 3 batch jobs all hit the exact same normalized local speech endpoint
+      const allSpeechCalls = sharedFetch.mock.calls.filter(([u]) =>
+        String(u).endsWith('/audio/speech'),
+      );
+      expect(allSpeechCalls).toHaveLength(4);
+      for (const call of allSpeechCalls) {
         expect(call[0]).toBe('http://127.0.0.1:5050/v1/audio/speech');
       }
+    });
+  });
+
+  describe('TASK-021: Precision Word Timings (/audio/speech-with-timings), 404 Fallback & Clean Audio Default', () => {
+    it('defaults sourceAudioVolume (original video volume) to 0 when AI voice is enabled', () => {
+      expect(DEFAULT_VOICE_CONFIG.sourceAudioVolume).toBe(0);
+    });
+
+    it('calls /v1/audio/speech-with-timings, decodes audioBase64, and aligns phonetic timings back to clean original script', async () => {
+      const mp3Bytes = new Uint8Array([0x49, 0x44, 0x33, 0x03, 0x00, 0x00, 0x00, 0x00]);
+      const audioBase64 = btoa(String.fromCharCode(...mp3Bytes));
+
+      // Server v2 returns phonetic spoken tokens ("flai", "cô", "ba", "đê", "ai", "pi", "ích", "bảy")
+      const v2Fetch = vi.fn<typeof fetch>(async (url) => {
+        expect(url).toBe('http://127.0.0.1:5050/v1/audio/speech-with-timings');
+        return new Response(
+          JSON.stringify({
+            audioBase64,
+            mimeType: 'audio/mpeg',
+            durationSec: 2.8,
+            timings: [
+              { text: 'máy', startSec: 0.0, endSec: 0.25 },
+              { text: 'flai', startSec: 0.25, endSec: 0.5 },
+              { text: 'cô', startSec: 0.5, endSec: 0.75 },
+              { text: 'lưỡi', startSec: 0.8, endSec: 1.05 },
+              { text: 'ba', startSec: 1.05, endSec: 1.3 },
+              { text: 'đê', startSec: 1.3, endSec: 1.55 },
+              { text: 'chống', startSec: 1.6, endSec: 1.85 },
+              { text: 'nước', startSec: 1.85, endSec: 2.1 },
+              { text: 'ai', startSec: 2.15, endSec: 2.3 },
+              { text: 'pi', startSec: 2.3, endSec: 2.45 },
+              { text: 'ích', startSec: 2.45, endSec: 2.6 },
+              { text: 'bảy', startSec: 2.6, endSec: 2.8 },
+            ],
+          }),
+          { status: 200, headers: { 'Content-Type': 'application/json' } },
+        );
+      });
+
+      const originalScript = 'Máy Flyco lưỡi 3D chống nước IPX7';
+      const result = await synthesizeSpeechWithTtsAdapter({
+        input: originalScript,
+        providerMode: 'local-free',
+        localBaseUrl: 'http://127.0.0.1:5050',
+        voice: 'nova',
+        speed: 1.05,
+        storageOverride: createFakeStorage(),
+        fetchImpl: v2Fetch,
+        fallbackMode: 'never',
+      });
+
+      expect(v2Fetch).toHaveBeenCalledTimes(1);
+      expect(result.audioData.byteLength).toBe(mp3Bytes.byteLength);
+      expect(result.mimeType).toBe('audio/mpeg');
+      expect(result.wordTimings).toBeDefined();
+      // Preserves exact original clean typography ("Flyco", "3D", "IPX7") while riding real 0..2.8s speech span
+      expect(result.wordTimings!.map((w) => w.text)).toEqual([
+        'Máy',
+        'Flyco',
+        'lưỡi',
+        '3D',
+        'chống',
+        'nước',
+        'IPX7',
+      ]);
+      expect(result.wordTimings![0]!.startSec).toBe(0);
+      expect(result.wordTimings!.at(-1)!.endSec).toBeCloseTo(2.8, 2);
+
+      // Direct alignWordTimingsToOriginalScript helper sanity check
+      const aligned = alignWordTimingsToOriginalScript(
+        [
+          { text: 'ba', startSec: 0, endSec: 0.4 },
+          { text: 'đê', startSec: 0.4, endSec: 0.8 },
+        ],
+        '3D',
+      );
+      expect(aligned).toEqual([{ text: '3D', startSec: 0, endSec: 0.8 }]);
+    });
+
+    it('falls back seamlessly to /v1/audio/speech when legacy local server returns 404 for /speech-with-timings', async () => {
+      const mp3Bytes = new Uint8Array([0x49, 0x44, 0x33, 0x03, 0x00, 0x00, 0x00, 0x00]);
+      const calledUrls: string[] = [];
+      const legacyFetch = vi.fn<typeof fetch>(async (url) => {
+        calledUrls.push(String(url));
+        if (String(url).endsWith('/audio/speech-with-timings')) {
+          return new Response(JSON.stringify({ detail: 'Not Found' }), { status: 404 });
+        }
+        return new Response(mp3Bytes, { status: 200, headers: { 'Content-Type': 'audio/mpeg' } });
+      });
+
+      const result = await synthesizeSpeechWithTtsAdapter({
+        input: 'Kiểm tra fallback 404 về server v1.',
+        providerMode: 'local-free',
+        localBaseUrl: 'http://127.0.0.1:5050/v1',
+        storageOverride: createFakeStorage(),
+        fetchImpl: legacyFetch,
+        fallbackMode: 'never',
+      });
+
+      expect(calledUrls).toEqual([
+        'http://127.0.0.1:5050/v1/audio/speech-with-timings',
+        'http://127.0.0.1:5050/v1/audio/speech',
+      ]);
+      expect(result.audioData.byteLength).toBe(mp3Bytes.byteLength);
+      expect(result.wordTimings).toBeUndefined();
     });
   });
 });

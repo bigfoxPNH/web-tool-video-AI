@@ -268,7 +268,7 @@ export default function BatchRunnerPage() {
                       step={5}
                       disabled={running}
                       value={Math.round(voiceConfig.sourceAudioVolume * 100)}
-                      marks={{ 0: '0%', 15: '15%', 100: '100%' }}
+                      marks={{ 0: '0% (Tắt gốc)', 15: '15%', 100: '100%' }}
                       onChange={(pct) =>
                         batchStudioActions.updateVoiceConfig({ sourceAudioVolume: pct / 100 })
                       }

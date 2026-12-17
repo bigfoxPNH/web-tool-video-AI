@@ -21,13 +21,18 @@ import {
   type MasteringAudioGraphHandle,
 } from '../services/audioMasteringService';
 import {
+  balanceSubtitleLines,
+  buildWordTimedSubtitleGroups,
   drawBottomKaraokeSubtitle,
   drawTextBlock,
+  drawWordTimedKaraokeSubtitle,
+  findActiveTimedSubtitleGroup,
   isJsdomOrTestEnvironment,
   isRecordingSupported,
   pickRecorderMimeType,
   supportedOutputFormats,
   type BottomKaraokeSubtitleLayout,
+  type TimedSubtitleGroup,
 } from './browserCanvasAdapter';
 import {
   TtsAdapterError,
@@ -48,6 +53,24 @@ import {
 
 export const PRO_EDITOR_CANVAS_ADAPTER_ID = 'pro-auto-editor';
 export const PRO_EDITOR_CANVAS_ADAPTER_LABEL = 'Pro Auto-Editor (Multi-Scene & FX)';
+export const PRE_SEEK_LOOKAHEAD_SEC = 0.9;
+export const TRANSITION_DURATION_SEC = 0.32;
+
+/** Smooth cubic easing used for Ken Burns motion & transitions (TASK-020). */
+export function easeInOutCubic(t: number): number {
+  const clamped = Math.min(1, Math.max(0, t));
+  return clamped < 0.5 ? 4 * clamped * clamped * clamped : 1 - Math.pow(-2 * clamped + 2, 3) / 2;
+}
+
+/** Checks whether a `<video>` element currently holds a decoded non-seeking frame. */
+export function isVideoFrameReady(
+  video: Pick<HTMLVideoElement, 'videoWidth' | 'videoHeight' | 'seeking' | 'readyState'>,
+): boolean {
+  if (video.videoWidth <= 0 || video.videoHeight <= 0) return false;
+  if (video.seeking === true) return false;
+  if (typeof video.readyState === 'number' && video.readyState < 2) return false;
+  return true;
+}
 
 /** Returns the deduplicated ordered list of `sourceAssetId`s referenced by a plan's shots. */
 export function resolveUniqueShotSourceIds(
@@ -374,6 +397,7 @@ async function loadLogoBitmap(logoBlob: Blob): Promise<{
 function drawShot(
   ctx: CanvasRenderingContext2D,
   video: HTMLVideoElement,
+  lastGoodFrame: HTMLCanvasElement | null,
   width: number,
   height: number,
   shot: SceneShotContract,
@@ -384,27 +408,54 @@ function drawShot(
   overlay: Readonly<OverlayStyle>,
   brandKit: Readonly<BrandKitContract>,
   logoImage: (CanvasImageSource & { width: number; height: number }) | null,
+  timedSubtitleGroups: readonly TimedSubtitleGroup[] = [],
 ): void {
   ctx.fillStyle = '#000';
   ctx.fillRect(0, 0, width, height);
-  const sourceWidth = video.videoWidth;
-  const sourceHeight = video.videoHeight;
-  if (sourceWidth === 0 || sourceHeight === 0) return;
+
+  // Frame-Safety Guard (TASK-020): fall back to last valid frame if video is seeking / buffering.
+  const frameReady = isVideoFrameReady(video);
+  let drawableSource: CanvasImageSource | null = null;
+  let sourceWidth = 0;
+  let sourceHeight = 0;
+
+  if (frameReady) {
+    drawableSource = video;
+    sourceWidth = video.videoWidth;
+    sourceHeight = video.videoHeight;
+    if (lastGoodFrame) {
+      const backupCtx = lastGoodFrame.getContext('2d');
+      if (backupCtx) {
+        if (lastGoodFrame.width !== width) lastGoodFrame.width = width;
+        if (lastGoodFrame.height !== height) lastGoodFrame.height = height;
+        backupCtx.drawImage(video, 0, 0, width, height);
+      }
+    }
+  } else if (lastGoodFrame && lastGoodFrame.width > 0 && lastGoodFrame.height > 0) {
+    drawableSource = lastGoodFrame;
+    sourceWidth = lastGoodFrame.width;
+    sourceHeight = lastGoodFrame.height;
+  }
+
+  if (!drawableSource || sourceWidth === 0 || sourceHeight === 0) return;
+
+  // Sub-pixel smooth Ken Burns motion using easeInOutCubic (no Math.floor -> zero 1px jitter).
   const cover = Math.max(width / sourceWidth, height / sourceHeight);
-  const progress = Math.min(1, Math.max(0, elapsedSec / shot.durationSec));
+  const progress = Math.min(1, Math.max(0, elapsedSec / Math.max(0.05, shot.durationSec)));
+  const eased = easeInOutCubic(progress);
   const zoom =
     shot.motionEffect === 'ken-burns-in'
-      ? 1 + progress * 0.12
+      ? 1 + eased * 0.05
       : shot.motionEffect === 'ken-burns-out'
-        ? 1.12 - progress * 0.12
+        ? 1.05 - eased * 0.05
         : shot.motionEffect === 'static-punch'
-          ? 1.035
+          ? 1.03
           : 1;
   const pan =
     shot.motionEffect === 'pan-left'
-      ? (0.5 - progress) * width * 0.1
+      ? (0.5 - eased) * width * 0.05
       : shot.motionEffect === 'pan-right'
-        ? (progress - 0.5) * width * 0.1
+        ? (eased - 0.5) * width * 0.05
         : 0;
   const drawnWidth = sourceWidth * cover * zoom;
   const drawnHeight = sourceHeight * cover * zoom;
@@ -417,7 +468,7 @@ function drawShot(
         : '';
   ctx.filter = `contrast(${plan.colorFilter.contrast}) saturate(${plan.colorFilter.saturate}) brightness(${plan.colorFilter.brightness}) sepia(${plan.colorFilter.sepia}) ${toneShift}`;
   ctx.drawImage(
-    video,
+    drawableSource,
     (width - drawnWidth) / 2 + pan,
     (height - drawnHeight) / 2,
     drawnWidth,
@@ -425,12 +476,39 @@ function drawShot(
   );
   ctx.restore();
 
-  const activeCaptions = plan.captions.filter(
-    (caption) => timelineSec >= caption.startSec && timelineSec < caption.endSec,
-  );
+  const hasWordTimings = timedSubtitleGroups.length > 0;
+  const activeCaptions = plan.captions.filter((caption) => {
+    if (hasWordTimings && caption.kind !== 'hook') return false;
+    const effectiveEnd = caption.kind === 'hook' ? Math.min(caption.endSec, 2.8) : caption.endSec;
+    return timelineSec >= caption.startSec && timelineSec < effectiveEnd;
+  });
   activeCaptions.forEach((caption) =>
     drawPlannedCaption(ctx, caption, width, height, timelineSec, overlay),
   );
+
+  // TASK-021: When real TTS word timings exist, render precision karaoke phrases directly from spoken timestamps.
+  if (hasWordTimings) {
+    const activeGroup = findActiveTimedSubtitleGroup(timedSubtitleGroups, timelineSec);
+    if (activeGroup) {
+      const fontScale = overlay.fontScale ?? DEFAULT_OVERLAY_STYLE.fontScale;
+      const safeMargin = overlay.bottomMarginPct ?? DEFAULT_OVERLAY_STYLE.bottomMarginPct;
+      drawWordTimedKaraokeSubtitle(ctx, activeGroup, timelineSec, width, height, {
+        bottomMarginPct: safeMargin,
+        backdropStyle: overlay.backdropStyle ?? DEFAULT_OVERLAY_STYLE.backdropStyle,
+        fontPx: height * 0.034 * fontScale,
+        bold: true,
+        textColor: overlay.textColor ?? DEFAULT_OVERLAY_STYLE.textColor,
+        highlightColor: overlay.highlightColor ?? DEFAULT_OVERLAY_STYLE.highlightColor,
+        karaokeHighlight: overlay.karaokeHighlight ?? DEFAULT_OVERLAY_STYLE.karaokeHighlight,
+        backgroundOpacity: Math.max(
+          0.55,
+          overlay.backgroundOpacity ?? DEFAULT_OVERLAY_STYLE.backgroundOpacity,
+        ),
+        alpha: 1,
+        maxLines: 2,
+      });
+    }
+  }
 
   const vignette = ctx.createRadialGradient(
     width / 2,
@@ -464,11 +542,13 @@ function drawShot(
 }
 
 /**
- * Renders one planned caption cue (TASK-012):
- *  - Hook titles only appear in the first 2.5s with a bold top-safe pop-in, then clear
- *    so the center product frame remains completely unobstructed.
- *  - All body/CTA subtitles lock to the bottom (`textBaseline = 'bottom'`) at
- *    `height * (1 - bottomMarginPct / 100)`, max 2 lines, with optional word-by-word karaoke.
+ * Renders one planned caption cue (TASK-012 & TASK-021):
+ *  - Broadcast Hook (0s – 2.8s): positioned cleanly in the top 1/3 safe zone (~17.5% height,
+ *    inside 16%–22%), compact font, max 2 balanced lines (orphan-free), rounded pill &
+ *    smooth `easeInOutCubic` reveal/exit so the center subject/product stays unobstructed.
+ *  - Body/CTA subtitles lock to the bottom (`textBaseline = 'bottom'`) at
+ *    `height * (1 - bottomMarginPct / 100)` (default 78% TikTok/Reels safe zone), max 2
+ *    balanced lines, with per-word karaoke highlight.
  */
 export function drawPlannedCaption(
   ctx: CanvasRenderingContext2D,
@@ -478,40 +558,72 @@ export function drawPlannedCaption(
   elapsedSec: number,
   overlay: Readonly<OverlayStyle> = DEFAULT_OVERLAY_STYLE,
 ): BottomKaraokeSubtitleLayout | null {
-  const effectiveEndSec = caption.kind === 'hook' ? Math.min(caption.endSec, 2.5) : caption.endSec;
+  const effectiveEndSec = caption.kind === 'hook' ? Math.min(caption.endSec, 2.8) : caption.endSec;
   if (elapsedSec < caption.startSec || elapsedSec >= effectiveEndSec) {
+    return null;
+  }
+
+  const fontScale = overlay.fontScale ?? DEFAULT_OVERLAY_STYLE.fontScale;
+
+  if (caption.kind === 'hook') {
+    const fadeIn = easeInOutCubic((elapsedSec - caption.startSec) / 0.28);
+    const fadeOut = easeInOutCubic((effectiveEndSec - elapsedSec) / 0.32);
+    const alpha = Math.min(fadeIn, fadeOut);
+    const popScale = 0.96 + 0.04 * fadeIn;
+    const anchorY = height * 0.175;
+    const fontPx = height * 0.032 * fontScale;
+    const maxWidth = width * 0.78;
+
+    ctx.save();
+    ctx.globalAlpha = Math.min(1, Math.max(0, alpha));
+    ctx.font = `800 ${fontPx}px system-ui, -apple-system, "Segoe UI", Roboto, sans-serif`;
+    ctx.textAlign = 'center';
+    ctx.textBaseline = 'middle';
+
+    const lines = balanceSubtitleLines(ctx, caption.text, maxWidth, 2);
+    const lineHeight = fontPx * 1.28;
+    const padX = fontPx * 0.65;
+    const padY = fontPx * 0.42;
+    const widest = Math.max(...lines.map((line) => ctx.measureText(line).width), 0);
+    const boxW = Math.min(maxWidth + padX * 2, widest + padX * 2);
+    const boxH = lines.length * lineHeight + padY * 2;
+    const boxLeft = (width - boxW) / 2;
+    const boxTop = anchorY;
+
+    ctx.translate(width / 2, boxTop + boxH / 2);
+    ctx.scale(popScale, popScale);
+    ctx.translate(-width / 2, -(boxTop + boxH / 2));
+
+    ctx.fillStyle = `rgba(12, 14, 22, ${Math.max(0.68, overlay.backgroundOpacity)})`;
+    ctx.beginPath();
+    if (typeof ctx.roundRect === 'function') {
+      ctx.roundRect(boxLeft, boxTop, boxW, boxH, fontPx * 0.45);
+    } else {
+      ctx.rect(boxLeft, boxTop, boxW, boxH);
+    }
+    ctx.fill();
+
+    ctx.lineWidth = Math.max(2.5, fontPx * 0.12);
+    ctx.lineJoin = 'round';
+    ctx.strokeStyle = 'rgba(0, 0, 0, 0.92)';
+    ctx.fillStyle = overlay.highlightColor ?? DEFAULT_OVERLAY_STYLE.highlightColor;
+    lines.forEach((line, idx) => {
+      const y = boxTop + padY + lineHeight * (idx + 0.5);
+      ctx.strokeText(line, width / 2, y);
+      ctx.fillText(line, width / 2, y);
+    });
+    ctx.restore();
     return null;
   }
 
   const fadeIn = Math.min(1, Math.max(0, (elapsedSec - caption.startSec) / 0.16));
   const fadeOut = Math.min(1, Math.max(0, (effectiveEndSec - elapsedSec) / 0.2));
   const alpha = Math.min(fadeIn, fadeOut);
-  const fontScale = overlay.fontScale ?? DEFAULT_OVERLAY_STYLE.fontScale;
-
-  if (caption.kind === 'hook') {
-    const popScale = 0.94 + 0.06 * fadeIn;
-    ctx.save();
-    ctx.translate(width / 2, height * 0.17);
-    ctx.scale(popScale, popScale);
-    ctx.translate(-width / 2, -(height * 0.17));
-    drawTextBlock(ctx, caption.text, width, {
-      anchor: 'top',
-      anchorY: height * 0.17,
-      backdropStyle: overlay.backdropStyle ?? caption.backdropStyle,
-      fontPx: height * 0.04 * fontScale,
-      bold: true,
-      color: overlay.highlightColor ?? DEFAULT_OVERLAY_STYLE.highlightColor,
-      backgroundOpacity: Math.max(0.62, overlay.backgroundOpacity),
-      alpha,
-    });
-    ctx.restore();
-    return null;
-  }
 
   return drawBottomKaraokeSubtitle(ctx, caption.text, width, height, {
     bottomMarginPct: overlay.bottomMarginPct ?? DEFAULT_OVERLAY_STYLE.bottomMarginPct,
     backdropStyle: overlay.backdropStyle ?? caption.backdropStyle,
-    fontPx: height * 0.035 * fontScale,
+    fontPx: height * 0.034 * fontScale,
     bold: true,
     textColor: overlay.textColor ?? DEFAULT_OVERLAY_STYLE.textColor,
     highlightColor: overlay.highlightColor ?? DEFAULT_OVERLAY_STYLE.highlightColor,
@@ -524,10 +636,13 @@ export function drawPlannedCaption(
 }
 
 /**
- * Draws a 0.35s cinema transition between shots (TASK-013):
+ * Draws a smooth cinema transition between shots (TASK-013 & TASK-020):
  * supports `crossfade`, `zoom-punch`, `slide-left`, `slide-up`, `flash-cut`,
- * plus pro FX `whip-pan` (horizontal motion blur), `zoom-blur` (radial zoom blur),
- * and `light-leak` (warm amber/gold light sweep).
+ * plus pro FX `whip-pan`, `zoom-blur`, and `light-leak`.
+ *
+ * GPU optimization (TASK-020): when `quarterBlurCanvas` (1/4-scale offscreen canvas) is supplied,
+ * blur passes run at 1/16th pixel area on the scratch canvas instead of applying `ctx.filter = blur`
+ * directly on the full-HD output canvas every frame.
  */
 export function drawTransition(
   ctx: CanvasRenderingContext2D,
@@ -536,18 +651,33 @@ export function drawTransition(
   progress: number,
   width: number,
   height: number,
+  quarterBlurCanvas?: HTMLCanvasElement | null,
 ): void {
   const clamped = Math.min(1, Math.max(0, progress));
-  const eased =
-    clamped < 0.5 ? 4 * clamped * clamped * clamped : 1 - Math.pow(-2 * clamped + 2, 3) / 2;
+  const eased = easeInOutCubic(clamped);
+
+  const renderBlurredSource = (blurPx: number): HTMLCanvasElement => {
+    if (!quarterBlurCanvas) return previous;
+    const qCtx = quarterBlurCanvas.getContext('2d');
+    if (!qCtx) return previous;
+    const qw = quarterBlurCanvas.width;
+    const qh = quarterBlurCanvas.height;
+    qCtx.save();
+    qCtx.clearRect(0, 0, qw, qh);
+    const scaledBlur = Math.max(1, Math.round(blurPx / 4));
+    qCtx.filter = `blur(${scaledBlur}px)`;
+    qCtx.drawImage(previous, 0, 0, qw, qh);
+    qCtx.restore();
+    return quarterBlurCanvas;
+  };
 
   ctx.save();
   if (transition === 'crossfade') {
-    ctx.globalAlpha = 1 - clamped;
+    ctx.globalAlpha = 1 - eased;
     ctx.drawImage(previous, 0, 0, width, height);
   } else if (transition === 'zoom-punch') {
-    const scale = 1 + clamped * 0.24;
-    ctx.globalAlpha = 1 - clamped;
+    const scale = 1 + eased * 0.24;
+    ctx.globalAlpha = 1 - eased;
     ctx.drawImage(
       previous,
       (width - width * scale) / 2,
@@ -556,36 +686,42 @@ export function drawTransition(
       height * scale,
     );
   } else if (transition === 'slide-left') {
-    ctx.drawImage(previous, -width * clamped, 0, width, height);
+    ctx.drawImage(previous, -width * eased, 0, width, height);
   } else if (transition === 'slide-up') {
-    ctx.drawImage(previous, 0, -height * clamped, width, height);
+    ctx.drawImage(previous, 0, -height * eased, width, height);
   } else if (transition === 'whip-pan') {
     const offset = -width * eased;
     const blurPx = Math.round(Math.sin(clamped * Math.PI) * 14);
-    ctx.filter = blurPx > 0 ? `blur(${blurPx}px)` : 'none';
+    const drawTarget = quarterBlurCanvas ? renderBlurredSource(blurPx) : previous;
+    if (!quarterBlurCanvas) {
+      ctx.filter = blurPx > 0 ? `blur(${blurPx}px)` : 'none';
+    }
     ctx.globalAlpha = Math.max(0, 1 - eased * 0.92);
-    ctx.drawImage(previous, offset, 0, width, height);
-    // Horizontal directional smear echo for high-speed whip pan feel.
-    ctx.globalAlpha = Math.sin(clamped * Math.PI) * 0.38;
-    ctx.drawImage(previous, offset - width * 0.08, 0, width, height);
-    ctx.drawImage(previous, offset + width * 0.06, 0, width, height);
+    ctx.drawImage(drawTarget, offset, 0, width, height);
+    // Multi-layer directional motion trail without taxing main-canvas blur.
+    ctx.globalAlpha = Math.sin(clamped * Math.PI) * 0.36;
+    ctx.drawImage(drawTarget, offset - width * 0.08, 0, width, height);
+    ctx.drawImage(drawTarget, offset + width * 0.06, 0, width, height);
   } else if (transition === 'zoom-blur') {
     const scale = 1 + eased * 0.42;
     const blurPx = Math.round(Math.sin(clamped * Math.PI) * 16);
-    ctx.filter = blurPx > 0 ? `blur(${blurPx}px)` : 'none';
+    const drawTarget = quarterBlurCanvas ? renderBlurredSource(blurPx) : previous;
+    if (!quarterBlurCanvas) {
+      ctx.filter = blurPx > 0 ? `blur(${blurPx}px)` : 'none';
+    }
     ctx.globalAlpha = Math.max(0, 1 - eased);
     ctx.drawImage(
-      previous,
+      drawTarget,
       (width - width * scale) / 2,
       (height - height * scale) / 2,
       width * scale,
       height * scale,
     );
-    // Secondary outer radial halo for stronger zoom-blur depth.
+    // Secondary outer radial halo for smooth zoom-blur depth.
     const haloScale = 1 + eased * 0.56;
     ctx.globalAlpha = Math.sin(clamped * Math.PI) * 0.28;
     ctx.drawImage(
-      previous,
+      drawTarget,
       (width - width * haloScale) / 2,
       (height - height * haloScale) / 2,
       width * haloScale,
@@ -805,32 +941,83 @@ export class ProEditorCanvasAdapter implements VideoRenderAdapter {
     const disposers: Array<() => void> = [];
     let recorder: MediaRecorder | null = null;
     try {
-      // Load one hidden <video> per unique sourceAssetId used in this plan and dispose all in finally.
+      // Pre-Seek Lookahead Dual Deck (TASK-020):
+      // Allocate 2 alternating <video> channels for any source used in consecutive shots
+      // (or single-source multi-shot plans) so shot k+1 pre-seeks in background without stalling shot k.
       const neededSourceIds = resolveUniqueShotSourceIds(plan, manifest.source.id);
-      const videosById = new Map<string, HTMLVideoElement>();
+      const consecutiveSources = new Set<string>();
+      for (let i = 1; i < plan.shots.length; i += 1) {
+        const curId = plan.shots[i]!.sourceAssetId ?? manifest.source.id;
+        const prevId = plan.shots[i - 1]!.sourceAssetId ?? manifest.source.id;
+        if (curId === prevId) consecutiveSources.add(curId);
+      }
+      if (plan.shots.length > 1 && neededSourceIds.length === 1) {
+        consecutiveSources.add(neededSourceIds[0]!);
+      }
+
+      interface DeckChannel {
+        channelId: string;
+        sourceId: string;
+        video: HTMLVideoElement;
+        lastGoodFrame: HTMLCanvasElement;
+      }
+
+      const channelsBySource = new Map<string, DeckChannel[]>();
+      const allChannels: DeckChannel[] = [];
+
       for (const sourceId of neededSourceIds) {
         throwIfAborted(signal);
         const blob = req.sourceBlobsById?.[sourceId] ?? source;
         const sourceUrl = URL.createObjectURL(blob);
         disposers.push(() => URL.revokeObjectURL(sourceUrl));
-        const video = document.createElement('video');
-        disposers.push(() => {
-          video.pause();
-          video.removeAttribute('src');
-          video.load();
-        });
-        video.preload = 'auto';
-        video.playsInline = true;
-        video.muted = true;
-        const metadata = waitForMediaEvent(
-          video,
-          'loadeddata',
-          signal,
-          this.options.mediaTimeoutMs,
-        );
-        video.src = sourceUrl;
-        await metadata;
-        videosById.set(sourceId, video);
+        const slotCount = consecutiveSources.has(sourceId) ? 2 : 1;
+        const slots: DeckChannel[] = [];
+
+        for (let slotIdx = 0; slotIdx < slotCount; slotIdx += 1) {
+          throwIfAborted(signal);
+          const video = document.createElement('video');
+          disposers.push(() => {
+            video.pause();
+            video.removeAttribute('src');
+            video.load();
+          });
+          video.preload = 'auto';
+          video.playsInline = true;
+          video.muted = true;
+          const metadata = waitForMediaEvent(
+            video,
+            'loadeddata',
+            signal,
+            this.options.mediaTimeoutMs,
+          );
+          video.src = sourceUrl;
+          await metadata;
+
+          const lastGoodFrame = document.createElement('canvas');
+          lastGoodFrame.width = width;
+          lastGoodFrame.height = height;
+
+          const channel: DeckChannel = {
+            channelId: `${sourceId}#${slotIdx}`,
+            sourceId,
+            video,
+            lastGoodFrame,
+          };
+          slots.push(channel);
+          allChannels.push(channel);
+        }
+        channelsBySource.set(sourceId, slots);
+      }
+
+      // Assign a concrete deck channel per shot so consecutive shots ALWAYS use distinct <video> elements.
+      const shotChannels: DeckChannel[] = [];
+      let prevAssignedChannelId: string | null = null;
+      for (let i = 0; i < plan.shots.length; i += 1) {
+        const shotSourceId = plan.shots[i]!.sourceAssetId ?? manifest.source.id;
+        const pool = channelsBySource.get(shotSourceId) ?? [allChannels[0]!];
+        const picked = pool.find((ch) => ch.channelId !== prevAssignedChannelId) ?? pool[0]!;
+        shotChannels.push(picked);
+        prevAssignedChannelId = picked.channelId;
       }
 
       const canvas = document.createElement('canvas');
@@ -851,6 +1038,10 @@ export class ProEditorCanvasAdapter implements VideoRenderAdapter {
           retryable: false,
         });
       }
+      // 1/4-scale scratch canvas for GPU-friendly blur transitions (16x fewer pixels than Full-HD).
+      const quarterBlurCanvas = document.createElement('canvas');
+      quarterBlurCanvas.width = Math.max(64, Math.round(width / 4));
+      quarterBlurCanvas.height = Math.max(64, Math.round(height / 4));
 
       const canvasStream = canvas.captureStream(manifest.config.fps);
       const videoTracks = canvasStream.getVideoTracks();
@@ -868,6 +1059,7 @@ export class ProEditorCanvasAdapter implements VideoRenderAdapter {
         }
       };
       let ttsBuffer: AudioBuffer | null = null;
+      let timedSubtitleGroups: TimedSubtitleGroup[] = [];
       let bgmBuffer: AudioBuffer | null = null;
       let masteringGraph: MasteringAudioGraphHandle | null = null;
       const voiceConfig = { ...DEFAULT_VOICE_CONFIG, ...manifest.config.voiceConfig };
@@ -889,6 +1081,9 @@ export class ProEditorCanvasAdapter implements VideoRenderAdapter {
             fallbackMode: this.options.ttsFallbackMode,
             signal,
           });
+          if (tts.wordTimings && tts.wordTimings.length > 0) {
+            timedSubtitleGroups = buildWordTimedSubtitleGroups(tts.wordTimings, 4, 7);
+          }
           if (typeof AudioContext !== 'undefined') {
             audioContext = new AudioContext();
             addAudioContextCleanup();
@@ -950,18 +1145,18 @@ export class ProEditorCanvasAdapter implements VideoRenderAdapter {
           const sourceMixBus = audioContext.createGain();
           sourceMixBus.gain.value = 1;
 
-          for (const [sourceId, vid] of videosById) {
+          for (const channel of allChannels) {
             try {
-              const mediaSource = audioContext.createMediaElementSource(vid);
+              const mediaSource = audioContext.createMediaElementSource(channel.video);
               const perSourceGain = audioContext.createGain();
               perSourceGain.gain.value = 0;
               mediaSource.connect(perSourceGain);
               perSourceGain.connect(sourceMixBus);
-              sourceGainsById.set(sourceId, perSourceGain);
-              vid.muted = false;
+              sourceGainsById.set(channel.channelId, perSourceGain);
+              channel.video.muted = false;
             } catch {
               // Some headless/muted elements cannot attach MediaElementAudioSourceNode; keep TTS & BGM alive.
-              vid.muted = true;
+              channel.video.muted = true;
             }
           }
 
@@ -1032,38 +1227,77 @@ export class ProEditorCanvasAdapter implements VideoRenderAdapter {
       }
       activeRecorder.start(250);
 
+      let renderStartAudioTime: number | null = null;
       if (audioContext && masteringGraph) {
         if (audioContext.state === 'suspended') {
           await audioContext.resume();
         }
+        renderStartAudioTime = audioContext.currentTime + 0.05;
         // Start TTS & BGM strictly after MediaRecorder has started (+50ms lead-in) to avoid clipping the first word.
-        masteringGraph.start(audioContext.currentTime + 0.05);
+        masteringGraph.start(renderStartAudioTime);
       }
 
+      // Pre-seek Shot #0 before entering the frame loop.
+      const firstShot = plan.shots[0];
+      const firstChannel = shotChannels[0];
+      if (firstShot && firstChannel) {
+        await seekVideo(
+          firstChannel.video,
+          firstShot.sourceStartSec,
+          signal,
+          this.options.mediaTimeoutMs,
+        );
+      }
+
+      const preSeekedShotIndices = new Set<number>([0]);
+      const renderStartPerfMs = performance.now();
+      let prevLiveChannel: DeckChannel | null = null;
+      let prevLiveShot: SceneShotContract | null = null;
+      let prevShotStartOutputSec = 0;
       let outputElapsed = 0;
+
       for (let shotIndex = 0; shotIndex < plan.shots.length; shotIndex += 1) {
         throwIfAborted(signal);
         const shot = plan.shots[shotIndex]!;
-        const shotSourceId = shot.sourceAssetId ?? manifest.source.id;
-        const activeVideo = videosById.get(shotSourceId) ?? videosById.values().next().value!;
+        const activeChannel = shotChannels[shotIndex]!;
+        const activeVideo = activeChannel.video;
+        const nextShot = plan.shots[shotIndex + 1] ?? null;
+        const nextChannel = shotChannels[shotIndex + 1] ?? null;
 
-        // Silence & pause all inactive source videos before playing the active shot's source.
-        for (const [id, vid] of videosById) {
-          if (id !== shotSourceId) vid.pause();
+        // Pause channels other than the active shot and the outgoing live transition channel.
+        for (const ch of allChannels) {
+          if (
+            ch.channelId !== activeChannel.channelId &&
+            ch.channelId !== prevLiveChannel?.channelId
+          ) {
+            ch.video.pause();
+          }
         }
-        switchActiveSourceAudio(sourceGainsById, shotSourceId, activeSourceVolume);
+        switchActiveSourceAudio(sourceGainsById, activeChannel.channelId, activeSourceVolume);
 
         const effectiveRate = Math.max(
           LIMITS.minShotPlaybackRate,
           Math.min(LIMITS.maxShotPlaybackRate, shot.playbackRate),
         );
-        await seekVideo(activeVideo, shot.sourceStartSec, signal, this.options.mediaTimeoutMs);
+        const alreadyReady =
+          preSeekedShotIndices.has(shotIndex) &&
+          Math.abs(activeVideo.currentTime - shot.sourceStartSec) < 0.15 &&
+          isVideoFrameReady(activeVideo);
+        if (!alreadyReady) {
+          await seekVideo(activeVideo, shot.sourceStartSec, signal, this.options.mediaTimeoutMs);
+        }
         activeVideo.playbackRate = effectiveRate;
         await activeVideo.play().catch(async () => {
           activeVideo.muted = true;
           await activeVideo.play();
         });
-        const shotStart = performance.now();
+
+        const shotStartPerf = performance.now();
+        const shotStartAudio =
+          audioContext && audioContext.state === 'running' ? audioContext.currentTime : null;
+        let preSeekTriggered = false;
+        let prevChannelPaused = false;
+
         await new Promise<void>((resolve, reject) => {
           let rafId = 0;
           const onAbort = () => {
@@ -1075,7 +1309,43 @@ export class ProEditorCanvasAdapter implements VideoRenderAdapter {
               onAbort();
               return;
             }
-            const elapsed = Math.min(shot.durationSec, (now - shotStart) / 1000);
+            // Prefer AudioContext hardware clock when advancing for tight A/V sync; fall back to performance.now().
+            const audioElapsed =
+              audioContext && audioContext.state === 'running' && shotStartAudio !== null
+                ? audioContext.currentTime - shotStartAudio
+                : 0;
+            const globalAudioElapsed =
+              audioContext && audioContext.state === 'running' && renderStartAudioTime !== null
+                ? audioContext.currentTime - renderStartAudioTime
+                : 0;
+            const perfElapsed = (now - shotStartPerf) / 1000;
+            const rawElapsed = audioElapsed > 0.001 ? audioElapsed : perfElapsed;
+            const elapsed = Math.min(shot.durationSec, Math.max(0, rawElapsed));
+            const timelineSec =
+              globalAudioElapsed > 0.001
+                ? Math.min(durationSec, Math.max(outputElapsed, globalAudioElapsed))
+                : Math.min(durationSec, outputElapsed + elapsed);
+
+            // Pre-Seek Lookahead (TASK-020): prepare shot k+1 in background when <= 0.9s remains.
+            if (
+              !preSeekTriggered &&
+              nextShot &&
+              nextChannel &&
+              nextChannel.channelId !== activeChannel.channelId &&
+              shot.durationSec - elapsed <= PRE_SEEK_LOOKAHEAD_SEC
+            ) {
+              preSeekTriggered = true;
+              preSeekedShotIndices.add(shotIndex + 1);
+              const nextRate = Math.max(
+                LIMITS.minShotPlaybackRate,
+                Math.min(LIMITS.maxShotPlaybackRate, nextShot.playbackRate),
+              );
+              nextChannel.video.playbackRate = nextRate;
+              if (Math.abs(nextChannel.video.currentTime - nextShot.sourceStartSec) >= 0.02) {
+                nextChannel.video.currentTime = nextShot.sourceStartSec;
+              }
+            }
+
             // Smoothly loop inside the shot's source bounds if speed-ramped playback finishes early.
             if (
               elapsed < shot.durationSec - 0.04 &&
@@ -1083,24 +1353,69 @@ export class ProEditorCanvasAdapter implements VideoRenderAdapter {
             ) {
               activeVideo.currentTime = shot.sourceStartSec;
             }
+
             drawShot(
               ctx,
               activeVideo,
+              activeChannel.lastGoodFrame,
               width,
               height,
               shot,
               elapsed,
-              outputElapsed + elapsed,
+              timelineSec,
               durationSec,
               plan,
               slot.overlay,
               brandKit,
               logoImage,
+              timedSubtitleGroups,
             );
-            if (shotIndex > 0 && elapsed < 0.35) {
-              drawTransition(ctx, previousFrame, shot.transitionIn, elapsed / 0.35, width, height);
+
+            // Live dual-video transition: keep previous video running smoothly across TRANSITION_DURATION_SEC.
+            if (shotIndex > 0 && elapsed < TRANSITION_DURATION_SEC) {
+              if (prevLiveChannel && prevLiveShot && isVideoFrameReady(prevLiveChannel.video)) {
+                const prevElapsed = Math.min(
+                  prevLiveShot.durationSec,
+                  Math.max(0, timelineSec - prevShotStartOutputSec),
+                );
+                drawShot(
+                  previousContext,
+                  prevLiveChannel.video,
+                  prevLiveChannel.lastGoodFrame,
+                  width,
+                  height,
+                  prevLiveShot,
+                  prevElapsed,
+                  timelineSec,
+                  durationSec,
+                  plan,
+                  slot.overlay,
+                  brandKit,
+                  logoImage,
+                  timedSubtitleGroups,
+                );
+              }
+              drawTransition(
+                ctx,
+                previousFrame,
+                shot.transitionIn,
+                elapsed / TRANSITION_DURATION_SEC,
+                width,
+                height,
+                quarterBlurCanvas,
+              );
+            } else if (prevLiveChannel && !prevChannelPaused) {
+              prevChannelPaused = true;
+              prevLiveChannel.video.pause();
             }
-            const ratio = Math.min(1, (outputElapsed + elapsed) / durationSec);
+
+            const ratio = Math.min(
+              1,
+              Math.max(
+                (now - renderStartPerfMs) / 1000 / Math.max(0.1, durationSec),
+                timelineSec / durationSec,
+              ),
+            );
             onProgress(
               0.1 + ratio * 0.82,
               `Đang dựng cảnh ${shotIndex + 1}/${plan.shots.length} & chuyển cảnh`,
@@ -1115,8 +1430,18 @@ export class ProEditorCanvasAdapter implements VideoRenderAdapter {
           signal.addEventListener('abort', onAbort, { once: true });
           rafId = requestAnimationFrame(frame);
         });
-        activeVideo.pause();
+
+        // Snapshot current frame as fallback & keep activeChannel live for the next shot's transition.
         previousContext.drawImage(canvas, 0, 0, width, height);
+        if (prevLiveChannel && prevLiveChannel.channelId !== activeChannel.channelId) {
+          prevLiveChannel.video.pause();
+        }
+        prevLiveChannel = activeChannel;
+        prevLiveShot = shot;
+        prevShotStartOutputSec = outputElapsed;
+        if (!nextShot) {
+          activeVideo.pause();
+        }
         outputElapsed += shot.durationSec;
       }
 

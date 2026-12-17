@@ -19,6 +19,7 @@ import {
   type OutputFormat,
   type OverlayBackdropStyle,
   type OverlayStyle,
+  type TtsWordTimingContract,
 } from '../domain/contracts';
 import {
   activeCues,
@@ -350,22 +351,215 @@ export function computeKaraokeWordIndex(
   return Math.min(words.length - 1, Math.floor(progress * words.length));
 }
 
+export interface TimedSubtitleGroup {
+  words: TtsWordTimingContract[];
+  text: string;
+  startSec: number;
+  endSec: number;
+}
+
+/**
+ * Balanced 2-line subtitle wrapper (TASK-021):
+ *  - Keeps short text on 1 line when it fits comfortably inside `maxWidth`.
+ *  - When wrapping to 2 lines, splits words by balanced character & pixel length
+ *    so a single orphan word (e.g. `"ôm"`, `"khi"`) NEVER drops alone onto line 2
+ *    whenever there are >= 4 words.
+ */
+export function balanceSubtitleLines(
+  ctx: CanvasRenderingContext2D,
+  text: string,
+  maxWidth: number,
+  maxLines = 2,
+): string[] {
+  const words = text.trim().split(/\s+/u).filter(Boolean);
+  if (words.length === 0) return [];
+  if (words.length === 1 || maxLines <= 1) {
+    return [words.join(' ')];
+  }
+
+  const fullText = words.join(' ');
+  const fullWidth = ctx.measureText(fullText).width;
+  if (fullWidth <= maxWidth) {
+    return [fullText];
+  }
+
+  // Evaluate candidate 2-line splits; enforce >= 2 words per line when words.length >= 4.
+  const minSplit = words.length >= 4 ? 2 : 1;
+  const maxSplit = words.length >= 4 ? words.length - 2 : words.length - 1;
+
+  let bestFitting: { lines: [string, string]; cost: number } | null = null;
+  let bestFallback: { lines: [string, string]; cost: number } | null = null;
+
+  for (let split = minSplit; split <= maxSplit; split += 1) {
+    const line1 = words.slice(0, split).join(' ');
+    const line2 = words.slice(split).join(' ');
+    const w1 = ctx.measureText(line1).width;
+    const w2 = ctx.measureText(line2).width;
+    const charDiff = Math.abs(line1.length - line2.length);
+    const widthDiff = Math.abs(w1 - w2) / Math.max(1, maxWidth);
+    // Slight preference for balanced top-heavy pyramid (e.g. 4 + 3 words).
+    const pyramidPenalty = line2.length > line1.length + 3 ? 1.2 : 0;
+    const overflow = Math.max(0, w1 - maxWidth) + Math.max(0, w2 - maxWidth);
+    const cost = charDiff * 1.4 + widthDiff * 8 + pyramidPenalty + overflow * 0.2;
+
+    if (w1 <= maxWidth && w2 <= maxWidth) {
+      if (!bestFitting || cost < bestFitting.cost) {
+        bestFitting = { lines: [line1, line2], cost };
+      }
+    }
+    if (!bestFallback || cost < bestFallback.cost) {
+      bestFallback = { lines: [line1, line2], cost };
+    }
+  }
+
+  const chosen = bestFitting?.lines ?? bestFallback?.lines;
+  if (!chosen) {
+    return wrapText(ctx, fullText, maxWidth).slice(0, maxLines);
+  }
+
+  // Ellipsize only if an extreme font/phrase still exceeds maxWidth on line 2.
+  const [first, second] = chosen;
+  if (ctx.measureText(second).width > maxWidth) {
+    let trimmed = second;
+    while (trimmed.length > 1 && ctx.measureText(`${trimmed}…`).width > maxWidth) {
+      trimmed = trimmed.slice(0, -1).trimEnd();
+    }
+    return [first, `${trimmed}…`];
+  }
+  return [first, second];
+}
+
 export function clampToTwoSubtitleLines(
   ctx: CanvasRenderingContext2D,
   text: string,
   maxWidth: number,
   maxLines = 2,
 ): string[] {
-  const wrapped = wrapText(ctx, text, maxWidth);
-  if (wrapped.length <= maxLines) return wrapped;
-  const kept = wrapped.slice(0, maxLines);
-  const lastIdx = maxLines - 1;
-  let lastLine = kept[lastIdx] ?? '';
-  while (lastLine.length > 1 && ctx.measureText(`${lastLine}…`).width > maxWidth) {
-    lastLine = lastLine.slice(0, -1).trimEnd();
+  return balanceSubtitleLines(ctx, text, maxWidth, maxLines);
+}
+
+/**
+ * Groups real TTS word timings into short, readable 4–7 word karaoke phrases
+ * using exact spoken `startSec` and `endSec` bounds without trailing 1-word orphans (TASK-021).
+ */
+export function buildWordTimedSubtitleGroups(
+  wordTimings: readonly TtsWordTimingContract[],
+  minWords = 4,
+  maxWords = 7,
+): TimedSubtitleGroup[] {
+  const valid = wordTimings.filter(
+    (w) =>
+      w.text.trim().length > 0 &&
+      Number.isFinite(w.startSec) &&
+      Number.isFinite(w.endSec) &&
+      w.endSec > w.startSec,
+  );
+  if (valid.length === 0) return [];
+
+  const safeMin = Math.max(2, Math.min(minWords, maxWords));
+  const safeMax = Math.max(safeMin, maxWords);
+  const rawGroups: TtsWordTimingContract[][] = [];
+  let current: TtsWordTimingContract[] = [];
+
+  for (let i = 0; i < valid.length; i += 1) {
+    const word = valid[i]!;
+    current.push(word);
+    const next = valid[i + 1];
+    const hasSentenceEnd = /[.!?…;]$/u.test(word.text);
+    const hasClauseEnd = /[,:]$/u.test(word.text);
+    const hasPauseAfter = next !== undefined && next.startSec - word.endSec >= 0.35;
+
+    const shouldFlush =
+      current.length >= safeMax ||
+      (hasSentenceEnd && current.length >= 2) ||
+      (hasClauseEnd && current.length >= safeMin) ||
+      (hasPauseAfter && current.length >= 3);
+
+    if (shouldFlush) {
+      rawGroups.push(current);
+      current = [];
+    }
   }
-  kept[lastIdx] = `${lastLine}…`;
-  return kept;
+  if (current.length > 0) {
+    rawGroups.push(current);
+  }
+
+  // Rebalance trailing 1–2 word orphan group with its predecessor.
+  if (rawGroups.length >= 2) {
+    const last = rawGroups[rawGroups.length - 1]!;
+    const prev = rawGroups[rawGroups.length - 2]!;
+    if (last.length === 1 || (last.length === 2 && prev.length >= 5)) {
+      if (prev.length + last.length <= safeMax + 1) {
+        prev.push(...last);
+        rawGroups.pop();
+      } else if (prev.length >= 4) {
+        const combined = [...prev, ...last];
+        const mid = Math.ceil(combined.length / 2);
+        rawGroups[rawGroups.length - 2] = combined.slice(0, mid);
+        rawGroups[rawGroups.length - 1] = combined.slice(mid);
+      }
+    }
+  }
+
+  return rawGroups.map((words) => ({
+    words,
+    text: words.map((w) => w.text).join(' '),
+    startSec: words[0]!.startSec,
+    endSec: words[words.length - 1]!.endSec,
+  }));
+}
+
+/** Finds the active word-timed subtitle group for `timelineSec`. */
+export function findActiveTimedSubtitleGroup(
+  groups: readonly TimedSubtitleGroup[],
+  timelineSec: number,
+): TimedSubtitleGroup | null {
+  for (let i = 0; i < groups.length; i += 1) {
+    const group = groups[i]!;
+    const next = groups[i + 1];
+    const effectiveEnd = next ? Math.min(group.endSec + 0.08, next.startSec) : group.endSec + 0.15;
+    if (timelineSec >= group.startSec - 0.02 && timelineSec <= effectiveEnd) {
+      return group;
+    }
+  }
+  return null;
+}
+
+/**
+ * Renders one precision word-timed karaoke subtitle group using real TTS word
+ * timestamps (`startSec` / `endSec`) and orphan-free balanced 2-line wrapping (TASK-021).
+ */
+export function drawWordTimedKaraokeSubtitle(
+  ctx: CanvasRenderingContext2D,
+  group: Readonly<TimedSubtitleGroup>,
+  timelineSec: number,
+  canvasWidth: number,
+  canvasHeight: number,
+  opts: Omit<BottomKaraokeSubtitleOptions, 'elapsedInCueSec' | 'cueDurationSec'>,
+): BottomKaraokeSubtitleLayout {
+  const groupDuration = Math.max(0.08, group.endSec - group.startSec);
+  let activeWordIdx = 0;
+  for (let i = 0; i < group.words.length; i += 1) {
+    const w = group.words[i]!;
+    if (timelineSec >= w.startSec - 0.015) {
+      activeWordIdx = i;
+    } else {
+      break;
+    }
+  }
+
+  // Compute exact synthetic elapsed/duration that maps directly onto `activeWordIdx`.
+  const syntheticElapsed =
+    group.words.length > 0
+      ? ((activeWordIdx + 0.5) / group.words.length) * groupDuration
+      : Math.max(0, timelineSec - group.startSec);
+
+  return drawBottomKaraokeSubtitle(ctx, group.text, canvasWidth, canvasHeight, {
+    ...opts,
+    elapsedInCueSec: syntheticElapsed,
+    cueDurationSec: groupDuration,
+    maxWordsPerPhrase: Math.max(7, group.words.length),
+  });
 }
 
 /**

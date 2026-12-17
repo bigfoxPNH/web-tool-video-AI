@@ -28,6 +28,8 @@ const UI_FORBIDDEN = [
       '**/adapters/webCodecsAdapter.ts',
       '**/services/smartEditPlanner',
       '**/services/smartEditPlanner.ts',
+      '**/services/scriptBeatAnalyzer',
+      '**/services/scriptBeatAnalyzer.ts',
       '**/services/sourceVideoAnalyzer',
       '**/services/sourceVideoAnalyzer.ts',
       '**/services/audioMasteringService',

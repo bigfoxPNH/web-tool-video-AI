@@ -1,4 +1,4 @@
-# `web-tool-video-AI` — AI Video Batch Studio (`v3.1.0`)
+# `web-tool-video-AI` — AI Video Batch Studio (`v4.0.0`)
 
 Web Tool sản xuất video ngắn hàng loạt chuyên nghiệp từ **01 hoặc nhiều video suộc gốc `.mp4` (tối đa 20 file)**, chạy **100% cục bộ trên trình duyệt** (Zero Backend, Local-First) theo kiến trúc **Client-Side Modular & Contract-Driven**.
 
@@ -14,7 +14,10 @@ Workflow [.github/workflows/deploy-pages.yml](./.github/workflows/deploy-pages.y
 2. Ở mục **Build and deployment → Source**, chọn **GitHub Actions**.
 3. Push lên nhánh `main` (hoặc kích hoạt `workflow_dispatch`) — ứng dụng sẽ có mặt tại https://bigfoxpnh.github.io/web-tool-video-AI/.
 
-## Tính năng nổi bật (v3.1.0 — Hoàn tất 17/17 Task)
+## Tính năng nổi bật (v4.0.0 — Hoàn tất 20/20 Task)
+
+- **Content-Aware Cinema Engine (`TASK-020`)**: Phân tích sâu độ nét, phơi sáng, độ ổn định và chữ ký thị giác 12 chiều cho từng Moment Window (`2.5s–4.5s`); tự tách kịch bản tiếng Việt thành các nhịp nội dung (`Hook`, `Cận cảnh SP`, `Hành động`, `Lợi ích`, `CTA`), chọn cảnh khớp ý định với khóa **chống lặp tuyệt đối** (khoảng cách ≥ 1.5s, chống trùng chữ ký thị giác & chống lặp chéo batch) và dựng siêu mượt nhờ **Pre-Seek Lookahead** đệm kép, **Frame-Safety Guard**, đồng bộ clock `AudioContext` và tối ưu GPU 1/4-scale cho hiệu ứng blur.
+- **Seamless Local Vietnamese TTS & Guaranteed Audio Muxing (`TASK-018`, `TASK-019`)**: Hỗ trợ server TTS tiếng Việt cục bộ miễn phí (`http://127.0.0.1:5050/v1`, 6 giọng Hoài My / Nam Minh) kèm kiểm tra kết nối realtime và cấu hình trực tiếp tại Mục 3 không cần BYOK key; đảm bảo `MediaRecorder` luôn nhận đủ track video + audio (`vp9,opus`/`vp8,opus`) khi trộn giọng đọc AI + nhạc nền BGM + tiếng gốc.
 
 - **Multi-Source MP4 Pool & Cross-Video Smart Montage (`TASK-017`)**: Kéo thả cùng lúc tối đa 20 video `.mp4` (lưu cục bộ trên IndexedDB, phân tích tuần tự chống tràn RAM), hỗ trợ 3 chiến lược trộn nguồn (`Trộn chéo tất cả video`, `Xoay vòng cân bằng`, `Tập trung từng video`), tự cắt ghép xuyên suốt giữa nhiều file `.mp4` với chuyển cảnh mượt và cô lập âm thanh không chồng tiếng.
 
@@ -59,7 +62,7 @@ npm run build
 src/
 ├── domain/          # Hợp đồng DATA-CONTRACT (Source, Config, Script, Job, Analysis, BrandKit), validators & fixtures
 ├── adapters/        # VideoRenderAdapter, ProEditorCanvasAdapter, WebCodecsTurboAdapter, BrowserCanvasAdapter, AiVoiceCanvasAdapter, TTS & AI Script
-├── services/        # sourceVideoAnalyzer, smartEditPlanner, audioMasteringService, zipExportService, wakeLockService, batchQueueEngine, mediaInspector, storageService
+├── services/        # sourceVideoAnalyzer, scriptBeatAnalyzer, smartEditPlanner, audioMasteringService, zipExportService, wakeLockService, batchQueueEngine, mediaInspector, storageService
 ├── features/
 │   └── video-batch/
 │       ├── state/       # Cầu nối duy nhất giữa React UI và tầng nghiệp vụ

@@ -49,6 +49,15 @@ export const ANALYZED_SCENE_ROLE_TAGS = [
 ] as const;
 export type AnalyzedSceneRoleTag = (typeof ANALYZED_SCENE_ROLE_TAGS)[number];
 
+export const NARRATIVE_BEAT_INTENTS = [
+  'hook-impact',
+  'product-closeup',
+  'action-demo',
+  'lifestyle-benefit',
+  'cta-closing',
+] as const;
+export type NarrativeBeatIntent = (typeof NARRATIVE_BEAT_INTENTS)[number];
+
 export const LOGO_POSITIONS = ['top-left', 'top-right', 'bottom-left', 'bottom-right'] as const;
 export type LogoPosition = (typeof LOGO_POSITIONS)[number];
 
@@ -190,11 +199,30 @@ export interface AnalyzedSceneContract {
   brightnessScore: number;
   /** Edge sharpness / contrast score in [0, 100]. */
   sharpnessScore: number;
+  /** Dedicated exposure balance score in [0, 100] penalizing crushed blacks & blown highlights (TASK-020). */
+  exposureScore?: number;
+  /** Camera stability / smooth-motion score in [0, 100] penalizing heavy shake & dead static frames (TASK-020). */
+  stabilityScore?: number;
+  /** Normalized 12–16 element visual color/luma signature vector in [0, 1] for deduplication (TASK-020). */
+  visualSignature?: number[];
+  /** Narrative intents this scene matches best based on visual characteristics (TASK-020). */
+  bestForIntents?: NarrativeBeatIntent[];
   /** Audio energy score in [0, 100]. */
   audioEnergyScore: number;
   /** Composite scene quality score in [0, 100]. */
   qualityScore: number;
   roleTag: AnalyzedSceneRoleTag;
+}
+
+/** One narrative beat extracted from user script text with target timing & visual intent (TASK-020). */
+export interface ScriptBeatContract {
+  beatIndex: number;
+  text: string;
+  intent: NarrativeBeatIntent;
+  targetStartSec: number;
+  targetEndSec: number;
+  targetDurationSec: number;
+  matchedKeywords: string[];
 }
 
 /** Deep source analysis result produced locally by `sourceVideoAnalyzer.ts`. */
@@ -215,6 +243,13 @@ export interface SourceAnalysisContract {
 
 // ─── 2. BatchConfigContract ───────────────────────────────────────────────────
 
+/** Single spoken word timestamp for precision karaoke subtitle sync (TASK-021). */
+export interface TtsWordTimingContract {
+  text: string;
+  startSec: number;
+  endSec: number;
+}
+
 /** Optional AI TTS voiceover & audio-mix configuration for a batch run. */
 export interface VoiceConfigContract {
   enabled: boolean;
@@ -230,7 +265,7 @@ export interface VoiceConfigContract {
   voice: TtsVoice;
   /** Speech playback speed multiplier in `[LIMITS.minSpeechRate, LIMITS.maxSpeechRate]`. */
   speechRate: number;
-  /** Original source video audio volume in `[0, 1]` (default `0.15`). */
+  /** Original source video audio volume in `[0, 1]` (default `0` when AI voiceover is active to prevent source BGM clash). */
   sourceAudioVolume: number;
   /** Automatically sync rendered clip duration to the measured TTS audio duration. */
   syncDurationToVoice: boolean;
@@ -351,6 +386,16 @@ export interface SceneShotContract {
   motionEffect: ShotMotionEffect;
   /** Optional analyzed scene role tag for Visual Shot Timeline badges (TASK-015). */
   roleTag?: AnalyzedSceneRoleTag;
+  /** Matched narrative script beat index (TASK-020). */
+  matchedBeatIndex?: number;
+  /** Excerpt of the script beat matched to this shot (TASK-020). */
+  matchedBeatText?: string;
+  /** Narrative visual intent matched by this shot (TASK-020). */
+  matchedIntent?: NarrativeBeatIntent;
+  /** Quality score (0..100) of the underlying analyzed scene (TASK-020). */
+  qualityScore?: number;
+  /** Human-readable explanation of why the cinema director picked this shot (TASK-020). */
+  selectionReason?: string;
 }
 
 export interface PlannedCaptionContract {
@@ -520,13 +565,13 @@ export type ValidationResult<T> =
 export const DEFAULT_OVERLAY_STYLE: Readonly<OverlayStyle> = Object.freeze({
   position: 'bottom',
   subtitlePosition: 'bottom',
-  bottomMarginPct: 8,
+  bottomMarginPct: 22,
   karaokeHighlight: true,
   highlightColor: '#FFE033',
   backdropStyle: 'solid-pill',
   fontScale: 1,
   textColor: '#ffffff',
-  backgroundOpacity: 0.55,
+  backgroundOpacity: 0.65,
 });
 
 export const DEFAULT_VOICE_CONFIG: Readonly<VoiceConfigContract> = Object.freeze({
@@ -537,7 +582,7 @@ export const DEFAULT_VOICE_CONFIG: Readonly<VoiceConfigContract> = Object.freeze
   ttsModel: 'tts-1',
   voice: 'nova',
   speechRate: 1.05,
-  sourceAudioVolume: 0.15,
+  sourceAudioVolume: 0,
   syncDurationToVoice: true,
   fallbackToNoVoiceOnError: false,
 });

@@ -350,4 +350,190 @@ describe('smartEditPlanner', () => {
       `${reshuffled.shots[0]?.sourceAssetId}@${reshuffled.shots[0]?.sourceStartSec}`,
     );
   });
+
+  it('enforces Zero-Repeat within a video and distinct openings across 3 videos in a batch (TASK-020)', () => {
+    const scenes: AnalyzedSceneContract[] = Array.from({ length: 10 }, (_, idx) => ({
+      sceneId: `scene-${idx + 1}`,
+      sourceAssetId: 'src_zero_repeat',
+      startSec: idx * 5,
+      endSec: (idx + 1) * 5,
+      durationSec: 5,
+      motionScore: 45,
+      brightnessScore: 88,
+      exposureScore: 88,
+      stabilityScore: 85,
+      sharpnessScore: 84,
+      visualSignature: Array.from(
+        { length: 12 },
+        (_, dim) => Math.round((((idx * 7 + dim * 3) % 10) / 10 + 0.05) * 1000) / 1000,
+      ),
+      bestForIntents:
+        idx % 5 === 0
+          ? ['hook-impact']
+          : idx % 5 === 1
+            ? ['product-closeup']
+            : idx % 5 === 2
+              ? ['action-demo']
+              : idx % 5 === 3
+                ? ['lifestyle-benefit']
+                : ['cta-closing'],
+      audioEnergyScore: 65,
+      qualityScore: 86,
+      roleTag: idx % 2 === 0 ? 'hook-candidate' : 'detail-closeup',
+    }));
+
+    const sourceAnalysis: SourceAnalysisContract = {
+      sourceId: 'src_zero_repeat',
+      durationSec: 50,
+      analyzedAt: '2026-01-01T00:00:00.000Z',
+      sampleIntervalSec: 0.5,
+      scenes,
+      audioPeakTimestampsSec: [1.5, 6.5, 11.5, 16.5],
+      summary: { totalScenes: scenes.length, highlightScenes: 5, filteredLowQualityScenes: 0 },
+    };
+
+    const scripts = Array.from({ length: 3 }, (_, idx) => ({
+      ...FIXTURE_VIDEO_SCRIPTS[idx % FIXTURE_VIDEO_SCRIPTS.length]!,
+      slotIndex: idx,
+      targetDurationSec: 15,
+      contentText: [
+        `Bí mật số ${idx + 1} giúp bạn tự tin mỗi sáng!`,
+        'Cận cảnh đầu lưỡi 3D thiết kế inox chống nước IPX7.',
+        'Cạo lướt êm ái và rửa sạch trực tiếp dưới vòi nước.',
+        'Món quà tặng bền bỉ thoải mái cho công tác dài ngày.',
+        'Bấm ngay vào giỏ hàng góc trái để nhận ưu đãi chính hãng!',
+      ].join(' '),
+    }));
+
+    const plans = buildUniqueEditPlans({
+      sourceDurationSec: 50,
+      scripts,
+      seed: 2026,
+      sourceAnalysis,
+    });
+
+    expect(plans).toHaveLength(3);
+    // Distinct opening start across all 3 videos in the batch
+    expect(new Set(plans.map((p) => p.shots[0]?.sourceStartSec)).size).toBe(3);
+
+    // 0% time overlap between shots inside the same video
+    for (const plan of plans) {
+      for (let i = 0; i < plan.shots.length; i += 1) {
+        for (let j = i + 1; j < plan.shots.length; j += 1) {
+          const a = plan.shots[i]!;
+          const b = plan.shots[j]!;
+          const overlaps =
+            a.sourceStartSec < b.sourceEndSec - 0.01 && a.sourceEndSec > b.sourceStartSec + 0.01;
+          expect(overlaps).toBe(false);
+        }
+      }
+    }
+  });
+
+  it('matches "cận cảnh lưỡi dao 3D" beat specifically to a product-closeup scene over shaky b-roll (TASK-020)', () => {
+    const scenes: AnalyzedSceneContract[] = [
+      {
+        sceneId: 'scene-hook',
+        sourceAssetId: 'src_intent',
+        startSec: 0,
+        endSec: 5,
+        durationSec: 5,
+        motionScore: 55,
+        brightnessScore: 90,
+        exposureScore: 90,
+        stabilityScore: 82,
+        sharpnessScore: 86,
+        visualSignature: Array(12).fill(0.15),
+        bestForIntents: ['hook-impact'],
+        audioEnergyScore: 75,
+        qualityScore: 88,
+        roleTag: 'hook-candidate',
+      },
+      {
+        sceneId: 'scene-shaky-broll',
+        sourceAssetId: 'src_intent',
+        startSec: 6,
+        endSec: 11,
+        durationSec: 5,
+        motionScore: 70,
+        brightnessScore: 76,
+        exposureScore: 74,
+        stabilityScore: 42,
+        sharpnessScore: 58,
+        visualSignature: Array(12).fill(0.45),
+        bestForIntents: ['action-demo'],
+        audioEnergyScore: 40,
+        qualityScore: 62,
+        roleTag: 'b-roll',
+      },
+      {
+        sceneId: 'scene-product-closeup',
+        sourceAssetId: 'src_intent',
+        startSec: 12,
+        endSec: 17,
+        durationSec: 5,
+        motionScore: 18,
+        brightnessScore: 94,
+        exposureScore: 94,
+        stabilityScore: 95,
+        sharpnessScore: 96,
+        visualSignature: Array(12).fill(0.75),
+        bestForIntents: ['product-closeup'],
+        audioEnergyScore: 50,
+        qualityScore: 93,
+        roleTag: 'detail-closeup',
+      },
+      {
+        sceneId: 'scene-cta',
+        sourceAssetId: 'src_intent',
+        startSec: 18,
+        endSec: 23,
+        durationSec: 5,
+        motionScore: 28,
+        brightnessScore: 88,
+        exposureScore: 88,
+        stabilityScore: 86,
+        sharpnessScore: 82,
+        visualSignature: Array(12).fill(0.95),
+        bestForIntents: ['cta-closing', 'lifestyle-benefit'],
+        audioEnergyScore: 60,
+        qualityScore: 85,
+        roleTag: 'b-roll',
+      },
+    ];
+
+    const sourceAnalysis: SourceAnalysisContract = {
+      sourceId: 'src_intent',
+      durationSec: 23,
+      analyzedAt: '2026-01-01T00:00:00.000Z',
+      sampleIntervalSec: 0.5,
+      scenes,
+      audioPeakTimestampsSec: [1.0, 13.0],
+      summary: { totalScenes: 4, highlightScenes: 1, filteredLowQualityScenes: 0 },
+    };
+
+    const [plan] = buildUniqueEditPlans({
+      sourceDurationSec: 23,
+      seed: 2026,
+      sourceAnalysis,
+      scripts: [
+        {
+          ...FIXTURE_VIDEO_SCRIPTS[0]!,
+          slotIndex: 0,
+          targetDurationSec: 10,
+          contentText:
+            'Bạn đang tìm máy cạo râu chuẩn xịn? Cận cảnh lưỡi dao 3D thiết kế cực nét. Bấm vào giỏ hàng mua ngay hôm nay!',
+        },
+      ],
+    });
+
+    expect(plan).toBeDefined();
+    const closeupShot = plan!.shots.find((s) => s.matchedIntent === 'product-closeup');
+    expect(closeupShot).toBeDefined();
+    expect(closeupShot!.sourceStartSec).toBeGreaterThanOrEqual(12);
+    expect(closeupShot!.sourceEndSec).toBeLessThanOrEqual(17);
+    expect(closeupShot!.matchedBeatText).toContain('3D');
+    expect(closeupShot!.qualityScore).toBeGreaterThanOrEqual(90);
+    expect(closeupShot!.selectionReason).toContain('Cận cảnh sản phẩm');
+  });
 });
