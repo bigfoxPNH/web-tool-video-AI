@@ -10,6 +10,7 @@ import {
   PlusOutlined,
   ReloadOutlined,
   RobotOutlined,
+  SoundOutlined,
   StopOutlined,
   UploadOutlined,
 } from '@ant-design/icons';
@@ -116,6 +117,8 @@ export default function UnifiedStudioPage() {
   const ai = useBatchStudioStore((state) => state.ai);
   const tabHiddenDuringRun = useBatchStudioStore((state) => state.tabHiddenDuringRun);
   const zipExporting = useBatchStudioStore((state) => state.zipExporting);
+  const ttsPreviewing = useBatchStudioStore((state) => state.ttsPreviewing);
+  const ttsPreviewError = useBatchStudioStore((state) => state.ttsPreviewError);
   const plans = batchStudioActions.previewEditPlans();
   const running = queue.status === 'running';
   const voiceConfig = config.voiceConfig ?? DEFAULT_VOICE_CONFIG;
@@ -1219,6 +1222,36 @@ export default function UnifiedStudioPage() {
             />
             <Typography.Text>Giọng đọc AI TTS</Typography.Text>
           </Space>
+          {voiceConfig.enabled && (
+            <>
+              <Button
+                icon={<SoundOutlined />}
+                loading={ttsPreviewing}
+                disabled={running || ttsPreviewing}
+                onClick={() =>
+                  void batchStudioActions.previewTtsVoice().then((res) => {
+                    if (res.ok) void message.success(res.message);
+                    else void message.error(res.message);
+                  })
+                }
+              >
+                Nghe thử giọng (3s)
+              </Button>
+              <Space>
+                <Switch
+                  size="small"
+                  checked={Boolean(voiceConfig.fallbackToNoVoiceOnError)}
+                  disabled={running}
+                  onChange={(fallbackToNoVoiceOnError) =>
+                    batchStudioActions.updateVoiceConfig({ fallbackToNoVoiceOnError })
+                  }
+                />
+                <Typography.Text type="secondary" style={{ fontSize: 12 }}>
+                  Tự tiếp tục không giọng AI nếu TTS lỗi
+                </Typography.Text>
+              </Space>
+            </>
+          )}
           <Button
             danger
             icon={<StopOutlined />}
@@ -1244,6 +1277,15 @@ export default function UnifiedStudioPage() {
             </Button>
           )}
         </Space>
+        {ttsPreviewError && (
+          <Alert
+            type="error"
+            showIcon
+            title="Lỗi kiểm tra giọng đọc AI TTS"
+            description={`${ttsPreviewError} — Mẹo: mở nút "Nâng cao (AI/TTS)" ở góc trên để kiểm tra API Key BYOK, Base URL và model TTS.`}
+            style={{ marginBottom: 16 }}
+          />
+        )}
         {tabHiddenDuringRun && running && (
           <Alert
             type="warning"
@@ -1293,12 +1335,13 @@ export default function UnifiedStudioPage() {
                     />
                     <Space wrap style={{ justifyContent: 'space-between', width: '100%' }}>
                       <Typography.Text type={job.status === 'failed' ? 'danger' : 'secondary'}>
-                        {job.stageLabel ??
-                          (job.status === 'completed'
-                            ? 'Hoàn tất'
-                            : job.status === 'failed'
-                              ? job.error
-                              : 'Đang chờ')}
+                        {job.status === 'failed'
+                          ? job.stageLabel
+                            ? `Lỗi (${job.stageLabel}): ${job.errorMessage ?? job.error ?? 'Dựng video thất bại.'}`
+                            : (job.errorMessage ?? job.error ?? 'Dựng video thất bại.')
+                          : job.status === 'completed'
+                            ? (job.stageLabel ?? 'Hoàn tất')
+                            : (job.stageLabel ?? 'Đang chờ')}
                       </Typography.Text>
                       <Space>
                         {job.status === 'completed' && job.output && (

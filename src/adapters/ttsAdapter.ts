@@ -168,6 +168,198 @@ export function createSilentWavBuffer(durationSec: number, sampleRate = 8000): A
 }
 
 /**
+ * Checks whether raw audio bytes start with a recognized encoded container header
+ * (WAV/RIFF, MP3 ID3/MPEG sync, OGG, FLAC, MP4/M4A, WebM).
+ */
+export function isEncodedAudioContainer(bytes: Uint8Array): boolean {
+  if (bytes.byteLength < 4) return false;
+  // RIFF....WAVE
+  if (
+    bytes.byteLength >= 12 &&
+    bytes[0] === 0x52 &&
+    bytes[1] === 0x49 &&
+    bytes[2] === 0x46 &&
+    bytes[3] === 0x46 &&
+    bytes[8] === 0x57 &&
+    bytes[9] === 0x41 &&
+    bytes[10] === 0x56 &&
+    bytes[11] === 0x45
+  ) {
+    return true;
+  }
+  // MP3 ID3 tag
+  if (bytes[0] === 0x49 && bytes[1] === 0x44 && bytes[2] === 0x33) return true;
+  // MP3 MPEG audio frame sync (0xFF 0xE0..0xFF)
+  if (bytes[0] === 0xff && (bytes[1]! & 0xe0) === 0xe0) return true;
+  // OGG ("OggS")
+  if (bytes[0] === 0x4f && bytes[1] === 0x67 && bytes[2] === 0x67 && bytes[3] === 0x53) {
+    return true;
+  }
+  // FLAC ("fLaC")
+  if (bytes[0] === 0x66 && bytes[1] === 0x4c && bytes[2] === 0x61 && bytes[3] === 0x43) {
+    return true;
+  }
+  // WebM / Matroska EBML
+  if (bytes[0] === 0x1a && bytes[1] === 0x45 && bytes[2] === 0xdf && bytes[3] === 0xa3) {
+    return true;
+  }
+  // MP4 / M4A ("....ftyp")
+  if (
+    bytes.byteLength >= 8 &&
+    bytes[4] === 0x66 &&
+    bytes[5] === 0x74 &&
+    bytes[6] === 0x79 &&
+    bytes[7] === 0x70
+  ) {
+    return true;
+  }
+  return false;
+}
+
+/** Extracts `rate=24000` from MIME strings like `audio/L16;codec=pcm;rate=24000`. */
+export function parseSampleRateFromMime(mimeType: string, fallbackSampleRate = 24_000): number {
+  const match = /rate=(\d{4,6})/iu.exec(mimeType);
+  if (!match) return fallbackSampleRate;
+  const parsed = Number(match[1]);
+  return Number.isFinite(parsed) && parsed >= 8000 && parsed <= 96000 ? parsed : fallbackSampleRate;
+}
+
+/**
+ * Wraps raw signed little-endian PCM bytes (e.g. Gemini TTS `audio/L16;codec=pcm;rate=24000`)
+ * with a standard 44-byte RIFF/WAVE header so `AudioContext.decodeAudioData()` can decode it.
+ */
+export function wrapRawPcmAsWav(
+  pcmBytes: Uint8Array,
+  sampleRate = 24_000,
+  channels = 1,
+  bitsPerSample = 16,
+): ArrayBuffer {
+  const bytesPerSample = Math.max(1, bitsPerSample / 8);
+  const blockAlign = channels * bytesPerSample;
+  const byteRate = sampleRate * blockAlign;
+  const dataSize = pcmBytes.byteLength;
+  const buffer = new ArrayBuffer(44 + dataSize);
+  const view = new DataView(buffer);
+
+  const writeAscii = (offset: number, text: string) => {
+    for (let i = 0; i < text.length; i += 1) {
+      view.setUint8(offset + i, text.charCodeAt(i));
+    }
+  };
+
+  writeAscii(0, 'RIFF');
+  view.setUint32(4, 36 + dataSize, true);
+  writeAscii(8, 'WAVE');
+  writeAscii(12, 'fmt ');
+  view.setUint32(16, 16, true);
+  view.setUint16(20, 1, true); // PCM linear
+  view.setUint16(22, channels, true);
+  view.setUint32(24, sampleRate, true);
+  view.setUint32(28, byteRate, true);
+  view.setUint16(32, blockAlign, true);
+  view.setUint16(34, bitsPerSample, true);
+  writeAscii(36, 'data');
+  view.setUint32(40, dataSize, true);
+  new Uint8Array(buffer, 44).set(pcmBytes);
+
+  return buffer;
+}
+
+/**
+ * Guarantees returned TTS bytes are decodable by `AudioContext.decodeAudioData()`:
+ *  - Passes encoded MP3/WAV/OGG/FLAC/M4A/WebM straight through.
+ *  - Rejects JSON/HTML error payloads mistakenly returned with HTTP 200.
+ *  - Wraps raw PCM payloads (such as Gemini TTS `audio/L16;codec=pcm`) in a standard WAV header.
+ */
+export function ensureDecodableAudioBuffer(
+  rawBuffer: ArrayBuffer,
+  contentType = '',
+): { audioData: ArrayBuffer; mimeType: string; wrappedFromPcm: boolean } {
+  const bytes = new Uint8Array(rawBuffer);
+  const lowerType = contentType.trim().toLowerCase();
+  const baseMime = lowerType.split(';')[0]?.trim() || '';
+
+  if (baseMime === 'application/json' || baseMime === 'text/html' || baseMime === 'text/plain') {
+    const snippet = new TextDecoder().decode(bytes.subarray(0, 300)).trim();
+    throw new TtsAdapterError(
+      'invalid-audio',
+      `API TTS trả về ${baseMime} thay vì dữ liệu âm thanh${snippet ? `: ${snippet.slice(0, 140)}` : ''}.`,
+      { retryable: false },
+    );
+  }
+
+  const isExplicitPcm =
+    baseMime === 'audio/pcm' ||
+    baseMime === 'audio/l16' ||
+    baseMime === 'audio/raw' ||
+    lowerType.includes('codec=pcm');
+
+  if (!isExplicitPcm && isEncodedAudioContainer(bytes)) {
+    return {
+      audioData: rawBuffer,
+      mimeType: baseMime || 'audio/mpeg',
+      wrappedFromPcm: false,
+    };
+  }
+
+  // Guard against unlabeled JSON/HTML error payloads returned with generic octet-stream.
+  if (bytes.byteLength > 2 && (bytes[0] === 0x7b || bytes[0] === 0x3c)) {
+    const preview = new TextDecoder().decode(bytes.subarray(0, 200)).trim();
+    if (preview.startsWith('{') || preview.startsWith('<')) {
+      throw new TtsAdapterError(
+        'invalid-audio',
+        `Phản hồi TTS không phải dữ liệu âm thanh hợp lệ: ${preview.slice(0, 140)}`,
+        { retryable: false },
+      );
+    }
+  }
+
+  const sampleRate = parseSampleRateFromMime(lowerType, 24_000);
+  return {
+    audioData: wrapRawPcmAsWav(bytes, sampleRate, 1, 16),
+    mimeType: 'audio/wav',
+    wrappedFromPcm: true,
+  };
+}
+
+function safeProviderHost(baseUrl: string): string {
+  try {
+    return new URL(baseUrl).host;
+  } catch {
+    return baseUrl;
+  }
+}
+
+async function extractHttpErrorDetail(response: Response, apiKey: string): Promise<string> {
+  try {
+    const raw = (await response.text()).trim();
+    if (!raw) return '';
+    let detail = raw;
+    try {
+      const parsed = JSON.parse(raw) as {
+        error?: { message?: unknown; status?: unknown } | string;
+        message?: unknown;
+        detail?: unknown;
+      };
+      if (typeof parsed.error === 'string') {
+        detail = parsed.error;
+      } else if (parsed.error && typeof parsed.error.message === 'string') {
+        detail = parsed.error.message;
+      } else if (typeof parsed.message === 'string') {
+        detail = parsed.message;
+      } else if (typeof parsed.detail === 'string') {
+        detail = parsed.detail;
+      }
+    } catch {
+      /* keep raw text snippet */
+    }
+    return redactApiKey(detail.replace(/\s+/gu, ' ').slice(0, 180), apiKey);
+  } catch {
+    return '';
+  }
+}
+
+/**
  * Decodes audio bytes via `AudioContext.decodeAudioData()` when running in a
  * browser to obtain accurate duration; falls back to word-rate estimation in
  * Node/jsdom or when decoding mock payloads fails.
@@ -296,6 +488,7 @@ export async function synthesizeSpeechWithTtsAdapter(
     headers.Authorization = `Bearer ${apiKey}`;
   }
 
+  const providerHost = safeProviderHost(baseUrl);
   let response: Response;
   try {
     response = await fetchFn(`${baseUrl}/audio/speech`, {
@@ -317,10 +510,11 @@ export async function synthesizeSpeechWithTtsAdapter(
         cause: err,
       });
     }
+    const causeMsg = err instanceof Error && err.message ? ` (${err.message})` : '';
     throw new TtsAdapterError(
       'network',
       redactApiKey(
-        'Không kết nối được tới API giọng đọc TTS (kiểm tra Base URL, CORS hoặc kết nối mạng).',
+        `Không kết nối được tới ${providerHost}/audio/speech — có thể do chặn CORS từ trình duyệt, sai Base URL hoặc mất mạng${causeMsg}.`,
         apiKey,
       ),
       { retryable: true, cause: err },
@@ -328,33 +522,49 @@ export async function synthesizeSpeechWithTtsAdapter(
   }
 
   if (!response.ok) {
+    const detail = await extractHttpErrorDetail(response, apiKey);
+    const suffix = detail ? ` Chi tiết: ${detail}` : '';
     if (response.status === 401 || response.status === 403) {
       throw new TtsAdapterError(
         'auth',
         redactApiKey(
-          `Xác thực API TTS thất bại (HTTP ${response.status}). Vui lòng kiểm tra lại API Key hoặc quyền truy cập model "${model}".`,
+          `Xác thực API TTS thất bại (HTTP ${response.status} — ${providerHost}). Kiểm tra lại API Key hoặc quyền truy cập model "${model}".${suffix}`,
           apiKey,
         ),
+        { status: response.status, retryable: false },
+      );
+    }
+    if (response.status === 400) {
+      throw new TtsAdapterError(
+        'invalid-config',
+        `Yêu cầu TTS không hợp lệ (HTTP 400 — ${providerHost}, model "${model}", giọng "${voice}").${suffix}`,
+        { status: response.status, retryable: false },
+      );
+    }
+    if (response.status === 404) {
+      throw new TtsAdapterError(
+        'invalid-config',
+        `Endpoint ${providerHost}/audio/speech hoặc model "${model}" không tồn tại (HTTP 404). Hãy dùng nhà cung cấp hỗ trợ OpenAI /audio/speech (như OpenAI hoặc proxy tương thích).${suffix}`,
         { status: response.status, retryable: false },
       );
     }
     if (response.status === 429) {
       throw new TtsAdapterError(
         'rate-limit',
-        'API TTS đang giới hạn tần suất hoặc đã hết hạn mức (HTTP 429). Vui lòng thử lại sau.',
+        `API TTS đang giới hạn tần suất hoặc hết hạn mức (HTTP 429 — ${providerHost}).${suffix}`,
         { status: response.status, retryable: true },
       );
     }
     throw new TtsAdapterError(
       'server',
-      `API TTS trả về lỗi (HTTP ${response.status}). Vui lòng kiểm tra model "${model}" hoặc thử lại sau.`,
+      `API TTS trả về lỗi (HTTP ${response.status} — ${providerHost}, model "${model}").${suffix}`,
       { status: response.status, retryable: response.status >= 500 },
     );
   }
 
-  let audioData: ArrayBuffer;
+  let rawAudioData: ArrayBuffer;
   try {
-    audioData = await response.arrayBuffer();
+    rawAudioData = await response.arrayBuffer();
   } catch (err) {
     if (signal?.aborted || isAbortLike(err)) {
       throw new TtsAdapterError('aborted', 'Đã huỷ yêu cầu tổng hợp giọng đọc AI.', {
@@ -372,7 +582,7 @@ export async function synthesizeSpeechWithTtsAdapter(
     );
   }
 
-  if (audioData.byteLength === 0) {
+  if (rawAudioData.byteLength === 0) {
     throw new TtsAdapterError('invalid-audio', 'API TTS trả về dữ liệu âm thanh rỗng.', {
       retryable: true,
     });
@@ -384,12 +594,13 @@ export async function synthesizeSpeechWithTtsAdapter(
     });
   }
 
-  const audioDurationSec = await measureAudioDurationSec(audioData, input, speed);
-  const mimeType = response.headers.get('content-type')?.split(';')[0]?.trim() || 'audio/mpeg';
+  const rawContentType = response.headers.get('content-type') ?? 'audio/mpeg';
+  const normalized = ensureDecodableAudioBuffer(rawAudioData, rawContentType);
+  const audioDurationSec = await measureAudioDurationSec(normalized.audioData, input, speed);
 
   return {
-    audioData,
-    mimeType,
+    audioData: normalized.audioData,
+    mimeType: normalized.mimeType,
     audioDurationSec,
     isFallback: false,
     model,

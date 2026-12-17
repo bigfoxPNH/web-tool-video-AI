@@ -348,6 +348,7 @@ export function validateVoiceConfig(
     speechRate = DEFAULT_VOICE_CONFIG.speechRate,
     sourceAudioVolume = DEFAULT_VOICE_CONFIG.sourceAudioVolume,
     syncDurationToVoice = DEFAULT_VOICE_CONFIG.syncDurationToVoice,
+    fallbackToNoVoiceOnError = DEFAULT_VOICE_CONFIG.fallbackToNoVoiceOnError ?? false,
   } = input;
 
   if (typeof enabled !== 'boolean') {
@@ -371,6 +372,13 @@ export function validateVoiceConfig(
       'voiceConfig.syncDurationToVoice phải là giá trị boolean.',
     );
   }
+  if (typeof fallbackToNoVoiceOnError !== 'boolean') {
+    c.error(
+      `${path}.fallbackToNoVoiceOnError`,
+      'type',
+      'voiceConfig.fallbackToNoVoiceOnError phải là giá trị boolean.',
+    );
+  }
 
   return c.result(() => ({
     enabled: enabled as boolean,
@@ -379,6 +387,7 @@ export function validateVoiceConfig(
     speechRate: speechRate as number,
     sourceAudioVolume: sourceAudioVolume as number,
     syncDurationToVoice: syncDurationToVoice as boolean,
+    fallbackToNoVoiceOnError: fallbackToNoVoiceOnError as boolean,
   }));
 }
 

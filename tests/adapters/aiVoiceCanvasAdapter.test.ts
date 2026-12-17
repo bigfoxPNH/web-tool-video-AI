@@ -16,9 +16,11 @@ import {
 import {
   TtsAdapterError,
   createSilentWavBuffer,
+  ensureDecodableAudioBuffer,
   estimateSpeechDurationSec,
   measureAudioDurationSec,
   synthesizeSpeechWithTtsAdapter,
+  wrapRawPcmAsWav,
 } from '../../src/adapters/ttsAdapter';
 import {
   RenderAbortedError,
@@ -486,6 +488,141 @@ describe('TASK-009: ttsAdapter & AiVoiceCanvasAdapter', () => {
       });
       expect(restored).not.toBeNull();
       expect(restored?.config.voiceConfig).toEqual(DEFAULT_VOICE_CONFIG);
+    });
+
+    it('surfaces response body details on HTTP 400/403/404 and checks API key before fetch', async () => {
+      const emptySession = createFakeStorage();
+      const shouldNotCallFetch = vi.fn<typeof fetch>();
+      await expect(
+        synthesizeSpeechWithTtsAdapter({
+          input: 'Kiểm tra thiếu API key.',
+          storageOverride: emptySession,
+          provider: { baseUrl: 'https://api.openai.com/v1', apiKey: '' },
+          fetchImpl: shouldNotCallFetch,
+        }),
+      ).rejects.toMatchObject({ code: 'invalid-config', retryable: false });
+      expect(shouldNotCallFetch).not.toHaveBeenCalled();
+
+      const fakeSession = createFakeStorage();
+      saveAiProviderConfig(SAMPLE_BYOK_PROVIDER, fakeSession);
+
+      const badRequestFetch = vi.fn<typeof fetch>(
+        async () =>
+          new Response(JSON.stringify({ error: { message: 'Unsupported voice preset' } }), {
+            status: 400,
+          }),
+      );
+      await expect(
+        synthesizeSpeechWithTtsAdapter({
+          input: 'Test 400',
+          storageOverride: fakeSession,
+          fetchImpl: badRequestFetch,
+        }),
+      ).rejects.toSatisfy(
+        (err: unknown) =>
+          err instanceof TtsAdapterError &&
+          err.status === 400 &&
+          err.message.includes('HTTP 400') &&
+          err.message.includes('Unsupported voice preset'),
+      );
+
+      const notFoundFetch = vi.fn<typeof fetch>(
+        async () =>
+          new Response(JSON.stringify({ error: { message: 'Endpoint /audio/speech not found' } }), {
+            status: 404,
+          }),
+      );
+      await expect(
+        synthesizeSpeechWithTtsAdapter({
+          input: 'Test 404',
+          storageOverride: fakeSession,
+          fetchImpl: notFoundFetch,
+        }),
+      ).rejects.toSatisfy(
+        (err: unknown) =>
+          err instanceof TtsAdapterError &&
+          err.status === 404 &&
+          err.message.includes('HTTP 404') &&
+          err.message.includes('api.openai.com'),
+      );
+    });
+
+    it('wraps raw PCM audio (e.g. Gemini TTS audio/L16) with a valid RIFF/WAVE header before decodeAudioData', () => {
+      const rawPcm = new Uint8Array(4800); // 0.1s @ 24kHz 16-bit mono
+      rawPcm[0] = 0x12;
+      rawPcm[1] = 0x34;
+
+      const wrapped = ensureDecodableAudioBuffer(rawPcm.buffer, 'audio/L16;codec=pcm;rate=24000');
+      expect(wrapped.wrappedFromPcm).toBe(true);
+      expect(wrapped.mimeType).toBe('audio/wav');
+      expect(wrapped.audioData.byteLength).toBe(44 + rawPcm.byteLength);
+
+      const header = new TextDecoder().decode(new Uint8Array(wrapped.audioData, 0, 12));
+      expect(header.slice(0, 4)).toBe('RIFF');
+      expect(header.slice(8, 12)).toBe('WAVE');
+      const view = new DataView(wrapped.audioData);
+      expect(view.getUint32(24, true)).toBe(24000);
+
+      // Existing MP3 bytes pass through untouched
+      const mp3Bytes = new Uint8Array([0x49, 0x44, 0x33, 0x03, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00]);
+      const passthrough = ensureDecodableAudioBuffer(mp3Bytes.buffer, 'audio/mpeg');
+      expect(passthrough.wrappedFromPcm).toBe(false);
+      expect(passthrough.mimeType).toBe('audio/mpeg');
+
+      // Direct wrapRawPcmAsWav helper matches header size
+      expect(wrapRawPcmAsWav(rawPcm, 16000).byteLength).toBe(44 + rawPcm.byteLength);
+
+      // JSON payload mistakenly returned with HTTP 200 is rejected cleanly
+      const jsonErr = new TextEncoder().encode('{"error":{"message":"Quota exceeded"}}');
+      expect(() => ensureDecodableAudioBuffer(jsonErr.buffer, 'application/json')).toThrow(
+        TtsAdapterError,
+      );
+    });
+
+    it('continues rendering cleanly without AI voice when fallbackToNoVoiceOnError is enabled and populates job.errorMessage when disabled', async () => {
+      const fakeSession = createFakeStorage();
+      saveAiProviderConfig(SAMPLE_BYOK_PROVIDER, fakeSession);
+
+      const failFetch = vi.fn<typeof fetch>(
+        async () =>
+          new Response(JSON.stringify({ error: { message: 'Model tts-1 unavailable' } }), {
+            status: 404,
+          }),
+      );
+
+      // 1. fallbackToNoVoiceOnError = true -> completes with warning stage instead of failing batch
+      const fallbackAdapter = new AiVoiceCanvasAdapter({
+        storageOverride: fakeSession,
+        fetchImpl: failFetch,
+      });
+      const fallbackManifest = makeValidatedManifest({ fallbackToNoVoiceOnError: true });
+      const stages: string[] = [];
+      const fallbackRes = await fallbackAdapter.render({
+        jobId: 'job_fallback_ok',
+        manifest: fallbackManifest,
+        slot: fallbackManifest.scripts[0]!,
+        segment: { startSec: 0, endSec: 6 },
+        source: new Blob([new Uint8Array([1, 2, 3, 4])], { type: 'video/mp4' }),
+        signal: new AbortController().signal,
+        onProgress: (_ratio, stage) => {
+          if (stage) stages.push(stage);
+        },
+      });
+      expect(fallbackRes.blob.size).toBeGreaterThan(0);
+      expect(stages.some((s) => s.includes('Cảnh báo TTS'))).toBe(true);
+
+      // 2. fallbackToNoVoiceOnError = false -> BatchQueueEngine records clear job.errorMessage
+      const strictManifest = makeValidatedManifest({ fallbackToNoVoiceOnError: false });
+      const strictEngine = new BatchQueueEngine(fallbackAdapter, { maxAttempts: 1 });
+      strictEngine.load(
+        strictManifest,
+        new Blob([new Uint8Array([1, 2, 3, 4])], { type: 'video/mp4' }),
+      );
+      const summary = await strictEngine.run();
+      expect(summary.failed).toBe(3);
+      const failedJob = strictEngine.getSnapshot().jobs[0]!;
+      expect(failedJob.errorMessage).toContain('HTTP 404');
+      expect(failedJob.errorMessage).toContain('Model tts-1 unavailable');
     });
   });
 });

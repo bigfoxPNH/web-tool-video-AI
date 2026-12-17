@@ -33,6 +33,10 @@ import {
   type AiTone,
 } from '../../../adapters/scriptGeneratorAdapter';
 import {
+  ensureDecodableAudioBuffer,
+  synthesizeSpeechWithTtsAdapter,
+} from '../../../adapters/ttsAdapter';
+import {
   createAdapterRegistry,
   type AdapterCapabilities,
 } from '../../../adapters/videoRenderAdapter';
@@ -225,6 +229,9 @@ export interface BatchStudioState {
   tabHiddenDuringRun: boolean;
   /** True while packing completed outputs into a .ZIP archive (TASK-016). */
   zipExporting: boolean;
+  /** Live 3s TTS voice preview state. */
+  ttsPreviewing: boolean;
+  ttsPreviewError: string | null;
 }
 
 export interface ActionResult {
@@ -453,6 +460,8 @@ function createInitialState(restoreDraft: boolean): BatchStudioState {
     draftSavedAt: draft?.savedAt ?? null,
     tabHiddenDuringRun: false,
     zipExporting: false,
+    ttsPreviewing: false,
+    ttsPreviewError: null,
   };
 }
 
@@ -1080,6 +1089,53 @@ export const batchStudioActions = {
       ...patch,
     };
     commitInputs({ config: { ...state.config, voiceConfig } });
+    if (state.ttsPreviewError) {
+      setState({ ttsPreviewError: null });
+    }
+  },
+
+  async previewTtsVoice(): Promise<ActionResult> {
+    if (state.ttsPreviewing) {
+      return { ok: false, message: 'Đang tổng hợp đoạn nghe thử giọng đọc…' };
+    }
+    const voiceConfig = { ...DEFAULT_VOICE_CONFIG, ...state.config.voiceConfig };
+    setState({ ttsPreviewing: true, ttsPreviewError: null });
+    try {
+      const sampleText = 'Xin chào! Đây là giọng đọc AI thử nghiệm cho video ngắn của bạn.';
+      const result = await synthesizeSpeechWithTtsAdapter({
+        input: sampleText,
+        model: voiceConfig.ttsModel,
+        voice: voiceConfig.voice,
+        speed: voiceConfig.speechRate,
+        provider: state.ai.provider,
+        fallbackMode: 'never',
+      });
+      const decodable = ensureDecodableAudioBuffer(result.audioData, result.mimeType);
+      if (typeof Audio !== 'undefined' && typeof URL.createObjectURL === 'function') {
+        const blob = new Blob([decodable.audioData], { type: decodable.mimeType });
+        const url = URL.createObjectURL(blob);
+        const audio = new Audio(url);
+        const cleanup = () => URL.revokeObjectURL(url);
+        audio.addEventListener('ended', cleanup, { once: true });
+        audio.addEventListener('error', cleanup, { once: true });
+        await audio.play().catch((playErr: unknown) => {
+          cleanup();
+          throw new Error(
+            `Đã tải được âm thanh TTS (${decodable.mimeType}) nhưng trình duyệt chặn phát tự động: ${errorMessage(playErr)}`,
+          );
+        });
+      }
+      return {
+        ok: true,
+        message: `Đang phát thử giọng "${voiceConfig.voice}" (${result.audioDurationSec.toFixed(1)}s · ${decodable.mimeType}).`,
+      };
+    } catch (err) {
+      const msg = errorMessage(err);
+      setState({ ttsPreviewError: msg });
+      return { ok: false, message: msg };
+    } finally {
+      setState({ ttsPreviewing: false });
+    }
   },
 
   updateBgmConfig(patch: Partial<BgmConfigContract>): void {

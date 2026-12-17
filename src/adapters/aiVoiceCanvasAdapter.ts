@@ -39,6 +39,8 @@ import {
 import type { AiProviderConfig } from './scriptGeneratorAdapter';
 import {
   TtsAdapterError,
+  createSilentWavBuffer,
+  ensureDecodableAudioBuffer,
   synthesizeSpeechWithTtsAdapter,
   type TtsFallbackMode,
   type TtsSynthesizeRequest,
@@ -101,6 +103,10 @@ export function resolveEffectiveVoiceConfig(
     sourceAudioVolume: voiceConfig?.sourceAudioVolume ?? DEFAULT_VOICE_CONFIG.sourceAudioVolume,
     syncDurationToVoice:
       voiceConfig?.syncDurationToVoice ?? DEFAULT_VOICE_CONFIG.syncDurationToVoice,
+    fallbackToNoVoiceOnError:
+      voiceConfig?.fallbackToNoVoiceOnError ??
+      DEFAULT_VOICE_CONFIG.fallbackToNoVoiceOnError ??
+      false,
   };
 }
 
@@ -494,6 +500,7 @@ export class AiVoiceCanvasAdapter implements VideoRenderAdapter {
 
     // Step 1: Synthesize AI voiceover audio (progress 0 -> 0.2)
     let ttsResult: TtsSynthesizeResult;
+    let ttsFallbackWarning: string | null = null;
     try {
       ttsResult = await this.options.ttsSynthesizer({
         input: narrationText,
@@ -507,20 +514,33 @@ export class AiVoiceCanvasAdapter implements VideoRenderAdapter {
         fallbackMode: this.options.ttsFallbackMode,
       });
     } catch (err) {
-      if (err instanceof TtsAdapterError) {
-        if (err.code === 'aborted') {
-          throw new RenderAbortedError(err.message);
-        }
-        throw new RenderAdapterError(err.message, { retryable: err.retryable, cause: err });
+      if (err instanceof TtsAdapterError && err.code === 'aborted') {
+        throw new RenderAbortedError(err.message);
       }
       if (isAbortError(err)) throw new RenderAbortedError();
-      throw new RenderAdapterError(err instanceof Error ? err.message : String(err), {
-        cause: err,
-      });
+
+      const errorText = err instanceof Error ? err.message : String(err);
+      if (voiceConfig.fallbackToNoVoiceOnError) {
+        ttsFallbackWarning = `Cảnh báo TTS (${errorText}) — tiếp tục dựng không giọng AI`;
+        onProgress(0.18, ttsFallbackWarning);
+        ttsResult = {
+          audioData: createSilentWavBuffer(0.25),
+          mimeType: 'audio/wav',
+          audioDurationSec: 0,
+          isFallback: true,
+          model: voiceConfig.ttsModel,
+          voice: voiceConfig.voice,
+          speed: voiceConfig.speechRate,
+        };
+      } else if (err instanceof TtsAdapterError) {
+        throw new RenderAdapterError(err.message, { retryable: err.retryable, cause: err });
+      } else {
+        throw new RenderAdapterError(errorText, { cause: err });
+      }
     }
 
     throwIfAborted(signal);
-    onProgress(0.2);
+    onProgress(0.2, ttsFallbackWarning ?? undefined);
 
     // Step 2: Compute synced duration (with safe clamp <= source.durationSec) & dynamic cues
     const durationPlan = resolveVoiceRenderDuration({
@@ -614,9 +634,10 @@ export class AiVoiceCanvasAdapter implements VideoRenderAdapter {
           }
 
           // AI voiceover track at 100% volume (gain = 1.0)
-          if (ttsResult.audioData.byteLength > 0) {
+          if (ttsResult.audioData.byteLength > 0 && ttsResult.audioDurationSec > 0) {
             try {
-              const decodedBuffer = await audioCtx.decodeAudioData(ttsResult.audioData.slice(0));
+              const decodable = ensureDecodableAudioBuffer(ttsResult.audioData, ttsResult.mimeType);
+              const decodedBuffer = await audioCtx.decodeAudioData(decodable.audioData.slice(0));
               const voiceSource = audioCtx.createBufferSource();
               voiceSource.buffer = decodedBuffer;
               const voiceGain = audioCtx.createGain();

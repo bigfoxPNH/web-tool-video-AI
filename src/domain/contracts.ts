@@ -221,6 +221,8 @@ export interface VoiceConfigContract {
   sourceAudioVolume: number;
   /** Automatically sync rendered clip duration to the measured TTS audio duration. */
   syncDurationToVoice: boolean;
+  /** Continue rendering without AI voiceover (with warning) if TTS synthesis/decode fails. */
+  fallbackToNoVoiceOnError?: boolean;
 }
 
 /** Optional background music (BGM) & auto-ducking mastering configuration (TASK-014). */
@@ -393,6 +395,8 @@ export interface RenderJobContract {
   stageLabel?: string;
   attempts: number;
   error: string | null;
+  /** Explicit alias of `error` so UI components can display the exact failure reason clearly. */
+  errorMessage?: string | null;
   output: RenderOutputMeta | null;
   startedAt: string | null;
   finishedAt: string | null;
@@ -519,6 +523,7 @@ export const DEFAULT_VOICE_CONFIG: Readonly<VoiceConfigContract> = Object.freeze
   speechRate: 1.05,
   sourceAudioVolume: 0.15,
   syncDurationToVoice: true,
+  fallbackToNoVoiceOnError: false,
 });
 
 export const DEFAULT_BGM_CONFIG: Readonly<BgmConfigContract> = Object.freeze({

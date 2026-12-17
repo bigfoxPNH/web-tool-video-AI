@@ -369,6 +369,7 @@ export class BatchQueueEngine {
         attempts: attempt,
         progress: 0,
         error: null,
+        errorMessage: null,
         startedAt: firstStartedAt,
       });
 
@@ -410,6 +411,8 @@ export class BatchQueueEngine {
           status: 'completed',
           progress: 1,
           error: null,
+          errorMessage: null,
+          stageLabel: 'Hoàn tất',
           finishedAt: this.opts.now().toISOString(),
           output: {
             fileName: buildOutputFileName(manifest, slot, result.mimeType),
@@ -437,6 +440,7 @@ export class BatchQueueEngine {
           this.patchJob(jobId, {
             status: 'failed',
             error: message,
+            errorMessage: message,
             finishedAt: this.opts.now().toISOString(),
           });
           return;
@@ -444,6 +448,7 @@ export class BatchQueueEngine {
 
         this.patchJob(jobId, {
           error: `Lần thử ${attempt} thất bại: ${message} — đang thử lại…`,
+          errorMessage: `Lần thử ${attempt} thất bại: ${message} — đang thử lại…`,
         });
 
         try {

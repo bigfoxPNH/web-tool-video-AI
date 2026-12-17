@@ -29,7 +29,11 @@ import {
   supportedOutputFormats,
   type BottomKaraokeSubtitleLayout,
 } from './browserCanvasAdapter';
-import { synthesizeSpeechWithTtsAdapter } from './ttsAdapter';
+import {
+  TtsAdapterError,
+  ensureDecodableAudioBuffer,
+  synthesizeSpeechWithTtsAdapter,
+} from './ttsAdapter';
 import {
   RenderAbortedError,
   RenderAdapterError,
@@ -854,17 +858,49 @@ export class ProEditorCanvasAdapter implements VideoRenderAdapter {
 
       if (voiceConfig.enabled && slot.contentText.trim()) {
         onProgress(0.08, 'Đang tổng hợp giọng đọc AI');
-        const tts = await synthesizeSpeechWithTtsAdapter({
-          input: slot.contentText,
-          model: voiceConfig.ttsModel,
-          voice: voiceConfig.voice,
-          speed: voiceConfig.speechRate,
-          signal,
-        });
-        if (typeof AudioContext !== 'undefined') {
-          audioContext = new AudioContext();
-          addAudioContextCleanup();
-          ttsBuffer = await audioContext.decodeAudioData(tts.audioData.slice(0));
+        try {
+          const tts = await synthesizeSpeechWithTtsAdapter({
+            input: slot.contentText,
+            model: voiceConfig.ttsModel,
+            voice: voiceConfig.voice,
+            speed: voiceConfig.speechRate,
+            signal,
+          });
+          if (typeof AudioContext !== 'undefined') {
+            audioContext = new AudioContext();
+            addAudioContextCleanup();
+            const decodable = ensureDecodableAudioBuffer(tts.audioData, tts.mimeType);
+            try {
+              ttsBuffer = await audioContext.decodeAudioData(decodable.audioData.slice(0));
+            } catch (decodeErr) {
+              throw new RenderAdapterError(
+                `Lỗi giải mã âm thanh TTS (decodeAudioData — ${decodable.mimeType}): ${decodeErr instanceof Error ? decodeErr.message : String(decodeErr)}`,
+                { retryable: false, cause: decodeErr },
+              );
+            }
+          }
+        } catch (ttsErr) {
+          if (
+            signal.aborted ||
+            ttsErr instanceof RenderAbortedError ||
+            (ttsErr instanceof TtsAdapterError && ttsErr.code === 'aborted')
+          ) {
+            throw new RenderAbortedError();
+          }
+          const msg = ttsErr instanceof Error ? ttsErr.message : String(ttsErr);
+          if (voiceConfig.fallbackToNoVoiceOnError) {
+            ttsBuffer = null;
+            onProgress(0.09, `Cảnh báo TTS (${msg}) — tiếp tục dựng không giọng AI`);
+          } else if (ttsErr instanceof RenderAdapterError) {
+            throw ttsErr;
+          } else if (ttsErr instanceof TtsAdapterError) {
+            throw new RenderAdapterError(msg, { retryable: ttsErr.retryable, cause: ttsErr });
+          } else {
+            throw new RenderAdapterError(`Lỗi tổng hợp giọng đọc AI: ${msg}`, {
+              retryable: false,
+              cause: ttsErr,
+            });
+          }
         }
       }
 
@@ -877,7 +913,8 @@ export class ProEditorCanvasAdapter implements VideoRenderAdapter {
       }
 
       const sourceGainsById = new Map<string, GainNode>();
-      const activeSourceVolume = voiceConfig.enabled ? voiceConfig.sourceAudioVolume : 1;
+      const activeSourceVolume =
+        voiceConfig.enabled && Boolean(ttsBuffer) ? voiceConfig.sourceAudioVolume : 1;
 
       if (
         typeof AudioContext !== 'undefined' &&
