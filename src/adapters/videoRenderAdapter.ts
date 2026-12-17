@@ -11,6 +11,7 @@
 import type {
   AspectRatio,
   OutputFormat,
+  VideoEditPlanContract,
   TimeSegment,
   ValidatedBatchManifest,
   VideoScriptItem,
@@ -21,11 +22,12 @@ export interface RenderRequest {
   manifest: ValidatedBatchManifest;
   slot: Readonly<VideoScriptItem>;
   segment: Readonly<TimeSegment>;
+  editPlan?: Readonly<VideoEditPlanContract>;
   /** Raw source video bytes (`File` or `Blob`) — stays local in Phase 1. */
   source: Blob;
   signal: AbortSignal;
   /** Progress callback with ratio in [0, 1]. */
-  onProgress: (ratio: number) => void;
+  onProgress: (ratio: number, stageLabel?: string) => void;
 }
 
 export interface RenderResult {

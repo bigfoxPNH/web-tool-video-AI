@@ -11,17 +11,12 @@
  * Pure TypeScript only: no React, no Ant Design, no DOM, no side effects.
  */
 
-export const CONTRACT_VERSION = '1.0.0' as const;
+export const CONTRACT_VERSION = '2.0.0' as const;
 export type ContractVersion = typeof CONTRACT_VERSION;
 
 // ─── Enumerations (runtime tuple + compile-time union) ────────────────────────
 
-export const SUPPORTED_SOURCE_MIME_TYPES = [
-  'video/mp4',
-  'video/webm',
-  'video/quicktime',
-  'video/x-matroska',
-] as const;
+export const SUPPORTED_SOURCE_MIME_TYPES = ['video/mp4'] as const;
 export type SourceMimeType = (typeof SUPPORTED_SOURCE_MIME_TYPES)[number];
 
 export const OUTPUT_FORMATS = ['webm', 'mp4'] as const;
@@ -44,6 +39,33 @@ export type OverlayBackdropStyle = (typeof OVERLAY_BACKDROP_STYLES)[number];
 
 export const TTS_VOICES = ['alloy', 'nova', 'shimmer', 'echo', 'onyx'] as const;
 export type TtsVoice = (typeof TTS_VOICES)[number];
+
+export const EDIT_STYLE_PRESETS = [
+  'dynamic-fast',
+  'cinematic-smooth',
+  'viral-punch',
+  'clean-minimal',
+  'warm-story',
+] as const;
+export type EditStylePreset = (typeof EDIT_STYLE_PRESETS)[number];
+
+export const SHOT_TRANSITIONS = [
+  'crossfade',
+  'zoom-punch',
+  'slide-left',
+  'slide-up',
+  'flash-cut',
+] as const;
+export type ShotTransition = (typeof SHOT_TRANSITIONS)[number];
+
+export const SHOT_MOTION_EFFECTS = [
+  'ken-burns-in',
+  'ken-burns-out',
+  'pan-left',
+  'pan-right',
+  'static-punch',
+] as const;
+export type ShotMotionEffect = (typeof SHOT_MOTION_EFFECTS)[number];
 
 /** Safe-Zone 9:16 forbidden overlay margins (%) for TikTok / Shopee Video UI. */
 export const SAFE_ZONE_9_16 = Object.freeze({
@@ -75,6 +97,8 @@ export const LIMITS = {
   maxHookLength: 90,
   maxCaptionLength: 220,
   maxBodyLength: 2000,
+  minShotDurationSec: 2,
+  maxShotDurationSec: 4.5,
   minFontScale: 0.5,
   maxFontScale: 2,
   maxSeed: 2 ** 31 - 1,
@@ -156,9 +180,46 @@ export interface VideoScriptItem {
   body: string;
   /** Persistent caption / CTA displayed throughout the clip. */
   caption: string;
+  /** Per-video target duration in seconds. Older drafts are migrated from batch config. */
+  targetDurationSec: number;
+  /** Full text to analyze into hook, body captions, and CTA. */
+  contentText: string;
   /** Optional manual start offset in the source video (seconds). `null` → strategy decides. */
   startOffsetSec: number | null;
   overlay: OverlayStyle;
+}
+
+export interface SceneShotContract {
+  sourceStartSec: number;
+  sourceEndSec: number;
+  /** Output duration; may differ from source span when a source segment is gently retimed. */
+  durationSec: number;
+  playbackRate: number;
+  transitionIn: ShotTransition;
+  motionEffect: ShotMotionEffect;
+}
+
+export interface PlannedCaptionContract {
+  kind: 'hook' | 'body' | 'cta';
+  text: string;
+  startSec: number;
+  endSec: number;
+  backdropStyle: OverlayBackdropStyle;
+}
+
+export interface VideoEditPlanContract {
+  variationId: string;
+  variationSignature: string;
+  stylePreset: EditStylePreset;
+  colorFilter: {
+    contrast: number;
+    saturate: number;
+    brightness: number;
+    sepia: number;
+    tone: 'warm' | 'cool' | 'neutral';
+  };
+  shots: SceneShotContract[];
+  captions: PlannedCaptionContract[];
 }
 
 // ─── 4. RenderJobContract ─────────────────────────────────────────────────────
@@ -188,6 +249,7 @@ export interface RenderJobContract {
   status: JobStatus;
   /** Progress ratio in [0, 1]. */
   progress: number;
+  stageLabel?: string;
   attempts: number;
   error: string | null;
   output: RenderOutputMeta | null;
@@ -205,6 +267,8 @@ export interface BatchManifestContract {
   source: SourceAssetContract;
   config: BatchConfigContract;
   scripts: VideoScriptItem[];
+  /** Generated independently for each script before the manifest enters the queue. */
+  editPlans?: VideoEditPlanContract[];
 }
 
 declare const validatedBrand: unique symbol;
@@ -325,6 +389,8 @@ export function createEmptyVideoScriptItem(slotIndex: number): VideoScriptItem {
     hook: '',
     body: '',
     caption: '',
+    targetDurationSec: DEFAULT_BATCH_CONFIG.clipDurationSec,
+    contentText: '',
     startOffsetSec: null,
     overlay: { ...DEFAULT_OVERLAY_STYLE },
   };

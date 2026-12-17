@@ -630,15 +630,20 @@ export async function generateSyntheticSourceVideo(
   if (!isRecordingSupported()) {
     if (isJsdomOrTestEnvironment()) {
       opts.onProgress?.(1);
-      const stub = new Uint8Array([0x1a, 0x45, 0xdf, 0xa3, 0x9f, 0x42, 0x86, 0x81]);
-      return new File([stub], spec.fileName, { type: 'video/webm', lastModified: Date.now() });
+      const stub = new Uint8Array([0, 0, 0, 24, 0x66, 0x74, 0x79, 0x70]);
+      return new File([stub], spec.fileName, { type: 'video/mp4', lastModified: Date.now() });
     }
     throw new RenderAdapterError('Trình duyệt không hỗ trợ MediaRecorder.', { retryable: false });
   }
 
-  const mimeType = pickRecorderMimeType('webm');
+  const mimeType = MIME_CANDIDATES.mp4.find((candidate) =>
+    MediaRecorder.isTypeSupported(candidate),
+  );
   if (!mimeType) {
-    throw new RenderAdapterError('Trình duyệt không hỗ trợ ghi video WebM.', { retryable: false });
+    throw new RenderAdapterError(
+      'Trình duyệt không hỗ trợ tạo video MP4 mẫu. Hãy chọn một file MP4 từ thiết bị.',
+      { retryable: false },
+    );
   }
 
   const canvas = document.createElement('canvas');
@@ -731,8 +736,7 @@ export async function generateSyntheticSourceVideo(
       recorder.onstop = () => {
         cleanup();
         const type = mimeType.split(';')[0] ?? 'video/webm';
-        const ext = type.includes('mp4') ? 'mp4' : 'webm';
-        const name = spec.fileName.replace(/\.[^.]+$/u, `.${ext}`);
+        const name = spec.fileName.replace(/\.[^.]+$/u, '.mp4');
         resolve(new File(chunks, name, { type, lastModified: Date.now() }));
       };
       recorder.stop();

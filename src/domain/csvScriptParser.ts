@@ -21,6 +21,7 @@ export const CSV_SCRIPT_HEADERS = [
   'hook',
   'body',
   'caption',
+  'contentText',
   'startOffsetSec',
   'position',
   'backdropStyle',
@@ -40,6 +41,8 @@ const HEADER_ALIASES: Record<string, CsvColumnKey> = {
   loithoai: 'body',
   kichban: 'body',
   caption: 'caption',
+  contenttext: 'contentText',
+  noidung: 'contentText',
   cta: 'caption',
   startoffsetsec: 'startOffsetSec',
   startoffset: 'startOffsetSec',
@@ -252,6 +255,11 @@ export function parseScriptsCsv(
       hook: getCell(cells, 'hook'),
       body: getCell(cells, 'body'),
       caption: getCell(cells, 'caption'),
+      contentText:
+        getCell(cells, 'contentText') ||
+        [getCell(cells, 'hook'), getCell(cells, 'body'), getCell(cells, 'caption')]
+          .filter(Boolean)
+          .join(' '),
       startOffsetSec: parseOptionalNumber(rawStart),
       overlay: {
         position: rawPosition || DEFAULT_OVERLAY_STYLE.position,
@@ -284,6 +292,7 @@ export function serializeScriptsToCsv(scripts: readonly VideoScriptItem[]): stri
       slot.hook,
       slot.body,
       slot.caption,
+      slot.contentText,
       slot.startOffsetSec === null ? '' : String(slot.startOffsetSec),
       slot.overlay.position,
       slot.overlay.backdropStyle,

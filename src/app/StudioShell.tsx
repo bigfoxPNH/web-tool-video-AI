@@ -1,93 +1,44 @@
 import {
   DesktopOutlined,
   ExperimentOutlined,
-  FileTextOutlined,
   HistoryOutlined,
-  PlayCircleOutlined,
   ReloadOutlined,
-  VideoCameraOutlined,
+  SettingOutlined,
 } from '@ant-design/icons';
 import {
   App as AntApp,
   Badge,
   Button,
+  Drawer,
   Layout,
   Popconfirm,
   Space,
-  Steps,
   Tag,
+  Tabs,
   Tooltip,
   Typography,
 } from 'antd';
-import type { StepsProps } from 'antd';
-import type { ReactElement } from 'react';
+import { useState } from 'react';
 
 import { CONTRACT_VERSION } from '../domain/contracts';
 import BatchRunnerPage from '../features/video-batch/pages/BatchRunnerPage';
 import ExportHistoryPage from '../features/video-batch/pages/ExportHistoryPage';
 import ScriptEditorPage from '../features/video-batch/pages/ScriptEditorPage';
-import SourceSetupPage from '../features/video-batch/pages/SourceSetupPage';
+import UnifiedStudioPage from '../features/video-batch/pages/UnifiedStudioPage';
 import {
   batchStudioActions,
   useBatchStudioStore,
-  type StudioStep,
 } from '../features/video-batch/state/useBatchStudioStore';
 import { formatDateTime } from '../shared/utils/formatters';
 
 const { Header, Content, Footer } = Layout;
 
-const STEP_ORDER: readonly StudioStep[] = ['source', 'scripts', 'run', 'history'];
-
-const PAGE_BY_STEP: Record<StudioStep, () => ReactElement> = {
-  source: SourceSetupPage,
-  scripts: ScriptEditorPage,
-  run: BatchRunnerPage,
-  history: ExportHistoryPage,
-};
-
 export default function StudioShell() {
   const { message } = AntApp.useApp();
-  const step = useBatchStudioStore((s) => s.step);
-  const validation = useBatchStudioStore((s) => s.validation);
   const queueStatus = useBatchStudioStore((s) => s.queue.status);
   const adapterAvailable = useBatchStudioStore((s) => s.adapterAvailable);
   const draftSavedAt = useBatchStudioStore((s) => s.draftSavedAt);
-
-  const sourceReady = validation.sourceReady && validation.configValid;
-
-  const stepItems: StepsProps['items'] = [
-    {
-      title: '1. Video nguồn & Cấu hình',
-      content: 'Nạp suộc gốc, số lượng, thời lượng',
-      icon: <VideoCameraOutlined />,
-      status: sourceReady ? 'finish' : step === 'source' ? 'process' : 'wait',
-    },
-    {
-      title: '2. Biên tập kịch bản',
-      content: 'Hook · lời thoại · caption từng slot',
-      icon: <FileTextOutlined />,
-      status: validation.scriptsValid ? 'finish' : step === 'scripts' ? 'process' : 'wait',
-    },
-    {
-      title: '3. Chạy Batch tự động',
-      content: 'Hàng đợi sản xuất & tiến độ',
-      icon: <PlayCircleOutlined />,
-      status:
-        queueStatus === 'completed'
-          ? 'finish'
-          : queueStatus === 'running' || step === 'run'
-            ? 'process'
-            : 'wait',
-    },
-    {
-      title: '4. Xuất & Lịch sử',
-      content: 'Tải video · batch-manifest.json',
-      icon: <HistoryOutlined />,
-      status: step === 'history' ? 'process' : 'wait',
-    },
-  ];
-
-  const ActivePage = PAGE_BY_STEP[step];
+  const [drawer, setDrawer] = useState<'history' | 'settings' | null>(null);
 
   return (
     <Layout style={{ minHeight: '100vh' }}>
@@ -122,6 +73,23 @@ export default function StudioShell() {
               }
             />
           </Tooltip>
+          <Button
+            ghost
+            icon={<HistoryOutlined />}
+            onClick={() => {
+              setDrawer('history');
+              void batchStudioActions.refreshHistory();
+            }}
+          >
+            Lịch sử xuất
+          </Button>
+          <Button
+            ghost
+            icon={<SettingOutlined />}
+            onClick={() => setDrawer('settings')}
+          >
+            Cài đặt AI/TTS
+          </Button>
 
           <Popconfirm
             title="Tạo phiên làm việc mới?"
@@ -148,16 +116,7 @@ export default function StudioShell() {
           margin: '0 auto',
         }}
       >
-        <Steps
-          current={STEP_ORDER.indexOf(step)}
-          items={stepItems}
-          onChange={(index) => {
-            const nextStep = STEP_ORDER[index];
-            if (nextStep) batchStudioActions.goTo(nextStep);
-          }}
-          style={{ marginBottom: 24 }}
-        />
-        <ActivePage />
+        <UnifiedStudioPage />
       </Content>
 
       <Footer style={{ textAlign: 'center' }}>
@@ -168,6 +127,24 @@ export default function StudioShell() {
             : 'Tự động lưu nháp vào localStorage'}
         </Typography.Text>
       </Footer>
+      <Drawer
+        title={drawer === 'history' ? 'Lịch sử xuất' : 'Cài đặt AI / TTS nâng cao'}
+        open={drawer !== null}
+        width={drawer === 'settings' ? 'min(1200px, 96vw)' : 'min(1000px, 96vw)'}
+        onClose={() => setDrawer(null)}
+        destroyOnHidden
+      >
+        {drawer === 'history' ? (
+          <ExportHistoryPage />
+        ) : drawer === 'settings' ? (
+          <Tabs
+            items={[
+              { key: 'ai', label: 'AI / BYOK & kịch bản', children: <ScriptEditorPage /> },
+              { key: 'tts', label: 'TTS & tiến độ nâng cao', children: <BatchRunnerPage /> },
+            ]}
+          />
+        ) : null}
+      </Drawer>
     </Layout>
   );
 }

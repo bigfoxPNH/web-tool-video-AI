@@ -21,7 +21,7 @@ import {
 
 /** Spec for the procedurally synthesised demo clip (zero binary media in Git). */
 export const FIXTURE_SYNTHETIC_SOURCE = Object.freeze({
-  fileName: 'fixture-synthetic-source.webm',
+  fileName: 'fixture-synthetic-source.mp4',
   durationSec: 18,
   width: 1280,
   height: 720,
@@ -32,7 +32,7 @@ export const FIXTURE_SYNTHETIC_SOURCE = Object.freeze({
 export const FIXTURE_SOURCE_ASSET: Readonly<SourceAssetContract> = Object.freeze({
   id: 'src_fixture_0001',
   fileName: FIXTURE_SYNTHETIC_SOURCE.fileName,
-  mimeType: 'video/webm',
+  mimeType: 'video/mp4',
   sizeBytes: 3_145_728,
   durationSec: FIXTURE_SYNTHETIC_SOURCE.durationSec,
   width: FIXTURE_SYNTHETIC_SOURCE.width,
@@ -61,6 +61,9 @@ export const FIXTURE_VIDEO_SCRIPTS: readonly VideoScriptItem[] = Object.freeze([
     hook: 'Bạn đang lãng phí 30 phút mỗi sáng?',
     body: 'Chuẩn bị quần áo từ tối hôm trước. Đặt sẵn bữa sáng. Ngày mới nhẹ nhàng hơn.',
     caption: 'Lưu lại để thử ngay ngày mai',
+    targetDurationSec: 6,
+    contentText:
+      'Bạn đang lãng phí 30 phút mỗi sáng? Chuẩn bị quần áo từ tối hôm trước. Đặt sẵn bữa sáng. Ngày mới nhẹ nhàng hơn. Lưu lại để thử ngay ngày mai.',
     startOffsetSec: null,
     overlay: { ...DEFAULT_OVERLAY_STYLE },
   },
@@ -70,6 +73,9 @@ export const FIXTURE_VIDEO_SCRIPTS: readonly VideoScriptItem[] = Object.freeze([
     hook: 'Đừng mắc 3 lỗi này khi quay video!',
     body: 'Thiếu ánh sáng. Âm thanh rè. Không có hook trong 3 giây đầu.',
     caption: 'Follow để xem phần 2',
+    targetDurationSec: 6,
+    contentText:
+      'Đừng mắc 3 lỗi này khi quay video! Thiếu ánh sáng. Âm thanh rè. Không có hook trong 3 giây đầu. Follow để xem phần 2.',
     startOffsetSec: 6,
     overlay: {
       ...DEFAULT_OVERLAY_STYLE,
@@ -84,6 +90,9 @@ export const FIXTURE_VIDEO_SCRIPTS: readonly VideoScriptItem[] = Object.freeze([
     hook: 'Bí quyết giữ chân người xem',
     body: 'Kể một câu chuyện ngắn. Đặt câu hỏi. Kết thúc bằng lời kêu gọi rõ ràng.',
     caption: 'Bình luận "OK" để nhận checklist',
+    targetDurationSec: 6,
+    contentText:
+      'Bí quyết giữ chân người xem. Kể một câu chuyện ngắn. Đặt câu hỏi. Kết thúc bằng lời kêu gọi rõ ràng. Bình luận "OK" để nhận checklist.',
     startOffsetSec: null,
     overlay: {
       ...DEFAULT_OVERLAY_STYLE,

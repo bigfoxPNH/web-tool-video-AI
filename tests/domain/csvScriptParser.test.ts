@@ -85,7 +85,7 @@ describe('csvScriptParser (TASK-004)', () => {
     const invalidCsv = [
       'title,hook,body,caption,startOffsetSec,backdropStyle,textColor',
       'Slot rỗng nội dung,,,,,solid-pill,#ffffff',
-      'Slot sai kiểu nền,Hook hợp lệ,Lời thoại ngắn,CTA,16,neon-glow,not-hex',
+      'Slot sai kiểu nền,Hook hợp lệ,Lời thoại ngắn,CTA,18.5,neon-glow,not-hex',
     ].join('\n');
 
     const res = parseScriptsCsv(

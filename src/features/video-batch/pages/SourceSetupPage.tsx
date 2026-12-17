@@ -58,7 +58,7 @@ export default function SourceSetupPage() {
   const busy = queueRunning || source.status === 'inspecting' || source.status === 'generating';
 
   const uploadProps: UploadProps = {
-    accept: 'video/mp4,video/webm,video/quicktime,video/x-matroska,.mp4,.webm,.mov,.mkv',
+    accept: '.mp4,video/mp4',
     multiple: false,
     showUploadList: false,
     disabled: busy,
@@ -80,7 +80,7 @@ export default function SourceSetupPage() {
         <Col xs={24} lg={12}>
           <Space orientation="vertical" size="middle" style={{ width: '100%' }}>
             <Card
-              title="1. Nạp video suộc gốc (cục bộ 100%)"
+              title="1. Nạp video suộc gốc MP4 (cục bộ 100%)"
               extra={
                 <Button
                   icon={<ExperimentOutlined />}
@@ -93,7 +93,7 @@ export default function SourceSetupPage() {
                     });
                   }}
                 >
-                  Dùng dữ liệu mẫu
+                  Dùng video MP4 mẫu
                 </Button>
               }
             >
@@ -101,10 +101,9 @@ export default function SourceSetupPage() {
                 <p className="ant-upload-drag-icon">
                   <InboxOutlined />
                 </p>
-                <p className="ant-upload-text">Kéo thả hoặc bấm để chọn 01 file video suộc gốc</p>
+                <p className="ant-upload-text">Kéo thả video gốc định dạng .MP4 vào đây</p>
                 <p className="ant-upload-hint">
-                  Hỗ trợ MP4, WebM, MOV, MKV. File được đọc trực tiếp trên máy của bạn, không tải
-                  lên máy chủ.
+                  Chỉ chấp nhận MP4 (video/mp4). File được đọc trực tiếp trên máy của bạn, không tải lên máy chủ.
                 </p>
               </Upload.Dragger>
             </Card>

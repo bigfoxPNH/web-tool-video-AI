@@ -5,9 +5,9 @@
  * `videoHeight` from a user-selected `File`, returning raw `SourceAssetContract`
  * data that must still pass `validateSourceAssetContract`.
  */
-import type { SourceAssetContract, SourceMimeType } from '../domain/contracts';
+import type { SourceAssetContract } from '../domain/contracts';
 
-const EXTENSION_MIME: Record<string, SourceMimeType> = {
+const EXTENSION_MIME: Record<string, string> = {
   mp4: 'video/mp4',
   m4v: 'video/mp4',
   webm: 'video/webm',

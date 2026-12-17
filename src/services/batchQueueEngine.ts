@@ -45,7 +45,8 @@ export function planSegments(
 ): TimeSegment[] {
   const { durationSec } = manifest.source;
   const { clipDurationSec: clip, videoCount, segmentStrategy, seed } = manifest.config;
-  const maxStart = Math.max(0, durationSec - clip);
+  const effectiveClip = Math.min(clip, durationSec);
+  const maxStart = Math.max(0, durationSec - effectiveClip);
   const random = createSeededRandom(seed);
 
   return Array.from({ length: videoCount }, (_, index) => {
@@ -57,7 +58,7 @@ export function planSegments(
     if (manualStart !== null) {
       start = Math.min(Math.max(0, manualStart), maxStart);
     } else if (segmentStrategy === 'sequential') {
-      start = Math.min((index * clip) % durationSec, maxStart);
+      start = Math.min((index * effectiveClip) % durationSec, maxStart);
     } else if (segmentStrategy === 'evenly-spaced') {
       start = videoCount === 1 ? 0 : (maxStart * index) / (videoCount - 1);
     } else {
@@ -65,7 +66,7 @@ export function planSegments(
     }
 
     start = round3(start);
-    return { startSec: start, endSec: round3(start + clip) };
+    return { startSec: start, endSec: round3(start + effectiveClip) };
   });
 }
 
@@ -168,7 +169,12 @@ export class BatchQueueEngine {
       batchId: manifest.id,
       slotIndex: slot.slotIndex,
       title: slot.title,
-      segment: segments[index] as TimeSegment,
+      segment: manifest.editPlans?.[index]?.shots[0]
+        ? {
+            startSec: manifest.editPlans[index]!.shots[0]!.sourceStartSec,
+            endSec: manifest.editPlans[index]!.shots[0]!.sourceEndSec,
+          }
+        : (segments[index] as TimeSegment),
       status: 'queued',
       progress: 0,
       attempts: 0,
@@ -338,13 +344,17 @@ export class BatchQueueEngine {
           manifest,
           slot,
           segment: initialJob.segment,
+          editPlan: manifest.editPlans?.[slot.slotIndex],
           source,
           signal,
-          onProgress: (ratio) => {
+          onProgress: (ratio, stageLabel) => {
             const clamped = Math.min(1, Math.max(0, ratio));
             if (clamped - lastReportedProgress >= 0.01 || clamped === 1) {
               lastReportedProgress = clamped;
-              this.patchJob(jobId, { progress: clamped });
+              this.patchJob(jobId, {
+                progress: clamped,
+                ...(stageLabel ? { stageLabel } : {}),
+              });
             }
           },
         });

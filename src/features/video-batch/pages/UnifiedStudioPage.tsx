@@ -1,0 +1,430 @@
+import {
+  DownloadOutlined,
+  EyeOutlined,
+  InboxOutlined,
+  PlayCircleOutlined,
+  RobotOutlined,
+  StopOutlined,
+  UploadOutlined,
+} from '@ant-design/icons';
+import {
+  Alert,
+  App as AntApp,
+  Button,
+  Card,
+  Col,
+  Input,
+  InputNumber,
+  Modal,
+  Progress,
+  Row,
+  Select,
+  Space,
+  Switch,
+  Tag,
+  Typography,
+  Upload,
+} from 'antd';
+import type { UploadProps } from 'antd';
+import { useEffect, useState } from 'react';
+
+import {
+  ASPECT_RATIOS,
+  DEFAULT_VOICE_CONFIG,
+  type RenderJobContract,
+} from '../../../domain/contracts';
+import {
+  formatBytes,
+  formatDuration,
+  formatResolution,
+} from '../../../shared/utils/formatters';
+import { SafeZone916Overlay } from '../components/SourcePreviewCard';
+import { batchStudioActions, useBatchStudioStore } from '../state/useBatchStudioStore';
+
+const STYLE_LABELS: Record<string, string> = {
+  'dynamic-fast': 'Dynamic Fast',
+  'cinematic-smooth': 'Cinematic Smooth',
+  'viral-punch': 'Viral Punch',
+  'clean-minimal': 'Clean Minimal',
+  'warm-story': 'Warm Story',
+};
+
+export default function UnifiedStudioPage() {
+  const { message } = AntApp.useApp();
+  const source = useBatchStudioStore((state) => state.source);
+  const config = useBatchStudioStore((state) => state.config);
+  const scripts = useBatchStudioStore((state) => state.scripts);
+  const validation = useBatchStudioStore((state) => state.validation);
+  const queue = useBatchStudioStore((state) => state.queue);
+  const ai = useBatchStudioStore((state) => state.ai);
+  const plans = batchStudioActions.previewEditPlans();
+  const running = queue.status === 'running';
+  const voiceConfig = config.voiceConfig ?? DEFAULT_VOICE_CONFIG;
+  const [preview, setPreview] = useState<{ title: string; url: string } | null>(null);
+
+  useEffect(() => {
+    return () => {
+      if (preview) URL.revokeObjectURL(preview.url);
+    };
+  }, [preview]);
+
+  const uploadProps: UploadProps = {
+    accept: '.mp4,video/mp4',
+    multiple: false,
+    showUploadList: false,
+    disabled: running || source.status === 'inspecting',
+    beforeUpload: (file) => {
+      void batchStudioActions.loadSourceFile(file).then((result) => {
+        if (result.ok) void message.success(result.message);
+        else void message.error(result.message);
+      });
+      return false;
+    },
+  };
+
+  const csvProps: UploadProps = {
+    accept: '.csv,text/csv',
+    multiple: false,
+    showUploadList: false,
+    disabled: running,
+    beforeUpload: (file) => {
+      void file.text().then((text) => {
+        const result = batchStudioActions.importScriptsCsv(text);
+        if (result.ok) void message.success(result.message);
+        else void message.error(result.issues?.map((issue) => issue.message).join(' · ') || result.message);
+      }).catch((error: unknown) => {
+        void message.error(error instanceof Error ? error.message : 'Không đọc được file CSV.');
+      });
+      return false;
+    },
+  };
+
+  const openPreview = async (job: RenderJobContract) => {
+    const blob = await batchStudioActions.getOutputBlob(job.id);
+    if (!blob) {
+      void message.error('Không tìm thấy video trong bộ nhớ trình duyệt.');
+      return;
+    }
+    setPreview({ title: job.title, url: URL.createObjectURL(blob) });
+  };
+
+  const startBatch = () => {
+    void batchStudioActions.startBatch().then((result) => {
+      if (result.ok) void message.success(result.message);
+      else void message.error(result.issues?.map((issue) => issue.message).join(' · ') || result.message);
+    });
+  };
+
+  return (
+    <Space orientation="vertical" size="large" style={{ width: '100%' }}>
+      <Card
+        title="1. Video MP4 gốc & cấu hình xuất"
+        extra={
+          <Button
+            icon={<InboxOutlined />}
+            loading={source.status === 'generating'}
+            disabled={running}
+            onClick={() => {
+              void batchStudioActions.loadFixtureDemo().then((result) => {
+                if (result.ok) void message.success(result.message);
+                else void message.error(result.message);
+              });
+            }}
+          >
+            Dùng video MP4 mẫu
+          </Button>
+        }
+      >
+        <Row gutter={[20, 20]}>
+          <Col xs={24} lg={12}>
+            <Upload.Dragger {...uploadProps}>
+              <p className="ant-upload-drag-icon"><UploadOutlined /></p>
+              <p className="ant-upload-text">Kéo thả video gốc định dạng .MP4 vào đây</p>
+              <p className="ant-upload-hint">Chỉ nhận file .mp4 (video/mp4). Video được xử lý cục bộ trên thiết bị.</p>
+            </Upload.Dragger>
+            {source.error && <Alert type="error" showIcon title={source.error} style={{ marginTop: 12 }} />}
+          </Col>
+          <Col xs={24} lg={12}>
+            {source.previewUrl && source.asset ? (
+              <Space orientation="vertical" style={{ width: '100%' }}>
+                <div style={{ position: 'relative', background: '#111', borderRadius: 8, overflow: 'hidden' }}>
+                  <video src={source.previewUrl} controls playsInline style={{ display: 'block', maxHeight: 320, width: '100%' }} />
+                  {config.showSafeZoneOverlay && <SafeZone916Overlay />}
+                </div>
+                <Typography.Text type="secondary">
+                  {source.asset.fileName} · {formatDuration(source.asset.durationSec)} · {formatResolution(source.asset.width, source.asset.height)} · {formatBytes(source.asset.sizeBytes)}
+                </Typography.Text>
+              </Space>
+            ) : (
+              <Alert
+                type={source.status === 'inspecting' ? 'info' : 'warning'}
+                showIcon
+                title={source.status === 'inspecting' ? 'Đang kiểm tra video MP4…' : 'Chưa nạp video MP4'}
+                description={validation.sourceIssues.map((issue) => issue.message).join(' · ')}
+              />
+            )}
+          </Col>
+        </Row>
+        <Row gutter={[16, 8]} align="middle" style={{ marginTop: 20 }}>
+          <Col xs={24} md={8}>
+            <Typography.Text strong>Số lượng video cần xuất</Typography.Text>
+            <Space wrap style={{ display: 'flex', marginTop: 8 }}>
+              {[3, 5, 10].map((count) => (
+                <Button
+                  key={count}
+                  type={config.videoCount === count ? 'primary' : 'default'}
+                  disabled={running}
+                  onClick={() => batchStudioActions.updateConfig({ videoCount: count })}
+                >
+                  {count}
+                </Button>
+              ))}
+              <InputNumber
+                min={1}
+                max={30}
+                precision={0}
+                value={config.videoCount}
+                disabled={running}
+                onChange={(videoCount) => {
+                  if (typeof videoCount === 'number') batchStudioActions.updateConfig({ videoCount });
+                }}
+              />
+            </Space>
+          </Col>
+          <Col xs={24} md={8}>
+            <Typography.Text strong>Tỷ lệ khung hình</Typography.Text>
+            <Select
+              value={config.aspectRatio}
+              disabled={running}
+              style={{ display: 'block', width: '100%', marginTop: 8 }}
+              options={ASPECT_RATIOS.map((ratio) => ({ value: ratio, label: ratio }))}
+              onChange={(aspectRatio) => batchStudioActions.updateConfig({ aspectRatio })}
+            />
+          </Col>
+          <Col xs={24} md={8}>
+            <Space style={{ marginTop: 24 }}>
+              <Switch
+                checked={config.showSafeZoneOverlay}
+                disabled={running}
+                onChange={(showSafeZoneOverlay) => batchStudioActions.updateConfig({ showSafeZoneOverlay })}
+              />
+              <Typography.Text>Lưới Safe-Zone 9:16</Typography.Text>
+            </Space>
+          </Col>
+        </Row>
+      </Card>
+
+      <Card
+        title={`2. Kịch bản riêng cho từng video (${scripts.length})`}
+        extra={
+          <Space wrap>
+            <Upload {...csvProps}><Button disabled={running}>Import CSV nội dung</Button></Upload>
+            <Button
+              icon={<RobotOutlined />}
+              loading={ai.generating}
+              disabled={running || ai.generating}
+              onClick={() => {
+                void batchStudioActions.generateScriptsWithAi({
+                  brief: {
+                    productName: source.asset?.fileName.replace(/\.mp4$/iu, '') || 'Chủ đề video',
+                    usp: 'Tạo nội dung video ngắn hấp dẫn từ video gốc',
+                    targetAudience: 'Người xem video ngắn',
+                    tone: 'experience-review',
+                    count: scripts.length,
+                  },
+                  mode: 'overwrite',
+                }).then((result) => {
+                  if (result.ok) void message.success(result.message);
+                  else void message.error(result.message);
+                });
+              }}
+            >
+              Gợi ý nội dung bằng AI (BYOK)
+            </Button>
+            <Button disabled={running} onClick={() => {
+              const result = batchStudioActions.loadFixtureScripts();
+              if (result.ok) void message.success(result.message);
+            }}>
+              Nạp nội dung mẫu
+            </Button>
+          </Space>
+        }
+      >
+        <Space orientation="vertical" size="middle" style={{ width: '100%' }}>
+          {scripts.map((script) => {
+            const duration = script.targetDurationSec;
+            const plan = plans[script.slotIndex];
+            const issues = validation.issuesBySlot[script.slotIndex] ?? [];
+            const hasContent = script.contentText.trim().length > 0;
+            return (
+              <Card
+                key={script.slotIndex}
+                size="small"
+                title={<Space wrap><Typography.Text strong>Video #{script.slotIndex + 1}</Typography.Text><Typography.Text>{script.title}</Typography.Text></Space>}
+                extra={
+                  plan ? (
+                    <Tag color="purple">
+                      {STYLE_LABELS[plan.stylePreset]} · {plan.shots[0]?.transitionIn} · {plan.shots.length} cảnh cắt
+                    </Tag>
+                  ) : <Tag>Phong cách edit độc bản</Tag>
+                }
+              >
+                <Row gutter={16}>
+                  <Col xs={24} md={8}>
+                    <Typography.Text strong>Thời lượng riêng</Typography.Text>
+                    <Space.Compact style={{ display: 'flex', marginTop: 8 }}>
+                      <InputNumber
+                        min={0}
+                        max={2}
+                        value={Math.floor(duration / 60)}
+                        disabled={running}
+                        addonBefore="Phút"
+                        onChange={(minute) => {
+                          const seconds = duration % 60;
+                          batchStudioActions.updateScript(script.slotIndex, {
+                            targetDurationSec: Math.max(0, (Number(minute) || 0) * 60 + seconds),
+                          });
+                        }}
+                      />
+                      <InputNumber
+                        min={0}
+                        max={59}
+                        value={duration % 60}
+                        disabled={running}
+                        addonBefore="Giây"
+                        onChange={(second) => {
+                          const minutes = Math.floor(duration / 60);
+                          batchStudioActions.updateScript(script.slotIndex, {
+                            targetDurationSec: Math.max(0, minutes * 60 + (Number(second) || 0)),
+                          });
+                        }}
+                      />
+                    </Space.Compact>
+                  </Col>
+                  <Col xs={24} md={16}>
+                    <Typography.Text strong>Nội dung video</Typography.Text>
+                    <Input.TextArea
+                      value={script.contentText}
+                      rows={4}
+                      maxLength={2000}
+                      showCount
+                      disabled={running}
+                      status={!hasContent || duration < 3 ? 'error' : undefined}
+                      placeholder="Nhập nội dung: câu đầu làm Hook, các câu giữa là thân bài, câu cuối là CTA."
+                      style={{ marginTop: 8 }}
+                      onChange={(event) => batchStudioActions.updateScript(script.slotIndex, {
+                        contentText: event.target.value,
+                      })}
+                    />
+                  </Col>
+                </Row>
+                {(!hasContent || duration < 3 || issues.some((issue) => issue.severity === 'error')) && (
+                  <Typography.Text type="danger" style={{ display: 'block', marginTop: 8 }}>
+                    {!hasContent ? 'Nội dung không được để trống. ' : ''}
+                    {duration < 3 ? 'Thời lượng tối thiểu là 3 giây.' : ''}
+                    {issues.filter((issue) => issue.severity === 'error').map((issue) => issue.message).join(' ')}
+                  </Typography.Text>
+                )}
+              </Card>
+            );
+          })}
+        </Space>
+      </Card>
+
+      <Card title="3. Dựng video & tiến độ realtime">
+        <Space wrap style={{ marginBottom: 16 }}>
+          <Button
+            type="primary"
+            size="large"
+            icon={<PlayCircleOutlined />}
+            disabled={!validation.canQueue || running}
+            onClick={startBatch}
+          >
+            Bắt đầu dựng & xuất {scripts.length} video chuyên nghiệp
+          </Button>
+          <Space>
+            <Switch
+              checked={voiceConfig.enabled}
+              disabled={running}
+              onChange={(enabled) => batchStudioActions.updateVoiceConfig({ enabled })}
+            />
+            <Typography.Text>Giọng đọc AI TTS</Typography.Text>
+          </Space>
+          <Button
+            danger
+            icon={<StopOutlined />}
+            disabled={!running}
+            onClick={() => batchStudioActions.cancelBatch()}
+          >
+            Dừng toàn bộ
+          </Button>
+        </Space>
+        {!validation.canQueue && (
+          <Alert type="warning" showIcon title="Hoàn thiện video MP4 và nội dung hợp lệ trước khi dựng." style={{ marginBottom: 16 }} />
+        )}
+        {queue.jobs.length === 0 ? (
+          <Typography.Text type="secondary">Tiến độ video sẽ hiển thị tại đây sau khi bắt đầu.</Typography.Text>
+        ) : (
+          <Space orientation="vertical" size="middle" style={{ width: '100%' }}>
+            {queue.jobs.map((job) => {
+              const plan = plans[job.slotIndex];
+              return (
+                <Card key={job.id} size="small">
+                  <Space orientation="vertical" style={{ width: '100%' }}>
+                    <Space wrap style={{ justifyContent: 'space-between', width: '100%' }}>
+                      <Typography.Text strong>{job.title}</Typography.Text>
+                      <Typography.Text type="secondary">
+                        {plan ? `${plan.shots.length} cảnh · ${STYLE_LABELS[plan.stylePreset]}` : 'Đang chờ lập cảnh'}
+                      </Typography.Text>
+                    </Space>
+                    <Progress percent={Math.round(job.progress * 100)} status={
+                      job.status === 'failed' ? 'exception' : job.status === 'completed' ? 'success' : running ? 'active' : 'normal'
+                    } />
+                    <Space wrap style={{ justifyContent: 'space-between', width: '100%' }}>
+                      <Typography.Text type={job.status === 'failed' ? 'danger' : 'secondary'}>
+                        {job.stageLabel ?? (job.status === 'completed' ? 'Hoàn tất' : job.status === 'failed' ? job.error : 'Đang chờ')}
+                      </Typography.Text>
+                      <Space>
+                        {job.status === 'completed' && job.output && (
+                          <>
+                            <Button size="small" icon={<EyeOutlined />} onClick={() => void openPreview(job)}>Xem trước</Button>
+                            <Button
+                              size="small"
+                              icon={<DownloadOutlined />}
+                              onClick={() => void batchStudioActions.downloadOutput(job.id, job.output!.fileName).then((result) => {
+                                if (result.ok) void message.success(result.message);
+                                else void message.error(result.message);
+                              })}
+                            >
+                              Tải video
+                            </Button>
+                          </>
+                        )}
+                        {job.status === 'failed' && (
+                          <Button size="small" onClick={() => void batchStudioActions.retryJob(job.id)}>Chạy lại</Button>
+                        )}
+                      </Space>
+                    </Space>
+                  </Space>
+                </Card>
+              );
+            })}
+          </Space>
+        )}
+      </Card>
+
+      <Modal
+        title={preview?.title ?? 'Xem trước video'}
+        open={preview !== null}
+        footer={null}
+        destroyOnHidden
+        onCancel={() => {
+          setPreview(null);
+        }}
+      >
+        {preview && <video src={preview.url} controls autoPlay playsInline style={{ display: 'block', maxHeight: '70vh', width: '100%' }} />}
+      </Modal>
+    </Space>
+  );
+}
+

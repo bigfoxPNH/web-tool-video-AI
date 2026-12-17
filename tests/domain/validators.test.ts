@@ -69,15 +69,12 @@ describe('DATA-CONTRACT validators', () => {
       }
     });
 
-    it('errors when clipDurationSec exceeds source duration', () => {
+    it('allows the per-batch duration default to exceed source duration', () => {
       const res = validateBatchConfigContract(
         { ...FIXTURE_BATCH_CONFIG, clipDurationSec: 25 },
         FIXTURE_SOURCE_ASSET,
       );
-      expect(res.ok).toBe(false);
-      if (!res.ok) {
-        expect(res.issues.some((i) => i.code === 'overflow')).toBe(true);
-      }
+      expect(res.ok).toBe(true);
     });
 
     it('warns (non-blocking) when total batch length overlaps source duration', () => {
@@ -160,7 +157,7 @@ describe('DATA-CONTRACT validators', () => {
       const res = validateVideoScriptItem(
         {
           ...emptySlot,
-          startOffsetSec: 15,
+          startOffsetSec: 18,
           overlay: { ...emptySlot.overlay, textColor: 'red', backdropStyle: 'invalid-bg' },
         },
         { expectedIndex: 0, config: FIXTURE_BATCH_CONFIG, source: FIXTURE_SOURCE_ASSET },
@@ -308,6 +305,28 @@ describe('DATA-CONTRACT validators', () => {
       expect(draft?.scripts).toHaveLength(3);
 
       expect(parseSessionDraft({ contractVersion: '0.0.1' })).toBeNull();
+    });
+
+    it('migrates v1 scripts to per-video duration and merged content, requiring old sources to be reselected', () => {
+      const { targetDurationSec: _duration, contentText: _content, ...legacyScript } =
+        FIXTURE_VIDEO_SCRIPTS[0]!;
+      const { mimeType: _mime, fileName: _name, ...oldSource } = FIXTURE_SOURCE_ASSET;
+      const migrated = parseSessionDraft({
+        contractVersion: '1.0.0',
+        savedAt: '2026-01-01T00:00:00.000Z',
+        sourceAsset: {
+          ...oldSource,
+          fileName: 'legacy-source.webm',
+          mimeType: 'video/webm',
+        },
+        config: FIXTURE_BATCH_CONFIG,
+        scripts: [legacyScript],
+      });
+
+      expect(migrated?.sourceAsset).toBeNull();
+      expect(migrated?.scripts[0]?.targetDurationSec).toBe(FIXTURE_BATCH_CONFIG.clipDurationSec);
+      expect(migrated?.scripts[0]?.contentText).toContain(legacyScript.hook);
+      expect(migrated?.contractVersion).toBe(CONTRACT_VERSION);
     });
 
     it('filters issues cleanly by slot path prefix', () => {

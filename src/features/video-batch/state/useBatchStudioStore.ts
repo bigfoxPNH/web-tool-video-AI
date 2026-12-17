@@ -17,6 +17,10 @@ import {
   generateSyntheticSourceVideo,
 } from '../../../adapters/browserCanvasAdapter';
 import {
+  PRO_EDITOR_CANVAS_ADAPTER_ID,
+  ProEditorCanvasAdapter,
+} from '../../../adapters/proEditorCanvasAdapter';
+import {
   AI_TONES,
   AI_TONE_LABELS,
   ScriptGeneratorError,
@@ -48,6 +52,7 @@ import {
   type ValidatedBatchManifest,
   type ValidationIssue,
   type ValidationResult,
+  type VideoEditPlanContract,
   type VideoScriptItem,
   type VoiceConfigContract,
 } from '../../../domain/contracts';
@@ -67,6 +72,7 @@ import {
 } from '../../../domain/validators';
 import { BatchQueueEngine } from '../../../services/batchQueueEngine';
 import { captureThumbnail, inspectSourceFile } from '../../../services/mediaInspector';
+import { buildUniqueEditPlans } from '../../../services/smartEditPlanner';
 import {
   createStorageService,
   downloadBlob,
@@ -159,10 +165,11 @@ export type VideoScriptPatch = Partial<Omit<VideoScriptItem, 'slotIndex' | 'over
 
 const storage = createStorageService();
 const registry = createAdapterRegistry();
+registry.register(PRO_EDITOR_CANVAS_ADAPTER_ID, () => new ProEditorCanvasAdapter());
 registry.register(BROWSER_CANVAS_ADAPTER_ID, () => new BrowserCanvasAdapter());
 registry.register(AI_VOICE_CANVAS_ADAPTER_ID, () => new AiVoiceCanvasAdapter());
 
-let engine = new BatchQueueEngine(registry.get(BROWSER_CANVAS_ADAPTER_ID), { maxAttempts: 2 });
+let engine = new BatchQueueEngine(registry.get(PRO_EDITOR_CANVAS_ADAPTER_ID), { maxAttempts: 2 });
 let unsubscribeEngine = engine.subscribe((queue) => setState({ queue }));
 let sourceToken = 0;
 let persistTimer: ReturnType<typeof setTimeout> | null = null;
@@ -284,7 +291,7 @@ function createInitialState(restoreDraft: boolean): BatchStudioState {
     queue: engine.getSnapshot(),
     lastSummary: null,
     adapters: registry.list(),
-    adapterId: BROWSER_CANVAS_ADAPTER_ID,
+    adapterId: PRO_EDITOR_CANVAS_ADAPTER_ID,
     adapterAvailable: null,
     history: { entries: [], loading: false, error: null, estimate: null },
     ai: {
@@ -435,6 +442,20 @@ export const batchStudioActions = {
   // ── Source Asset ──────────────────────────────────────────────────────────
 
   async loadSourceFile(file: File): Promise<ActionResult> {
+    if (!file.name.toLowerCase().endsWith('.mp4') || file.type.toLowerCase() !== 'video/mp4') {
+      return {
+        ok: false,
+        message: 'Chỉ chấp nhận video suộc gốc định dạng .mp4 với MIME type video/mp4.',
+        issues: [
+          {
+            path: 'source',
+            code: 'format',
+            message: 'Vui lòng chọn file có đuôi .mp4 và MIME type video/mp4.',
+            severity: 'error',
+          },
+        ],
+      };
+    }
     const token = ++sourceToken;
     const previous = state.source;
     revokeSourcePreview(previous);
@@ -562,6 +583,15 @@ export const batchStudioActions = {
         : slot,
     );
     commitInputs({ scripts });
+  },
+
+  previewEditPlans(): VideoEditPlanContract[] {
+    if (!state.source.asset || state.scripts.length === 0) return [];
+    return buildUniqueEditPlans({
+      sourceDurationSec: state.source.asset.durationSec,
+      scripts: state.scripts,
+      seed: state.config.seed,
+    });
   },
 
   applyOverlayToAll(overlay: OverlayStyle): void {
@@ -786,13 +816,38 @@ export const batchStudioActions = {
   // ── DATA-CONTRACT Gate & Batch Queue ──────────────────────────────────────
 
   prepareManifest(): ValidationResult<ValidatedBatchManifest> {
+    if (!state.source.asset) {
+      return {
+        ok: false,
+        issues: [
+          {
+            path: 'source',
+            code: 'required',
+            message: 'Chưa có video MP4 hợp lệ để lập kế hoạch dựng.',
+            severity: 'error',
+          },
+        ],
+      };
+    }
+    const scripts = state.scripts.map((script) => ({
+      ...script,
+      contentText:
+        script.contentText.trim() ||
+        [script.hook, script.body, script.caption].filter(Boolean).join(' ').trim(),
+    }));
+    const editPlans = buildUniqueEditPlans({
+      sourceDurationSec: state.source.asset.durationSec,
+      scripts,
+      seed: state.config.seed,
+    });
     const raw: BatchManifestContract = {
       contractVersion: CONTRACT_VERSION,
       id: `batch_${Date.now().toString(36)}_${crypto.randomUUID().slice(0, 8)}`,
       createdAt: new Date().toISOString(),
-      source: state.source.asset as SourceAssetContract,
+      source: state.source.asset,
       config: state.config,
-      scripts: state.scripts,
+      scripts,
+      editPlans,
     };
     const result = validateBatchManifest(raw);
     setState({ manifest: result.ok ? result.value : null });
@@ -862,7 +917,7 @@ export const batchStudioActions = {
       voiceConfig: {
         ...DEFAULT_VOICE_CONFIG,
         ...state.config.voiceConfig,
-        enabled: adapter.capabilities.supportsTts,
+        enabled: state.config.voiceConfig?.enabled ?? false,
       },
     };
     setState({

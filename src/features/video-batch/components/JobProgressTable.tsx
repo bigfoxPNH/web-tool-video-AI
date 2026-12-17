@@ -70,19 +70,26 @@ export default function JobProgressTable({
       dataIndex: 'progress',
       width: 170,
       render: (ratio: number, job) => (
-        <Progress
-          percent={Math.round(ratio * 100)}
-          size="small"
-          status={
-            job.status === 'failed'
-              ? 'exception'
-              : job.status === 'completed'
-                ? 'success'
-                : job.status === 'rendering'
-                  ? 'active'
-                  : 'normal'
-          }
-        />
+        <Space orientation="vertical" size={2} style={{ width: '100%' }}>
+          <Progress
+            percent={Math.round(ratio * 100)}
+            size="small"
+            status={
+              job.status === 'failed'
+                ? 'exception'
+                : job.status === 'completed'
+                  ? 'success'
+                  : job.status === 'rendering'
+                    ? 'active'
+                    : 'normal'
+            }
+          />
+          {job.stageLabel && (
+            <Typography.Text type="secondary" style={{ fontSize: 11 }}>
+              {job.stageLabel}
+            </Typography.Text>
+          )}
+        </Space>
       ),
     },
     {

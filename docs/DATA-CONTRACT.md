@@ -1,4 +1,4 @@
-# DATA-CONTRACT — Đặc tả Hợp đồng Dữ liệu (v1.0.0)
+# DATA-CONTRACT — Đặc tả Hợp đồng Dữ liệu (v2.0.0)
 
 Tài liệu này mô tả chính xác 4 hợp đồng dữ liệu cốt lõi và cơ chế cổng kiểm định trong `src/domain/contracts.ts` và `src/domain/validators.ts`.
 
@@ -11,7 +11,8 @@ Tài liệu này mô tả chính xác 4 hợp đồng dữ liệu cốt lõi và
 | Tham số                         | Giá trị                            | Ý nghĩa                                  |
 | ------------------------------- | ---------------------------------- | ---------------------------------------- |
 | `videoCount`                    | `1` – `50` (số nguyên)             | Số video đầu ra trong 01 batch           |
-| `clipDurationSec`               | `3` – `180` giây                   | Thời lượng mỗi video thành phẩm          |
+| `clipDurationSec`               | `3` – `180` giây                   | Giá trị mặc định/migration cho thời lượng riêng |
+| `targetDurationSec`             | `3` – `180` giây                   | Thời lượng riêng của từng video          |
 | `source.durationSec`            | `3` – `7200` giây (tối đa 2 giờ)   | Thời lượng video suộc gốc                |
 | `source.sizeBytes`              | `1 B` – `4 GiB`                    | Dung lượng file video suộc gốc           |
 | `source.width` / `height`       | `144 px` – `16384 px`              | Độ phân giải video nguồn                 |
@@ -40,8 +41,8 @@ Tài liệu này mô tả chính xác 4 hợp đồng dữ liệu cốt lõi và
 | Trường         | Kiểu             | Ràng buộc bắt buộc                                                          |
 | -------------- | ---------------- | --------------------------------------------------------------------------- |
 | `id`           | `string`         | Không rỗng, ≤ 200 ký tự                                                     |
-| `fileName`     | `string`         | Không rỗng, ≤ 260 ký tự                                                     |
-| `mimeType`     | `SourceMimeType` | Một trong: `video/mp4`, `video/webm`, `video/quicktime`, `video/x-matroska` |
+| `fileName`     | `string`         | Không rỗng, ≤ 260 ký tự và kết thúc bằng `.mp4` (không phân biệt hoa thường) |
+| `mimeType`     | `SourceMimeType` | Chính xác `video/mp4`                                                        |
 | `sizeBytes`    | `number`         | Số nguyên trong `[1, 4 GiB]`                                                |
 | `durationSec`  | `number`         | Số hữu hạn trong `[3, 7200]`                                                |
 | `width`        | `number`         | Số nguyên trong `[144, 16384]`                                              |
@@ -57,7 +58,7 @@ Hàm kiểm định: `validateSourceAssetContract(input, path?)`.
 | Trường                | Kiểu                  | Ràng buộc bắt buộc                                                                                         |
 | --------------------- | --------------------- | ---------------------------------------------------------------------------------------------------------- |
 | `videoCount`          | `number`              | Số nguyên trong `[1, 50]`                                                                                  |
-| `clipDurationSec`     | `number`              | Số hữu hạn trong `[3, 180]`; **bắt buộc `<= source.durationSec`** khi có nguồn                             |
+| `clipDurationSec`     | `number`              | Số hữu hạn trong `[3, 180]`; mặc định cho slot cũ, không giới hạn bởi thời lượng nguồn |
 | `outputFormat`        | `OutputFormat`        | `'webm' \| 'mp4'`                                                                                          |
 | `aspectRatio`         | `AspectRatio`         | `'9:16' \| '16:9' \| '1:1'`                                                                                |
 | `fps`                 | `FrameRate`           | `24 \| 30`                                                                                                 |
@@ -106,8 +107,10 @@ Hàm kiểm định: `validateBatchConfigContract(input, source?, path?)`.
 | `hook`           | `string`         | ≤ 90 ký tự                                                                                                                                                                                    |
 | `body`           | `string`         | ≤ 2000 ký tự                                                                                                                                                                                  |
 | `caption`        | `string`         | ≤ 220 ký tự                                                                                                                                                                                   |
-| `startOffsetSec` | `number \| null` | `null` (để chiến lược tự chọn) hoặc số `>= 0` sao cho `startOffsetSec + clipDurationSec <= source.durationSec`                                                                                |
+| `startOffsetSec` | `number \| null` | `null` (để planner tự chọn) hoặc số `>= 0` nhỏ hơn `source.durationSec` |
 | `overlay`        | `OverlayStyle`   | `position` ∈ `top\|center\|bottom`, `backdropStyle` ∈ `solid-pill\|outline-shadow\|subtitle-bar`, `fontScale` ∈ `[0.5, 2]`, `textColor` khớp `#rgb`/`#rrggbb`, `backgroundOpacity` ∈ `[0, 1]` |
+| `targetDurationSec` | `number`       | Thời lượng đầu ra riêng trong `[3, 180]`; nếu thiếu trong draft/import cũ, lấy `config.clipDurationSec` |
+| `contentText`    | `string`         | Nội dung chính, bắt buộc không rỗng, tối đa 2000 ký tự; cũ được ghép từ `hook`, `body`, `caption` |
 
 **Ràng buộc nghiệp vụ bổ sung**:
 
@@ -116,6 +119,18 @@ Hàm kiểm định: `validateBatchConfigContract(input, source?, path?)`.
 - **Cảnh báo (`warning`)**: thiếu `hook` mở đầu, hoặc mật độ từ trong `body` vượt `3.2 từ/giây` so với `clipDurationSec`.
 
 Hàm kiểm định: `validateVideoScriptItem(input, ctx, path?)` và `validateVideoScriptList(input, config, source?, path?)`.
+
+### 2.3.1. `VideoEditPlanContract` & `SceneShotContract`
+
+Mỗi script có một kế hoạch dựng độc lập, được tạo bởi `services/smartEditPlanner.ts` trước khi manifest vào queue:
+
+- `variationId` và `variationSignature` nhận diện tổ hợp cảnh/hiệu ứng tất định, duy nhất trong batch.
+- `stylePreset`: `dynamic-fast`, `cinematic-smooth`, `viral-punch`, `clean-minimal` hoặc `warm-story`.
+- `colorFilter`: hệ số `contrast`, `saturate`, `brightness`, `sepia` và `tone` (`warm`, `cool`, `neutral`).
+- `shots`: các cảnh 2–4.5 giây đầu ra; mỗi cảnh khai báo mốc MP4 nguồn, tốc độ phát, `transitionIn` và `motionEffect`. Tổng `durationSec` phải bằng `VideoScriptItem.targetDurationSec` (sai số tối đa 0.001 giây). Có thể lặp/đổi tốc độ cảnh nguồn hợp lệ khi đầu ra dài hơn nguồn.
+- `captions`: câu Hook/Thân bài/CTA có khoảng thời gian trong clip và kiểu nền chữ.
+
+Manifest v2 được tạo trong state store với `editPlans` đầy đủ; validator kiểm tra số lượng, mốc nguồn, enum, thời lượng từng cảnh và tổng thời lượng. Hợp đồng manifest cũ không có `editPlans` vẫn được parser chấp nhận, nhưng queue sản xuất mới luôn tạo kế hoạch trước khi nạp.
 
 ---
 
@@ -144,12 +159,13 @@ Hàm kiểm định: `validateRenderJobContract(input, source?, path?)`.
 
 `BatchManifestContract` gói trọn:
 
-- `contractVersion`: `'1.0.0'`
+- `contractVersion`: `'2.0.0'`
 - `id`: mã định danh batch
 - `createdAt`: ISO-8601
 - `source`: `SourceAssetContract`
 - `config`: `BatchConfigContract`
 - `scripts`: `VideoScriptItem[]`
+- `editPlans`: `VideoEditPlanContract[]` do store lập cho batch mới
 
 Khi đi qua `validateBatchManifest(input)`:
 
@@ -162,6 +178,7 @@ Khi đi qua `validateBatchManifest(input)`:
 
 ## 4. Chính sách phiên bản (`CONTRACT_VERSION`)
 
-- `PATCH` (`1.0.x`): tinh chỉnh thông điệp lỗi hoặc nới cảnh báo, không đổi cấu trúc dữ liệu.
-- `MINOR` (`1.x.0`): thêm trường tuỳ chọn tương thích ngược.
-- `MAJOR` (`x.0.0`): đổi tên/xoá trường hoặc siết ràng buộc phá vỡ dữ liệu cũ → bắt buộc cập nhật `CONTRACT_VERSION`, `docs/DATA-CONTRACT.md`, `fixtures.ts` và khóa lưu trữ `localStorage`.
+- `PATCH` (`2.0.x`): tinh chỉnh thông điệp lỗi hoặc nới cảnh báo, không đổi cấu trúc dữ liệu.
+- `MINOR` (`2.x.0`): thêm trường tuỳ chọn tương thích ngược.
+- `MAJOR` (`x.0.0`): đổi tên/xoá trường hoặc siết ràng buộc phá vỡ dữ liệu cũ → cập nhật `CONTRACT_VERSION`, tài liệu và fixtures.
+- Draft `1.0.0` được migrate trực tiếp lên cấu trúc script v2: thời lượng slot lấy từ `config.clipDurationSec`, `contentText` ghép từ Hook/Body/Caption. Nguồn cũ không phải MP4 được giữ an toàn ở trạng thái cần chọn lại; không tự chấp nhận file không còn hợp lệ.

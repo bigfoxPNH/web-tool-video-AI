@@ -15,6 +15,7 @@ Lộ trình dự án được tổ chức theo cấu trúc **7 Core MVP + 2 Nân
 | TASK-007 | Core MVP | Lưu trữ cục bộ (`localStorage` + `IndexedDB`) & `ExportHistoryPage` | `[DONE]`   |
 | TASK-008 | Nâng cao | AI sinh biến thể kịch bản / hook hàng loạt (BYOK)                   | `[DONE]`   |
 | TASK-009 | Nâng cao | Adapter giọng đọc AI TTS & khớp phụ đề theo mốc thời gian           | `[DONE]`   |
+| TASK-010 | Core v2.0 | Core Pro Auto-Editor: planner độc bản, dựng đa cảnh & studio thống nhất | `[DONE]` |
 
 ---
 
@@ -161,6 +162,18 @@ Lộ trình dự án được tổ chức theo cấu trúc **7 Core MVP + 2 Nân
   - Hỗ trợ OpenAI, Gemini OpenAI-compatible, Groq và Ollama local; hỗ trợ hủy request qua `AbortSignal`.
   - Mọi kịch bản AI sinh ra đều đi qua `validateVideoScriptList()` và tự kẹp thời gian nằm gọn trong thời lượng video nguồn.
   - Có unit test mock `fetch` đầy đủ (JSON chuẩn, clamp thời gian, lỗi 401/429/500, hủy qua `AbortSignal`).
+
+  ---
+
+  ## Mốc v2.0 — Core Pro Auto-Editor
+
+  ### `[DONE]` TASK-010 — Core Pro Auto-Editor (v2.0)
+
+  - MP4-only được cưỡng chế ở hợp đồng nguồn, luồng nạp file và adapter; draft `1.0.0` được migrate về thời lượng riêng và nội dung hợp nhất.
+  - `smartEditPlanner` phân tích Hook/Thân bài/CTA, lập các shot theo vùng nguồn, hiệu ứng và bộ lọc tất định, khớp đúng thời lượng từng video kể cả khi đầu ra dài hơn nguồn.
+  - `ProEditorCanvasAdapter` là adapter mặc định, dựng đa cảnh với chuyển cảnh, chuyển động, lọc màu, phụ đề và tiến độ theo shot; có fallback test và hủy qua `AbortSignal`.
+  - `UnifiedStudioPage` gom nạp nguồn, cấu hình, nội dung, dựng và tiến độ trên một màn hình; lịch sử và AI/TTS nâng cao vẫn mở qua Drawer.
+  - Acceptance: planner và adapter có unit test; UI không được import planner/adapter trực tiếp; đủ năm cổng `format:check`, `lint`, `typecheck`, `test`, `build`.
 
 ---
 
