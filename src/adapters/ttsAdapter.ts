@@ -23,6 +23,11 @@ import {
   type TtsWordTimingContract,
   type VoiceConfigContract,
 } from '../domain/contracts';
+import {
+  PUBLIC_CLOUD_TTS_BASE_URL,
+  isProjectPublicTtsUrl,
+  resolveDefaultTtsEndpoint,
+} from '../domain/ttsConfig';
 import { countWords } from '../domain/validators';
 import {
   AI_BYOK_SESSION_KEY,
@@ -49,6 +54,23 @@ export interface LocalTtsHealthResult {
   ok: boolean;
   voices: string[];
   error?: string;
+}
+
+export interface AutoConnectTtsResult {
+  ok: boolean;
+  activeBaseUrl: string;
+  source: 'public-cloud' | 'local' | 'custom';
+  voices: string[];
+  error?: string;
+}
+
+export interface AutoConnectTtsOptions {
+  publicCloudBaseUrl?: string;
+  localBaseUrl?: string;
+  cloudTimeoutMs?: number;
+  localTimeoutMs?: number;
+  fetchImpl?: typeof fetch;
+  signal?: AbortSignal;
 }
 
 export type TtsFallbackMode = 'auto' | 'always' | 'never';
@@ -83,6 +105,11 @@ export interface TtsSynthesizeRequest {
    * - `'never'`: always performs a real HTTP request to `{baseUrl}/audio/speech`.
    */
   fallbackMode?: TtsFallbackMode;
+  /**
+   * Optional retry backoff delay override for transient HTTP 5xx/429/network errors (TASK-023).
+   * Defaults to `[500, 1200]` ms (max 2 retries). Pass `0` in unit tests for instant retries.
+   */
+  retryDelayMs?: number | readonly number[];
 }
 
 export interface TtsSynthesizeResult {
@@ -339,17 +366,32 @@ function displayTokenSpeechWeight(token: string): number {
   return weight;
 }
 
-/**
- * Aligns spoken word timings returned by Local TTS Server v2 (which may speak
- * phonetic forms such as `"flai cô"`, `"ba đê"`) back onto the clean display tokens
- * of `originalScript` (`"Flyco"`, `"3D"`, `"IPX7"`), preserving real speech start/end
- * timestamps and natural inter-clause pauses (TASK-021).
- */
-export function alignWordTimingsToOriginalScript(
+function expectedSpokenTokenCount(token: string): number {
+  const core = token.replace(/^[^\p{L}\p{N}]+|[^\p{L}\p{N}]+$/gu, '');
+  if (!core) return 0.5;
+  const hasDigit = /\d/u.test(core);
+  const isAllCapsAcronym = /^[A-Z0-9]{2,}$/u.test(core);
+  const isForeignBrand =
+    /^[A-Za-z]{4,}$/u.test(core) &&
+    !/[àáạảãâầấậẩẫăằắặẳẵèéẹẻẽêềếệểễìíịỉĩòóọỏõôồốộổỗơờớợởỡùúụủũưừứựửữỳýỵỷỹđ]/iu.test(core);
+  if (isAllCapsAcronym) {
+    // e.g. "3D" -> 2 ("ba đê"), "IPX7" -> 4 ("ai pi ích bảy"), "LED" -> 2
+    return Math.max(2, Math.min(5, core.length));
+  }
+  if (hasDigit) {
+    return Math.max(1.5, Math.min(4, core.length * 0.9));
+  }
+  if (isForeignBrand) {
+    // e.g. "Flyco" -> 2 ("flai cô")
+    return Math.max(2, Math.min(3.5, Math.round(core.length / 2.5)));
+  }
+  return 1;
+}
+
+function alignSingleSentenceTokens(
   rawTimings: readonly TtsWordTimingContract[],
-  originalScript: string,
+  displayTokens: readonly string[],
 ): TtsWordTimingContract[] {
-  const displayTokens = originalScript.trim().split(/\s+/u).filter(Boolean);
   if (rawTimings.length === 0 || displayTokens.length === 0) return [];
 
   // Exact 1-to-1 token match: keep original clean typography with exact raw timestamps.
@@ -386,6 +428,148 @@ export function alignWordTimingsToOriginalScript(
     const rawEndSec = round3(timeAtRatio(endRatio));
     const endSec = round3(Math.max(startSec + 0.04, rawEndSec));
     return { text, startSec, endSec };
+  });
+}
+
+function splitRawTimingsByPunctuation(
+  rawTimings: readonly TtsWordTimingContract[],
+): TtsWordTimingContract[][] {
+  const groups: TtsWordTimingContract[][] = [];
+  let current: TtsWordTimingContract[] = [];
+  for (const token of rawTimings) {
+    current.push(token);
+    if (/[.!?…;]$/u.test(token.text)) {
+      groups.push(current);
+      current = [];
+    }
+  }
+  if (current.length > 0) groups.push(current);
+  return groups;
+}
+
+/**
+ * Aligns spoken word timings returned by Local TTS Server v2 (which may speak
+ * phonetic forms such as `"flai cô"`, `"ba đê"`, `"ai pi ích bảy"`) back onto
+ * the clean display tokens of `originalScript` (`"Flyco"`, `"3D"`, `"IPX7"`).
+ *
+ * TASK-023 improvement: aligns **sentence-by-sentence** (anchoring to explicit sentence
+ * punctuation or inter-sentence pauses + expected phonetic syllable weights) so any
+ * phonetic expansion stays strictly contained within its own sentence and NEVER drifts
+ * subsequent sentences.
+ */
+export function alignWordTimingsToOriginalScript(
+  rawTimings: readonly TtsWordTimingContract[],
+  originalScript: string,
+): TtsWordTimingContract[] {
+  const trimmed = originalScript.trim();
+  if (rawTimings.length === 0 || !trimmed) return [];
+
+  const sentenceTexts = trimmed
+    .split(/(?<=[.!?…])\s+|\n+/u)
+    .map((s) => s.trim())
+    .filter(Boolean);
+  const sentenceTokens = sentenceTexts
+    .map((sentence) => sentence.split(/\s+/u).filter(Boolean))
+    .filter((tokens) => tokens.length > 0);
+
+  if (sentenceTokens.length === 0) return [];
+  if (sentenceTokens.length === 1) {
+    return alignSingleSentenceTokens(rawTimings, sentenceTokens[0]!);
+  }
+
+  // Case A: rawTimings carry matching sentence-ending punctuation -> exact 1-to-1 sentence pairing.
+  const punctGroups = splitRawTimingsByPunctuation(rawTimings);
+  if (punctGroups.length === sentenceTokens.length) {
+    return sentenceTokens.flatMap((tokens, idx) =>
+      alignSingleSentenceTokens(punctGroups[idx]!, tokens),
+    );
+  }
+
+  // Case B: If rawTimings has fewer tokens than sentences, fall back cleanly to global alignment.
+  if (rawTimings.length < sentenceTokens.length) {
+    return alignSingleSentenceTokens(rawTimings, sentenceTokens.flat());
+  }
+
+  // Case C: Partition rawTimings across sentences by expected spoken syllable weights,
+  // snapping each boundary onto the strongest nearby inter-sentence silence pause (>= 0.12s).
+  const sentenceWeights = sentenceTokens.map((tokens) =>
+    tokens.reduce((sum, token) => sum + expectedSpokenTokenCount(token), 0),
+  );
+  const totalWeight = sentenceWeights.reduce((sum, w) => sum + w, 0) || sentenceTokens.length;
+
+  const splitIndices: number[] = [0];
+  let runningWeight = 0;
+  for (let s = 0; s < sentenceTokens.length - 1; s += 1) {
+    runningWeight += sentenceWeights[s]!;
+    const prevSplit = splitIndices[splitIndices.length - 1]!;
+    const remainingSentences = sentenceTokens.length - 1 - s;
+    const minSplit = prevSplit + 1;
+    const maxSplit = rawTimings.length - remainingSentences;
+    const expectedIdx = Math.min(
+      maxSplit,
+      Math.max(minSplit, Math.round((rawTimings.length * runningWeight) / totalWeight)),
+    );
+
+    const searchMin = Math.max(minSplit, expectedIdx - 3);
+    const searchMax = Math.min(maxSplit, expectedIdx + 3);
+    let bestPauseIdx = -1;
+    let bestPauseGap = 0.12;
+    for (let idx = searchMin; idx <= searchMax; idx += 1) {
+      const gap = rawTimings[idx]!.startSec - rawTimings[idx - 1]!.endSec;
+      if (gap >= bestPauseGap) {
+        bestPauseGap = gap;
+        bestPauseIdx = idx;
+      }
+    }
+    splitIndices.push(bestPauseIdx !== -1 ? bestPauseIdx : expectedIdx);
+  }
+  splitIndices.push(rawTimings.length);
+
+  return sentenceTokens.flatMap((tokens, idx) => {
+    const startIdx = splitIndices[idx]!;
+    const endIdx = splitIndices[idx + 1]!;
+    return alignSingleSentenceTokens(rawTimings.slice(startIdx, endIdx), tokens);
+  });
+}
+
+/**
+ * Calibrates aligned word timings smoothly onto the real decoded `AudioBuffer.duration`
+ * (TASK-023) so karaoke subtitles stay locked to speech audio through the final second.
+ */
+export function calibrateWordTimingsToAudioDuration(
+  timings: readonly TtsWordTimingContract[],
+  actualAudioDurationSec: number,
+): TtsWordTimingContract[] {
+  if (timings.length === 0) return [];
+  if (!Number.isFinite(actualAudioDurationSec) || actualAudioDurationSec <= 0) {
+    return timings.map((t) => ({ ...t }));
+  }
+
+  const lastEnd = timings[timings.length - 1]!.endSec;
+  if (!Number.isFinite(lastEnd) || lastEnd <= 0) {
+    return timings.map((t) => ({ ...t }));
+  }
+
+  if (Math.abs(lastEnd - actualAudioDurationSec) < 0.02) {
+    return timings.map((t) => ({ ...t }));
+  }
+
+  const scale = actualAudioDurationSec / lastEnd;
+  const targetEnd = round3(actualAudioDurationSec);
+  let prevEnd = 0;
+
+  return timings.map((item, idx) => {
+    const isLast = idx === timings.length - 1;
+    const scaledStart = round3(Math.max(prevEnd, item.startSec * scale));
+    const scaledEnd = isLast
+      ? Math.max(round3(scaledStart + 0.03), targetEnd)
+      : round3(Math.max(scaledStart + 0.03, Math.min(targetEnd, item.endSec * scale)));
+    prevEnd = scaledStart;
+    return {
+      text: item.text,
+      startSec: Math.min(scaledStart, scaledEnd),
+      endSec: scaledEnd,
+    };
   });
 }
 
@@ -481,6 +665,87 @@ export async function checkLocalTtsHealth(
     clearTimeout(timer);
     options.signal?.removeEventListener('abort', onExternalAbort);
   }
+}
+
+/**
+ * Silently wakes & auto-connects to the best reachable zero-config TTS server (TASK-024):
+ *  - Probes `preferredBaseUrl` first (supporting longer timeout for Cloud cold-start wake-up).
+ *  - Automatically falls back between `PUBLIC_CLOUD_TTS_BASE_URL` and `127.0.0.1:5050/v1`
+ *    when the preferred endpoint is unreachable, without blocking the UI.
+ */
+export async function autoConnectAndWakeTtsServer(
+  preferredBaseUrl?: string,
+  options: AutoConnectTtsOptions = {},
+): Promise<AutoConnectTtsResult> {
+  const configuredPublic = normalizeTtsBaseUrl(
+    options.publicCloudBaseUrl ?? PUBLIC_CLOUD_TTS_BASE_URL,
+  );
+  const configuredLocal = normalizeTtsBaseUrl(options.localBaseUrl ?? DEFAULT_LOCAL_TTS_BASE_URL);
+  const defaultResolved = normalizeTtsBaseUrl(resolveDefaultTtsEndpoint(configuredPublic).baseUrl);
+  const primary = normalizeTtsBaseUrl(preferredBaseUrl?.trim() || defaultResolved);
+
+  const candidates: Array<{
+    url: string;
+    source: 'public-cloud' | 'local' | 'custom';
+    timeoutMs: number;
+  }> = [];
+
+  const classify = (url: string): 'public-cloud' | 'local' | 'custom' => {
+    if (configuredPublic && isProjectPublicTtsUrl(url, configuredPublic)) return 'public-cloud';
+    if (isLocalhostUrl(url)) return 'local';
+    return 'custom';
+  };
+
+  const pushCandidate = (url: string) => {
+    if (!url || candidates.some((c) => c.url === url)) return;
+    const source = classify(url);
+    const timeoutMs =
+      source === 'local' ? (options.localTimeoutMs ?? 1500) : (options.cloudTimeoutMs ?? 8000);
+    candidates.push({ url, source, timeoutMs });
+  };
+
+  pushCandidate(primary);
+  if (classify(primary) === 'local') {
+    if (configuredPublic) pushCandidate(configuredPublic);
+  } else {
+    if (configuredLocal) pushCandidate(configuredLocal);
+    if (configuredPublic) pushCandidate(configuredPublic);
+  }
+
+  let lastError: string | undefined;
+  for (const candidate of candidates) {
+    if (options.signal?.aborted) {
+      return {
+        ok: false,
+        activeBaseUrl: primary,
+        source: classify(primary),
+        voices: [],
+        error: 'Đã huỷ tự động kết nối máy chủ giọng AI.',
+      };
+    }
+    const probe = await checkLocalTtsHealth(candidate.url, {
+      timeoutMs: candidate.timeoutMs,
+      fetchImpl: options.fetchImpl,
+      signal: options.signal,
+    });
+    if (probe.ok) {
+      return {
+        ok: true,
+        activeBaseUrl: candidate.url,
+        source: candidate.source,
+        voices: probe.voices,
+      };
+    }
+    lastError = probe.error;
+  }
+
+  return {
+    ok: false,
+    activeBaseUrl: primary,
+    source: classify(primary),
+    voices: [],
+    error: lastError ?? 'Chưa kết nối được máy chủ giọng đọc AI.',
+  };
 }
 
 function isAbortLike(err: unknown): boolean {
@@ -776,6 +1041,84 @@ function redactApiKey(message: string, apiKey: string): string {
   return message.split(apiKey).join('[REDACTED]');
 }
 
+const DEFAULT_TTS_RETRY_DELAYS_MS: readonly number[] = [500, 1500];
+const RETRYABLE_HTTP_STATUSES = new Set([429, 500, 502, 503, 504]);
+
+function resolveRetryDelaysMs(override?: number | readonly number[]): readonly number[] {
+  if (override === undefined) return DEFAULT_TTS_RETRY_DELAYS_MS;
+  if (typeof override === 'number') {
+    const clamped = Math.max(0, Number.isFinite(override) ? override : 0);
+    return [clamped, clamped];
+  }
+  return override.slice(0, 2).map((ms) => Math.max(0, Number.isFinite(ms) ? ms : 0));
+}
+
+function waitRetryBackoff(ms: number, signal?: AbortSignal): Promise<void> {
+  if (signal?.aborted) {
+    return Promise.reject(new DOMException('Aborted', 'AbortError'));
+  }
+  if (ms <= 0) return Promise.resolve();
+  return new Promise((resolve, reject) => {
+    const onAbort = () => {
+      clearTimeout(timer);
+      reject(new DOMException('Aborted', 'AbortError'));
+    };
+    const timer = setTimeout(() => {
+      signal?.removeEventListener('abort', onAbort);
+      resolve();
+    }, ms);
+    signal?.addEventListener('abort', onAbort, { once: true });
+  });
+}
+
+/**
+ * Executes a TTS HTTP request with up to 2 automatic retries on transient errors
+ * (`429`, `500`, `502`, `503`, `504` or temporary network errors like edge-tts 1006).
+ * Never retries client/config errors (`400`, `401`, `403`, `404`) or `AbortError`.
+ */
+async function fetchWithTransientRetry(
+  fetchFn: typeof fetch,
+  url: string,
+  init: RequestInit,
+  retryDelaysMs: readonly number[],
+  signal?: AbortSignal,
+): Promise<Response> {
+  const maxAttempts = retryDelaysMs.length + 1;
+  let lastError: unknown;
+  let lastResponse: Response | null = null;
+
+  for (let attempt = 0; attempt < maxAttempts; attempt += 1) {
+    if (signal?.aborted) {
+      throw new DOMException('Aborted', 'AbortError');
+    }
+    try {
+      const response = await fetchFn(url, init);
+      if (response.ok || !RETRYABLE_HTTP_STATUSES.has(response.status)) {
+        return response;
+      }
+      lastResponse = response;
+      if (attempt < maxAttempts - 1) {
+        await waitRetryBackoff(retryDelaysMs[attempt] ?? 0, signal);
+        continue;
+      }
+      return response;
+    } catch (err) {
+      if (signal?.aborted || isAbortLike(err)) {
+        throw err;
+      }
+      lastError = err;
+      if (attempt < maxAttempts - 1) {
+        await waitRetryBackoff(retryDelaysMs[attempt] ?? 0, signal);
+        continue;
+      }
+      throw err;
+    }
+  }
+
+  if (lastResponse) return lastResponse;
+  throw lastError;
+}
+
 // ─── Main OpenAI-Compatible TTS Adapter ───────────────────────────────────────
 
 export async function synthesizeSpeechWithTtsAdapter(
@@ -821,7 +1164,9 @@ export async function synthesizeSpeechWithTtsAdapter(
   }
 
   const baseUrl = normalizeTtsBaseUrl(rawBaseUrl);
-  const isLocalRequest = providerMode === 'local-free' || isLocalhostUrl(baseUrl);
+  const isPublicCloudServer = isProjectPublicTtsUrl(baseUrl);
+  const isLocalRequest =
+    providerMode === 'local-free' || isLocalhostUrl(baseUrl) || isPublicCloudServer;
 
   const buildFallbackResult = (): TtsSynthesizeResult => {
     const audioDurationSec = estimateSpeechDurationSec(input, speed);
@@ -894,6 +1239,7 @@ export async function synthesizeSpeechWithTtsAdapter(
 
   const providerHost = safeProviderHost(baseUrl);
   const providerOrigin = safeProviderOrigin(baseUrl);
+  const retryDelaysMs = resolveRetryDelaysMs(req.retryDelayMs);
   const requestBody = JSON.stringify({
     model,
     input,
@@ -902,16 +1248,22 @@ export async function synthesizeSpeechWithTtsAdapter(
     response_format: 'mp3',
   });
 
-  // TASK-021: For Local TTS Server v2, try `/audio/speech-with-timings` first; fall back cleanly on 404.
+  // TASK-021 & TASK-023: For Local TTS Server v2, try `/audio/speech-with-timings` with transient retry; fall back cleanly on 404.
   if (isLocalRequest) {
     let timingsResponse: Response;
     try {
-      timingsResponse = await fetchFn(`${baseUrl}/audio/speech-with-timings`, {
-        method: 'POST',
-        headers,
-        body: requestBody,
+      timingsResponse = await fetchWithTransientRetry(
+        fetchFn,
+        `${baseUrl}/audio/speech-with-timings`,
+        {
+          method: 'POST',
+          headers,
+          body: requestBody,
+          signal,
+        },
+        retryDelaysMs,
         signal,
-      });
+      );
     } catch (err) {
       if (signal?.aborted || isAbortLike(err)) {
         throw new TtsAdapterError('aborted', 'Đã huỷ yêu cầu tổng hợp giọng đọc AI.', {
@@ -946,20 +1298,32 @@ export async function synthesizeSpeechWithTtsAdapter(
                   ? jsonPayload.mime_type.trim()
                   : 'audio/mpeg';
             const normalized = ensureDecodableAudioBuffer(decodedBytes, payloadMime);
+            const hasNativeAudioDecode = typeof AudioContext !== 'undefined';
             const measuredDuration = await measureAudioDurationSec(
               normalized.audioData,
               input,
               speed,
             );
-            const alignedTimings = alignWordTimingsToOriginalScript(rawTimings, input);
+            const rawAlignedTimings = alignWordTimingsToOriginalScript(rawTimings, input);
             const timingEndSec =
-              alignedTimings.length > 0 ? alignedTimings[alignedTimings.length - 1]!.endSec : 0;
+              rawAlignedTimings.length > 0
+                ? rawAlignedTimings[rawAlignedTimings.length - 1]!.endSec
+                : 0;
             const jsonDuration =
               typeof jsonPayload.durationSec === 'number' &&
               Number.isFinite(jsonPayload.durationSec) &&
               jsonPayload.durationSec > 0
                 ? round3(jsonPayload.durationSec)
                 : 0;
+            const targetDuration = hasNativeAudioDecode
+              ? measuredDuration
+              : jsonDuration > 0
+                ? jsonDuration
+                : timingEndSec;
+            const calibratedTimings =
+              targetDuration > 0
+                ? calibrateWordTimingsToAudioDuration(rawAlignedTimings, targetDuration)
+                : rawAlignedTimings;
             const audioDurationSec = round3(Math.max(measuredDuration, timingEndSec, jsonDuration));
             return {
               audioData: normalized.audioData,
@@ -969,7 +1333,7 @@ export async function synthesizeSpeechWithTtsAdapter(
               model,
               voice,
               speed,
-              ...(alignedTimings.length > 0 ? { wordTimings: alignedTimings } : {}),
+              ...(calibratedTimings.length > 0 ? { wordTimings: calibratedTimings } : {}),
             };
           }
         }
@@ -996,12 +1360,18 @@ export async function synthesizeSpeechWithTtsAdapter(
 
   let response: Response;
   try {
-    response = await fetchFn(`${baseUrl}/audio/speech`, {
-      method: 'POST',
-      headers,
-      body: requestBody,
+    response = await fetchWithTransientRetry(
+      fetchFn,
+      `${baseUrl}/audio/speech`,
+      {
+        method: 'POST',
+        headers,
+        body: requestBody,
+        signal,
+      },
+      retryDelaysMs,
       signal,
-    });
+    );
   } catch (err) {
     if (signal?.aborted || isAbortLike(err)) {
       throw new TtsAdapterError('aborted', 'Đã huỷ yêu cầu tổng hợp giọng đọc AI.', {

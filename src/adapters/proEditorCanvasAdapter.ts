@@ -36,6 +36,7 @@ import {
 } from './browserCanvasAdapter';
 import {
   TtsAdapterError,
+  calibrateWordTimingsToAudioDuration,
   ensureDecodableAudioBuffer,
   synthesizeSpeechWithTtsAdapter,
   type TtsFallbackMode,
@@ -55,6 +56,155 @@ export const PRO_EDITOR_CANVAS_ADAPTER_ID = 'pro-auto-editor';
 export const PRO_EDITOR_CANVAS_ADAPTER_LABEL = 'Pro Auto-Editor (Multi-Scene & FX)';
 export const PRE_SEEK_LOOKAHEAD_SEC = 0.9;
 export const TRANSITION_DURATION_SEC = 0.32;
+export const SHOT_READY_WAIT_MS = 250;
+
+function round3(value: number): number {
+  return Math.round(value * 1000) / 1000;
+}
+
+/**
+ * Proportionally normalizes a plan's shots to cover `effectiveDurationSec` cleanly
+ * (TASK-023) so shot index `k/N`, render progress `%`, and audio duration stay 100% synced.
+ */
+export function normalizeShotsToDuration(
+  shots: readonly SceneShotContract[],
+  effectiveDurationSec: number,
+): SceneShotContract[] {
+  if (shots.length === 0) return [];
+  const safeTarget = round3(Math.max(0.1, effectiveDurationSec));
+  const currentTotal = shots.reduce((sum, shot) => sum + shot.durationSec, 0);
+  if (!Number.isFinite(currentTotal) || currentTotal <= 0) {
+    const each = round3(safeTarget / shots.length);
+    let sum = 0;
+    return shots.map((shot, idx) => {
+      const isLast = idx === shots.length - 1;
+      const d = isLast ? round3(Math.max(0.1, safeTarget - sum)) : each;
+      sum = round3(sum + d);
+      return { ...shot, durationSec: d };
+    });
+  }
+  if (Math.abs(currentTotal - safeTarget) < 0.01) {
+    return shots.map((shot) => ({ ...shot }));
+  }
+
+  const scale = safeTarget / currentTotal;
+  let runningSum = 0;
+  return shots.map((shot, idx) => {
+    const isLast = idx === shots.length - 1;
+    const durationSec = isLast
+      ? round3(Math.max(0.1, safeTarget - runningSum))
+      : round3(Math.max(0.1, shot.durationSec * scale));
+    runningSum = round3(runningSum + durationSec);
+    return { ...shot, durationSec };
+  });
+}
+
+function normalizeCaptionsToDuration(
+  captions: readonly PlannedCaptionContract[],
+  planDurationSec: number,
+  effectiveDurationSec: number,
+): PlannedCaptionContract[] {
+  if (
+    captions.length === 0 ||
+    !Number.isFinite(planDurationSec) ||
+    planDurationSec <= 0 ||
+    Math.abs(planDurationSec - effectiveDurationSec) < 0.01
+  ) {
+    return captions.map((caption) => ({ ...caption }));
+  }
+  const scale = effectiveDurationSec / planDurationSec;
+  return captions.map((caption) => {
+    const startSec = round3(Math.min(effectiveDurationSec, caption.startSec * scale));
+    const endSec = round3(
+      Math.max(startSec + 0.05, Math.min(effectiveDurationSec, caption.endSec * scale)),
+    );
+    return { ...caption, startSec, endSec };
+  });
+}
+
+export interface VideoStallGuardResult {
+  safeTargetTime: number;
+  recoveredPlay: boolean;
+  recoveredSeek: boolean;
+}
+
+/**
+ * Zero-Freeze Video Playback Guard & Stall Recovery (TASK-023):
+ *  - Clamps target playback time safely inside `[0, videoDuration - 0.15s]`.
+ *  - Automatically calls `video.play()` if the element paused or ended mid-shot.
+ *  - Re-syncs `video.currentTime` if the decoder drifts/stalls > `0.45s` behind schedule.
+ */
+export function ensureVideoPlaybackProgress(
+  video: Pick<
+    HTMLVideoElement,
+    'paused' | 'ended' | 'readyState' | 'seeking' | 'currentTime' | 'duration' | 'play'
+  >,
+  shot: Pick<SceneShotContract, 'sourceStartSec' | 'sourceEndSec' | 'playbackRate'>,
+  shotLocalElapsedSec: number,
+  options: { allowSeekRecovery?: boolean } = {},
+): VideoStallGuardResult {
+  const shotSpan = Math.max(0.08, shot.sourceEndSec - shot.sourceStartSec);
+  const rawOffset = Math.max(0, shotLocalElapsedSec) * Math.max(0.25, shot.playbackRate);
+  const wrappedOffset = rawOffset >= shotSpan - 0.03 ? rawOffset % shotSpan : rawOffset;
+  const videoDuration =
+    typeof video.duration === 'number' && Number.isFinite(video.duration) && video.duration > 0
+      ? video.duration
+      : shot.sourceEndSec;
+  const maxSafeTime = Math.max(0.1, videoDuration - 0.15);
+  const safeTargetTime = round3(
+    Math.min(Math.max(0, shot.sourceStartSec + wrappedOffset), maxSafeTime),
+  );
+
+  const readyOk = typeof video.readyState !== 'number' || video.readyState >= 2;
+  let recoveredPlay = false;
+  let recoveredSeek = false;
+
+  if (readyOk && (video.paused || video.ended)) {
+    recoveredPlay = true;
+    try {
+      void Promise.resolve(video.play()).catch(() => undefined);
+    } catch {
+      /* ignore synchronous play rejection */
+    }
+  }
+
+  const allowSeek = options.allowSeekRecovery ?? true;
+  if (
+    allowSeek &&
+    readyOk &&
+    video.seeking !== true &&
+    Math.abs(video.currentTime - safeTargetTime) > 0.45
+  ) {
+    video.currentTime = safeTargetTime;
+    recoveredSeek = true;
+  }
+
+  return { safeTargetTime, recoveredPlay, recoveredSeek };
+}
+
+function waitUntilVideoPlayable(
+  video: HTMLVideoElement,
+  signal: AbortSignal,
+  maxWaitMs = SHOT_READY_WAIT_MS,
+): Promise<void> {
+  if (isVideoFrameReady(video) || signal.aborted) return Promise.resolve();
+  return new Promise((resolve) => {
+    const cleanup = () => {
+      clearTimeout(timer);
+      video.removeEventListener('canplay', onDone);
+      video.removeEventListener('loadeddata', onDone);
+      signal.removeEventListener('abort', onDone);
+    };
+    const onDone = () => {
+      cleanup();
+      resolve();
+    };
+    const timer = setTimeout(onDone, maxWaitMs);
+    video.addEventListener('canplay', onDone, { once: true });
+    video.addEventListener('loadeddata', onDone, { once: true });
+    signal.addEventListener('abort', onDone, { once: true });
+  });
+}
 
 /** Smooth cubic easing used for Ken Burns motion & transitions (TASK-020). */
 export function easeInOutCubic(t: number): number {
@@ -409,6 +559,7 @@ function drawShot(
   brandKit: Readonly<BrandKitContract>,
   logoImage: (CanvasImageSource & { width: number; height: number }) | null,
   timedSubtitleGroups: readonly TimedSubtitleGroup[] = [],
+  subtitleClockSec: number = timelineSec,
 ): void {
   ctx.fillStyle = '#000';
   ctx.fillRect(0, 0, width, height);
@@ -486,13 +637,13 @@ function drawShot(
     drawPlannedCaption(ctx, caption, width, height, timelineSec, overlay),
   );
 
-  // TASK-021: When real TTS word timings exist, render precision karaoke phrases directly from spoken timestamps.
+  // TASK-021 & TASK-023: When real TTS word timings exist, render precision karaoke phrases locked to ttsElapsedSec.
   if (hasWordTimings) {
-    const activeGroup = findActiveTimedSubtitleGroup(timedSubtitleGroups, timelineSec);
+    const activeGroup = findActiveTimedSubtitleGroup(timedSubtitleGroups, subtitleClockSec);
     if (activeGroup) {
       const fontScale = overlay.fontScale ?? DEFAULT_OVERLAY_STYLE.fontScale;
       const safeMargin = overlay.bottomMarginPct ?? DEFAULT_OVERLAY_STYLE.bottomMarginPct;
-      drawWordTimedKaraokeSubtitle(ctx, activeGroup, timelineSec, width, height, {
+      drawWordTimedKaraokeSubtitle(ctx, activeGroup, subtitleClockSec, width, height, {
         bottomMarginPct: safeMargin,
         backdropStyle: overlay.backdropStyle ?? DEFAULT_OVERLAY_STYLE.backdropStyle,
         fontPx: height * 0.034 * fontScale,
@@ -943,18 +1094,14 @@ export class ProEditorCanvasAdapter implements VideoRenderAdapter {
     const disposers: Array<() => void> = [];
     let recorder: MediaRecorder | null = null;
     try {
-      // Pre-Seek Lookahead Dual Deck (TASK-020):
-      // Allocate 2 alternating <video> channels for any source used in consecutive shots
-      // (or single-source multi-shot plans) so shot k+1 pre-seeks in background without stalling shot k.
+      // Pre-Seek Lookahead Dual Deck (TASK-020 & TASK-023):
+      // Allocate 2 independent A/B <video> elements for ANY source referenced more than once
+      // across the plan so pre-seeking shot k+1 NEVER disturbs shot k or outgoing transition k-1.
       const neededSourceIds = resolveUniqueShotSourceIds(plan, manifest.source.id);
-      const consecutiveSources = new Set<string>();
-      for (let i = 1; i < plan.shots.length; i += 1) {
-        const curId = plan.shots[i]!.sourceAssetId ?? manifest.source.id;
-        const prevId = plan.shots[i - 1]!.sourceAssetId ?? manifest.source.id;
-        if (curId === prevId) consecutiveSources.add(curId);
-      }
-      if (plan.shots.length > 1 && neededSourceIds.length === 1) {
-        consecutiveSources.add(neededSourceIds[0]!);
+      const sourceUsageCounts = new Map<string, number>();
+      for (const shot of plan.shots) {
+        const sid = shot.sourceAssetId ?? manifest.source.id;
+        sourceUsageCounts.set(sid, (sourceUsageCounts.get(sid) ?? 0) + 1);
       }
 
       interface DeckChannel {
@@ -972,7 +1119,7 @@ export class ProEditorCanvasAdapter implements VideoRenderAdapter {
         const blob = req.sourceBlobsById?.[sourceId] ?? source;
         const sourceUrl = URL.createObjectURL(blob);
         disposers.push(() => URL.revokeObjectURL(sourceUrl));
-        const slotCount = consecutiveSources.has(sourceId) ? 2 : 1;
+        const slotCount = (sourceUsageCounts.get(sourceId) ?? 0) > 1 ? 2 : 1;
         const slots: DeckChannel[] = [];
 
         for (let slotIdx = 0; slotIdx < slotCount; slotIdx += 1) {
@@ -1084,9 +1231,7 @@ export class ProEditorCanvasAdapter implements VideoRenderAdapter {
             fallbackMode: this.options.ttsFallbackMode,
             signal,
           });
-          if (tts.wordTimings && tts.wordTimings.length > 0) {
-            timedSubtitleGroups = buildWordTimedSubtitleGroups(tts.wordTimings, 4, 7);
-          }
+          let rawWordTimings = tts.wordTimings ?? [];
           if (typeof AudioContext !== 'undefined') {
             audioContext = new AudioContext();
             addAudioContextCleanup();
@@ -1099,6 +1244,16 @@ export class ProEditorCanvasAdapter implements VideoRenderAdapter {
                 { retryable: false, cause: decodeErr },
               );
             }
+          }
+          if (rawWordTimings.length > 0) {
+            if (ttsBuffer && Number.isFinite(ttsBuffer.duration) && ttsBuffer.duration > 0) {
+              rawWordTimings = calibrateWordTimingsToAudioDuration(
+                rawWordTimings,
+                ttsBuffer.duration,
+              );
+            }
+            // TASK-023: Snappy 3–5 word karaoke groups for responsive real-time Vietnamese reading.
+            timedSubtitleGroups = buildWordTimedSubtitleGroups(rawWordTimings, 3, 5);
           }
         } catch (ttsErr) {
           if (
@@ -1133,6 +1288,27 @@ export class ProEditorCanvasAdapter implements VideoRenderAdapter {
         bgmBuffer = decodedBgm.buffer;
       }
 
+      // TASK-023: Sync effectiveDurationSec and normalize shots proportionally so shot k/N and % progress never desync.
+      const effectiveDurationSec =
+        voiceConfig.enabled &&
+        voiceConfig.syncDurationToVoice &&
+        ttsBuffer &&
+        Number.isFinite(ttsBuffer.duration) &&
+        ttsBuffer.duration > 0
+          ? round3(
+              Math.max(
+                LIMITS.minClipDurationSec,
+                Math.min(LIMITS.maxClipDurationSec, ttsBuffer.duration),
+              ),
+            )
+          : durationSec;
+      const effectiveShots = normalizeShotsToDuration(plan.shots, effectiveDurationSec);
+      const effectivePlan: VideoEditPlanContract = {
+        ...plan,
+        shots: effectiveShots,
+        captions: normalizeCaptionsToDuration(plan.captions, durationSec, effectiveDurationSec),
+      };
+
       const sourceGainsById = new Map<string, GainNode>();
       const activeSourceVolume =
         voiceConfig.enabled && Boolean(ttsBuffer) ? voiceConfig.sourceAudioVolume : 1;
@@ -1164,17 +1340,17 @@ export class ProEditorCanvasAdapter implements VideoRenderAdapter {
           }
 
           const duckingWindows = detectSpeechDuckingWindows({
-            targetDurationSec: durationSec,
+            targetDurationSec: effectiveDurationSec,
             hasTtsVoice: Boolean(ttsBuffer),
             ttsDurationSec: ttsBuffer?.duration,
-            captions: plan.captions,
-            shots: plan.shots,
+            captions: effectivePlan.captions,
+            shots: effectiveShots,
             sourceAnalysis: req.sourceAnalysis,
           });
           masteringGraph = createMasteringAudioGraph({
             audioContext,
             destination: audioDest,
-            targetDurationSec: durationSec,
+            targetDurationSec: effectiveDurationSec,
             bgmConfig,
             bgmBuffer,
             duckingWindows,
@@ -1230,18 +1406,18 @@ export class ProEditorCanvasAdapter implements VideoRenderAdapter {
       }
       activeRecorder.start(250);
 
-      let renderStartAudioTime: number | null = null;
+      let ttsStartAudioTime: number | null = null;
       if (audioContext && masteringGraph) {
         if (audioContext.state === 'suspended') {
           await audioContext.resume();
         }
-        renderStartAudioTime = audioContext.currentTime + 0.05;
+        ttsStartAudioTime = audioContext.currentTime + 0.05;
         // Start TTS & BGM strictly after MediaRecorder has started (+50ms lead-in) to avoid clipping the first word.
-        masteringGraph.start(renderStartAudioTime);
+        masteringGraph.start(ttsStartAudioTime);
       }
 
       // Pre-seek Shot #0 before entering the frame loop.
-      const firstShot = plan.shots[0];
+      const firstShot = effectiveShots[0];
       const firstChannel = shotChannels[0];
       if (firstShot && firstChannel) {
         await seekVideo(
@@ -1253,18 +1429,17 @@ export class ProEditorCanvasAdapter implements VideoRenderAdapter {
       }
 
       const preSeekedShotIndices = new Set<number>([0]);
-      const renderStartPerfMs = performance.now();
       let prevLiveChannel: DeckChannel | null = null;
       let prevLiveShot: SceneShotContract | null = null;
       let prevShotStartOutputSec = 0;
       let outputElapsed = 0;
 
-      for (let shotIndex = 0; shotIndex < plan.shots.length; shotIndex += 1) {
+      for (let shotIndex = 0; shotIndex < effectiveShots.length; shotIndex += 1) {
         throwIfAborted(signal);
-        const shot = plan.shots[shotIndex]!;
+        const shot = effectiveShots[shotIndex]!;
         const activeChannel = shotChannels[shotIndex]!;
         const activeVideo = activeChannel.video;
-        const nextShot = plan.shots[shotIndex + 1] ?? null;
+        const nextShot = effectiveShots[shotIndex + 1] ?? null;
         const nextChannel = shotChannels[shotIndex + 1] ?? null;
 
         // Pause channels other than the active shot and the outgoing live transition channel.
@@ -1289,10 +1464,14 @@ export class ProEditorCanvasAdapter implements VideoRenderAdapter {
         if (!alreadyReady) {
           await seekVideo(activeVideo, shot.sourceStartSec, signal, this.options.mediaTimeoutMs);
         }
+        // TASK-023: Bounded readiness wait (<= 250ms) so incoming shot never drops into black/frozen frame.
+        if (!isVideoFrameReady(activeVideo)) {
+          await waitUntilVideoPlayable(activeVideo, signal, SHOT_READY_WAIT_MS);
+        }
         activeVideo.playbackRate = effectiveRate;
         await activeVideo.play().catch(async () => {
           activeVideo.muted = true;
-          await activeVideo.play();
+          await activeVideo.play().catch(() => undefined);
         });
 
         const shotStartPerf = performance.now();
@@ -1300,6 +1479,7 @@ export class ProEditorCanvasAdapter implements VideoRenderAdapter {
           audioContext && audioContext.state === 'running' ? audioContext.currentTime : null;
         let preSeekTriggered = false;
         let prevChannelPaused = false;
+        let lastRecoverySeekMs = shotStartPerf;
 
         await new Promise<void>((resolve, reject) => {
           let rafId = 0;
@@ -1317,17 +1497,15 @@ export class ProEditorCanvasAdapter implements VideoRenderAdapter {
               audioContext && audioContext.state === 'running' && shotStartAudio !== null
                 ? audioContext.currentTime - shotStartAudio
                 : 0;
-            const globalAudioElapsed =
-              audioContext && audioContext.state === 'running' && renderStartAudioTime !== null
-                ? audioContext.currentTime - renderStartAudioTime
-                : 0;
             const perfElapsed = (now - shotStartPerf) / 1000;
             const rawElapsed = audioElapsed > 0.001 ? audioElapsed : perfElapsed;
             const elapsed = Math.min(shot.durationSec, Math.max(0, rawElapsed));
-            const timelineSec =
-              globalAudioElapsed > 0.001
-                ? Math.min(durationSec, Math.max(outputElapsed, globalAudioElapsed))
-                : Math.min(durationSec, outputElapsed + elapsed);
+            const timelineSec = Math.min(effectiveDurationSec, outputElapsed + elapsed);
+            // TASK-023: Lock real-time karaoke subtitle clock strictly to actual TTS playback start.
+            const ttsElapsedSec =
+              audioContext && audioContext.state === 'running' && ttsStartAudioTime !== null
+                ? Math.max(0, audioContext.currentTime - ttsStartAudioTime)
+                : timelineSec;
 
             // Pre-Seek Lookahead (TASK-020): prepare shot k+1 in background when <= 0.9s remains.
             if (
@@ -1349,12 +1527,12 @@ export class ProEditorCanvasAdapter implements VideoRenderAdapter {
               }
             }
 
-            // Smoothly loop inside the shot's source bounds if speed-ramped playback finishes early.
-            if (
-              elapsed < shot.durationSec - 0.04 &&
-              activeVideo.currentTime >= shot.sourceEndSec - 0.03
-            ) {
-              activeVideo.currentTime = shot.sourceStartSec;
+            // TASK-023: Zero-Freeze Stall Recovery + safe bounds guard on activeVideo before drawing.
+            const guard = ensureVideoPlaybackProgress(activeVideo, shot, elapsed, {
+              allowSeekRecovery: now - lastRecoverySeekMs >= 350,
+            });
+            if (guard.recoveredSeek) {
+              lastRecoverySeekMs = now;
             }
 
             drawShot(
@@ -1366,12 +1544,13 @@ export class ProEditorCanvasAdapter implements VideoRenderAdapter {
               shot,
               elapsed,
               timelineSec,
-              durationSec,
-              plan,
+              effectiveDurationSec,
+              effectivePlan,
               slot.overlay,
               brandKit,
               logoImage,
               timedSubtitleGroups,
+              ttsElapsedSec,
             );
 
             // Live dual-video transition: keep previous video running smoothly across TRANSITION_DURATION_SEC.
@@ -1390,12 +1569,13 @@ export class ProEditorCanvasAdapter implements VideoRenderAdapter {
                   prevLiveShot,
                   prevElapsed,
                   timelineSec,
-                  durationSec,
-                  plan,
+                  effectiveDurationSec,
+                  effectivePlan,
                   slot.overlay,
                   brandKit,
                   logoImage,
                   timedSubtitleGroups,
+                  ttsElapsedSec,
                 );
               }
               drawTransition(
@@ -1412,16 +1592,14 @@ export class ProEditorCanvasAdapter implements VideoRenderAdapter {
               prevLiveChannel.video.pause();
             }
 
+            // Synchronize progress % strictly to normalized timelineSec so % and shot k/N never diverge.
             const ratio = Math.min(
               1,
-              Math.max(
-                (now - renderStartPerfMs) / 1000 / Math.max(0.1, durationSec),
-                timelineSec / durationSec,
-              ),
+              Math.max(0, timelineSec / Math.max(0.1, effectiveDurationSec)),
             );
             onProgress(
               0.1 + ratio * 0.82,
-              `Đang dựng cảnh ${shotIndex + 1}/${plan.shots.length} & chuyển cảnh`,
+              `Đang dựng cảnh ${shotIndex + 1}/${effectiveShots.length} & chuyển cảnh`,
             );
             if (elapsed >= shot.durationSec) {
               signal.removeEventListener('abort', onAbort);
@@ -1454,7 +1632,7 @@ export class ProEditorCanvasAdapter implements VideoRenderAdapter {
           () => {
             reject(new RenderAdapterError('MediaRecorder không hoàn tất trong thời gian chờ.'));
           },
-          Math.max(10_000, durationSec * 1000),
+          Math.max(10_000, effectiveDurationSec * 1000),
         );
         activeRecorder.onstop = () => {
           clearTimeout(timeout);
@@ -1472,7 +1650,13 @@ export class ProEditorCanvasAdapter implements VideoRenderAdapter {
       if (blob.size === 0) {
         throw new RenderAdapterError('MediaRecorder tạo file video rỗng.', { retryable: false });
       }
-      return { blob, mimeType: blob.type || recorderMimeType, durationSec, width, height };
+      return {
+        blob,
+        mimeType: blob.type || recorderMimeType,
+        durationSec: effectiveDurationSec,
+        width,
+        height,
+      };
     } catch (error) {
       if (signal.aborted || error instanceof RenderAbortedError) throw new RenderAbortedError();
       if (error instanceof RenderAdapterError) throw error;

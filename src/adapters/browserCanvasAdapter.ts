@@ -439,13 +439,13 @@ export function clampToTwoSubtitleLines(
 }
 
 /**
- * Groups real TTS word timings into short, readable 4–7 word karaoke phrases
- * using exact spoken `startSec` and `endSec` bounds without trailing 1-word orphans (TASK-021).
+ * Groups real TTS word timings into snappy, readable 3–5 word karaoke phrases (TASK-023)
+ * using exact spoken `startSec` and `endSec` bounds without trailing 1-word orphans.
  */
 export function buildWordTimedSubtitleGroups(
   wordTimings: readonly TtsWordTimingContract[],
-  minWords = 4,
-  maxWords = 7,
+  minWords = 3,
+  maxWords = 5,
 ): TimedSubtitleGroup[] {
   const valid = wordTimings.filter(
     (w) =>
@@ -467,13 +467,13 @@ export function buildWordTimedSubtitleGroups(
     const next = valid[i + 1];
     const hasSentenceEnd = /[.!?…;]$/u.test(word.text);
     const hasClauseEnd = /[,:]$/u.test(word.text);
-    const hasPauseAfter = next !== undefined && next.startSec - word.endSec >= 0.35;
+    const hasPauseAfter = next !== undefined && next.startSec - word.endSec >= 0.28;
 
     const shouldFlush =
       current.length >= safeMax ||
       (hasSentenceEnd && current.length >= 2) ||
       (hasClauseEnd && current.length >= safeMin) ||
-      (hasPauseAfter && current.length >= 3);
+      (hasPauseAfter && current.length >= safeMin);
 
     if (shouldFlush) {
       rawGroups.push(current);
@@ -484,11 +484,11 @@ export function buildWordTimedSubtitleGroups(
     rawGroups.push(current);
   }
 
-  // Rebalance trailing 1–2 word orphan group with its predecessor.
+  // Rebalance trailing 1-word orphan group with its predecessor.
   if (rawGroups.length >= 2) {
     const last = rawGroups[rawGroups.length - 1]!;
     const prev = rawGroups[rawGroups.length - 2]!;
-    if (last.length === 1 || (last.length === 2 && prev.length >= 5)) {
+    if (last.length === 1 || (last.length === 2 && prev.length >= safeMax)) {
       if (prev.length + last.length <= safeMax + 1) {
         prev.push(...last);
         rawGroups.pop();
@@ -517,8 +517,8 @@ export function findActiveTimedSubtitleGroup(
   for (let i = 0; i < groups.length; i += 1) {
     const group = groups[i]!;
     const next = groups[i + 1];
-    const effectiveEnd = next ? Math.min(group.endSec + 0.08, next.startSec) : group.endSec + 0.15;
-    if (timelineSec >= group.startSec - 0.02 && timelineSec <= effectiveEnd) {
+    const effectiveEnd = next ? Math.min(group.endSec + 0.05, next.startSec) : group.endSec + 0.12;
+    if (timelineSec >= group.startSec - 0.015 && timelineSec <= effectiveEnd) {
       return group;
     }
   }
@@ -527,7 +527,8 @@ export function findActiveTimedSubtitleGroup(
 
 /**
  * Renders one precision word-timed karaoke subtitle group using real TTS word
- * timestamps (`startSec` / `endSec`) and orphan-free balanced 2-line wrapping (TASK-021).
+ * timestamps (`word.startSec <= ttsElapsedSec <= word.endSec`) and orphan-free
+ * balanced 2-line wrapping (TASK-021 & TASK-023).
  */
 export function drawWordTimedKaraokeSubtitle(
   ctx: CanvasRenderingContext2D,
@@ -541,7 +542,11 @@ export function drawWordTimedKaraokeSubtitle(
   let activeWordIdx = 0;
   for (let i = 0; i < group.words.length; i += 1) {
     const w = group.words[i]!;
-    if (timelineSec >= w.startSec - 0.015) {
+    if (timelineSec >= w.startSec - 0.01 && timelineSec <= w.endSec) {
+      activeWordIdx = i;
+      break;
+    }
+    if (timelineSec >= w.startSec - 0.01) {
       activeWordIdx = i;
     } else {
       break;
@@ -558,7 +563,7 @@ export function drawWordTimedKaraokeSubtitle(
     ...opts,
     elapsedInCueSec: syntheticElapsed,
     cueDurationSec: groupDuration,
-    maxWordsPerPhrase: Math.max(7, group.words.length),
+    maxWordsPerPhrase: Math.max(5, group.words.length),
   });
 }
 

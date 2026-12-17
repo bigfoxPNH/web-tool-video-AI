@@ -18,7 +18,9 @@ import {
   drawTransition,
   drawWatermarkLogo,
   easeInOutCubic,
+  ensureVideoPlaybackProgress,
   isVideoFrameReady,
+  normalizeShotsToDuration,
   resolveUniqueShotSourceIds,
   switchActiveSourceAudio,
 } from '../../src/adapters/proEditorCanvasAdapter';
@@ -1834,6 +1836,96 @@ describe('ProEditorCanvasAdapter', () => {
       } finally {
         vi.unstubAllGlobals();
         vi.restoreAllMocks();
+      }
+    });
+  });
+
+  describe('TASK-023: Timeline Normalization, Stall Recovery & 3–5 Word Karaoke Groups', () => {
+    it('normalizes plan shots proportionally to match effectiveDurationSec cleanly', () => {
+      const baseShots = [
+        {
+          sourceStartSec: 0,
+          sourceEndSec: 4,
+          durationSec: 4,
+          playbackRate: 1,
+          transitionIn: 'crossfade' as const,
+          motionEffect: 'ken-burns-in' as const,
+        },
+        {
+          sourceStartSec: 5,
+          sourceEndSec: 9,
+          durationSec: 4,
+          playbackRate: 1,
+          transitionIn: 'whip-pan' as const,
+          motionEffect: 'pan-left' as const,
+        },
+        {
+          sourceStartSec: 10,
+          sourceEndSec: 14,
+          durationSec: 4,
+          playbackRate: 1,
+          transitionIn: 'zoom-blur' as const,
+          motionEffect: 'ken-burns-out' as const,
+        },
+      ];
+
+      // TTS audio ran 15.6s instead of 12s -> normalizedShots must sum strictly to 15.6s
+      const normalized = normalizeShotsToDuration(baseShots, 15.6);
+      expect(normalized).toHaveLength(3);
+      const total = normalized.reduce((sum, s) => sum + s.durationSec, 0);
+      expect(total).toBeCloseTo(15.6, 2);
+      expect(normalized[0]!.durationSec).toBeCloseTo(5.2, 2);
+    });
+
+    it('recovers stalled/paused activeVideo by calling play() and correcting >0.45s currentTime drift', () => {
+      const playMock = vi.fn(async () => {});
+      const pausedVideo = {
+        paused: true,
+        ended: false,
+        readyState: 4,
+        seeking: false,
+        currentTime: 1.0,
+        duration: 20,
+        play: playMock,
+      };
+      const shot = { sourceStartSec: 2.0, sourceEndSec: 7.0, playbackRate: 1.0 };
+
+      // At shotLocalElapsed = 2.0s, safeTargetTime = 4.0s -> paused triggers play() AND drift (3.0s > 0.45s) triggers seek
+      const recovery = ensureVideoPlaybackProgress(pausedVideo, shot, 2.0);
+      expect(recovery.safeTargetTime).toBeCloseTo(4.0, 2);
+      expect(recovery.recoveredPlay).toBe(true);
+      expect(recovery.recoveredSeek).toBe(true);
+      expect(playMock).toHaveBeenCalledTimes(1);
+      expect(pausedVideo.currentTime).toBeCloseTo(4.0, 2);
+
+      // Healthy playing video within 0.45s tolerance does not trigger unnecessary play or seek
+      const healthyPlay = vi.fn(async () => {});
+      const healthyVideo = {
+        paused: false,
+        ended: false,
+        readyState: 4,
+        seeking: false,
+        currentTime: 3.9,
+        duration: 20,
+        play: healthyPlay,
+      };
+      const healthy = ensureVideoPlaybackProgress(healthyVideo, shot, 2.0);
+      expect(healthy.recoveredPlay).toBe(false);
+      expect(healthy.recoveredSeek).toBe(false);
+      expect(healthyPlay).not.toHaveBeenCalled();
+    });
+
+    it('defaults buildWordTimedSubtitleGroups to responsive 3–5 word clusters', () => {
+      const timings = Array.from({ length: 10 }, (_, i) => ({
+        text: `Từ${i + 1}`,
+        startSec: i * 0.3,
+        endSec: (i + 1) * 0.3,
+      }));
+      const groups = buildWordTimedSubtitleGroups(timings);
+      expect(groups.length).toBeGreaterThanOrEqual(2);
+      for (const group of groups) {
+        expect(group.words.length).toBeGreaterThanOrEqual(3);
+        expect(group.words.length).toBeLessThanOrEqual(5);
       }
     });
   });

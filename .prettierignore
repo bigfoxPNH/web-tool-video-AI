@@ -1,0 +1,6 @@
+dist
+coverage
+node_modules
+tts-server/*.py
+tts-server/Dockerfile
+tts-server/requirements.txt

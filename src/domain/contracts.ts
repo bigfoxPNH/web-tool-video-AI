@@ -11,6 +11,10 @@
  * Pure TypeScript only: no React, no Ant Design, no DOM, no side effects.
  */
 
+import { DEFAULT_LOCAL_TTS_BASE_URL, resolveDefaultTtsEndpoint } from './ttsConfig';
+
+export { DEFAULT_LOCAL_TTS_BASE_URL };
+
 export const CONTRACT_VERSION = '2.0.0' as const;
 export type ContractVersion = typeof CONTRACT_VERSION;
 
@@ -71,7 +75,6 @@ export type MultiSourceStrategy = (typeof MULTI_SOURCE_STRATEGIES)[number];
 export const TTS_PROVIDER_MODES = ['local-free', 'byok-cloud'] as const;
 export type TtsProviderMode = (typeof TTS_PROVIDER_MODES)[number];
 
-export const DEFAULT_LOCAL_TTS_BASE_URL = 'http://127.0.0.1:5050/v1';
 export const DEFAULT_CLOUD_TTS_BASE_URL = 'https://api.openai.com/v1';
 
 export const TTS_VOICES = ['alloy', 'nova', 'shimmer', 'echo', 'onyx', 'fable'] as const;
@@ -610,8 +613,8 @@ export const DEFAULT_OVERLAY_STYLE: Readonly<OverlayStyle> = Object.freeze({
 
 export const DEFAULT_VOICE_CONFIG: Readonly<VoiceConfigContract> = Object.freeze({
   enabled: false,
-  providerMode: 'local-free',
-  localBaseUrl: DEFAULT_LOCAL_TTS_BASE_URL,
+  providerMode: resolveDefaultTtsEndpoint().providerMode,
+  localBaseUrl: resolveDefaultTtsEndpoint().baseUrl,
   cloudBaseUrl: DEFAULT_CLOUD_TTS_BASE_URL,
   ttsModel: 'tts-1',
   voice: 'nova',

@@ -8,6 +8,7 @@
  */
 interface ImportMetaEnv {
   readonly VITE_PUBLIC_APP_TITLE?: string;
+  readonly VITE_PUBLIC_TTS_BASE_URL?: string;
 }
 
 interface ImportMeta {

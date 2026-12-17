@@ -315,8 +315,17 @@ function expandBeatsToShotSpecs(
   }
 
   // Guarantee valid shot count for [minShotDurationSec, maxShotDurationSec] feasibility.
+  // TASK-023: For medium/long videos (>= 18s, e.g. 30s), prevent hyper-chopping into 11+ micro-shots
+  // by targeting smooth cinema pacing (~3.75s–4.5s/shot, i.e. 7–8 shots for a 30s video).
   const minCount = Math.max(1, Math.ceil(safeTotal / LIMITS.maxShotDurationSec));
-  const maxCount = Math.max(1, Math.floor(safeTotal / LIMITS.minShotDurationSec));
+  const smoothTargetMaxCount =
+    safeTotal >= 18
+      ? Math.max(minCount, Math.floor(safeTotal / 3.75))
+      : Math.max(1, Math.floor(safeTotal / LIMITS.minShotDurationSec));
+  const maxCount = Math.min(
+    Math.max(1, Math.floor(safeTotal / LIMITS.minShotDurationSec)),
+    smoothTargetMaxCount,
+  );
   while (rawSpecs.length < minCount) {
     let longestIdx = 0;
     for (let i = 1; i < rawSpecs.length; i += 1) {
@@ -327,23 +336,40 @@ function expandBeatsToShotSpecs(
     rawSpecs.splice(longestIdx, 1, { ...item, durationSec: half }, { ...item, durationSec: half });
   }
   while (rawSpecs.length > maxCount && rawSpecs.length > 1) {
-    let shortestIdx = 0;
-    for (let i = 1; i < rawSpecs.length; i += 1) {
-      if (rawSpecs[i]!.durationSec < rawSpecs[shortestIdx]!.durationSec) shortestIdx = i;
+    // Prefer merging shortest interior adjacent pair so opening Hook & closing CTA stay intact.
+    let bestIdx = 0;
+    let bestCombined = Infinity;
+    const startIdx = rawSpecs.length > 3 ? 1 : 0;
+    const endIdx = rawSpecs.length > 3 ? rawSpecs.length - 2 : rawSpecs.length - 1;
+    for (let i = startIdx; i < endIdx; i += 1) {
+      const combined = rawSpecs[i]!.durationSec + rawSpecs[i + 1]!.durationSec;
+      if (combined < bestCombined) {
+        bestCombined = combined;
+        bestIdx = i;
+      }
     }
-    const neighbor = shortestIdx === 0 ? 1 : shortestIdx - 1;
-    rawSpecs[neighbor]!.durationSec += rawSpecs[shortestIdx]!.durationSec;
-    rawSpecs.splice(shortestIdx, 1);
+    const left = rawSpecs[bestIdx]!;
+    const right = rawSpecs[bestIdx + 1]!;
+    const keepLeftIntent =
+      left.intent === 'hook-impact' ||
+      left.intent === 'product-closeup' ||
+      left.intent === 'action-demo';
+    rawSpecs.splice(bestIdx, 2, {
+      beatIndex: keepLeftIntent ? left.beatIndex : right.beatIndex,
+      beatText: `${left.beatText} ${right.beatText}`.trim(),
+      intent: keepLeftIntent ? left.intent : right.intent,
+      matchedKeywords: [...new Set([...left.matchedKeywords, ...right.matchedKeywords])],
+      durationSec: left.durationSec + right.durationSec,
+    });
   }
 
-  // Normalize & clamp every shot cleanly into [2.0, 4.5] while preserving exact sum === safeTotal.
+  // Normalize & clamp every shot cleanly into [effectiveMinShot, maxShotDurationSec] while preserving exact sum === safeTotal.
+  const effectiveMinShot =
+    safeTotal >= 18 && rawSpecs.length * 3.0 <= safeTotal + 0.001 ? 3.0 : LIMITS.minShotDurationSec;
   const durations = rawSpecs.map((s) => s.durationSec);
-  for (let pass = 0; pass < 8; pass += 1) {
+  for (let pass = 0; pass < 10; pass += 1) {
     for (let i = 0; i < durations.length; i += 1) {
-      durations[i] = Math.min(
-        LIMITS.maxShotDurationSec,
-        Math.max(LIMITS.minShotDurationSec, durations[i]!),
-      );
+      durations[i] = Math.min(LIMITS.maxShotDurationSec, Math.max(effectiveMinShot, durations[i]!));
     }
     const sum = durations.reduce((acc, v) => acc + v, 0);
     const diff = safeTotal - sum;
@@ -351,7 +377,7 @@ function expandBeatsToShotSpecs(
     const adjustable = durations
       .map((d, idx) => ({
         idx,
-        room: diff > 0 ? LIMITS.maxShotDurationSec - d : d - LIMITS.minShotDurationSec,
+        room: diff > 0 ? LIMITS.maxShotDurationSec - d : d - effectiveMinShot,
       }))
       .filter((item) => item.room > 0.0005);
     const totalRoom = adjustable.reduce((acc, item) => acc + item.room, 0);
@@ -800,7 +826,7 @@ function buildContentAwareShots(params: {
       if (bestPick) break;
     }
 
-    // Ultimate deterministic safety net if every pass somehow skipped (e.g. avoidStarts exhausted on 0.1s scene).
+    // Ultimate deterministic safety net if every pass somehow skipped (e.g. avoidStarts exhausted on short scenes).
     if (!bestPick) {
       const fallbackPooled = candidatePool[(variationIndex + shotIdx) % candidatePool.length]!;
       const scene = fallbackPooled.scene;
@@ -811,12 +837,28 @@ function buildContentAwareShots(params: {
         shotIdx,
         fallbackPooled.hasIntentAnalysis,
       );
-      const span = Math.max(0.1, Math.min(scene.endSec - scene.startSec, spec.durationSec * rate));
-      const maxOff = Math.max(0, scene.endSec - scene.startSec - span);
-      const startSec = round3(
-        scene.startSec + ((variationIndex * 0.23 + shotIdx * 0.19) % 1) * maxOff,
+      const span = Math.max(
+        0.1,
+        Math.min(fallbackPooled.sourceDurationSec - 0.1, spec.durationSec * rate),
       );
-      const endSec = round3(Math.min(scene.endSec, Math.max(startSec + 0.08, startSec + span)));
+      let startSec: number;
+      let endSec: number;
+      if (isOpening) {
+        const avoidStarts = openingAvoidStartsBySource.get(fallbackPooled.sourceAssetId);
+        const maxSourceOff = Math.max(0, fallbackPooled.sourceDurationSec - span);
+        startSec = round3(((variationIndex * 0.61803398875) % 1) * maxSourceOff);
+        for (let probe = 0; probe < 32 && avoidStarts?.has(startSec); probe += 1) {
+          startSec = round3((((variationIndex + probe * 0.37) * 0.61803398875) % 1) * maxSourceOff);
+        }
+        endSec = round3(
+          Math.min(fallbackPooled.sourceDurationSec, Math.max(startSec + 0.08, startSec + span)),
+        );
+      } else {
+        const sceneSpan = Math.max(0.1, Math.min(scene.endSec - scene.startSec, span));
+        const maxOff = Math.max(0, scene.endSec - scene.startSec - sceneSpan);
+        startSec = round3(scene.startSec + ((variationIndex * 0.23 + shotIdx * 0.19) % 1) * maxOff);
+        endSec = round3(Math.min(scene.endSec, Math.max(startSec + 0.08, startSec + sceneSpan)));
+      }
       bestPick = {
         pooled: fallbackPooled,
         segment: { startSec, endSec, playbackRate: rate, cleanGap: false },

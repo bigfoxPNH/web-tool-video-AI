@@ -1,0 +1,11 @@
+services:
+  - type: web
+    name: ai-video-batch-tts-server
+    runtime: docker
+    plan: free
+    rootDir: tts-server
+    dockerfilePath: ./Dockerfile
+    healthCheckPath: /
+    envVars:
+      - key: PORT
+        value: 7860

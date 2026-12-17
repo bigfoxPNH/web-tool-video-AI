@@ -1,6 +1,6 @@
 # TASKS — Lộ trình phát triển `ai-video-batch-studio`
 
-Lộ trình dự án được tổ chức theo cấu trúc **7 Core MVP + 2 Nâng cao + Core v2.0 + 6 hạng mục Phase v2.1 → v3.0 + Phase v3.1 → v3.1.2 + Phase v4.0 → v4.2** (tổng cộng **22/22 task `[DONE]` — Hoàn tất mốc `v4.2.0`**), tuân thủ nghiêm ngặt kiến trúc **Client-Side Modular, Contract-Driven & Local-First** trong [AGENTS.md](../AGENTS.md) và [DATA-CONTRACT.md](./DATA-CONTRACT.md).
+Lộ trình dự án được tổ chức theo cấu trúc **7 Core MVP + 2 Nâng cao + Core v2.0 + 6 hạng mục Phase v2.1 → v3.0 + Phase v3.1 → v3.1.2 + Phase v4.0 → v4.3** (tổng cộng **24/24 task `[DONE]` — Hoàn tất mốc `v4.3.0`**), tuân thủ nghiêm ngặt kiến trúc **Client-Side Modular, Contract-Driven & Local-First** trong [AGENTS.md](../AGENTS.md) và [DATA-CONTRACT.md](./DATA-CONTRACT.md).
 
 ## Tổng quan trạng thái
 
@@ -28,6 +28,8 @@ Lộ trình dự án được tổ chức theo cấu trúc **7 Core MVP + 2 Nân
 | TASK-020 | Phase v4.0   | Content-Aware Cinema Engine: Deep Scene Quality, Script-Matched Zero-Repeat Montage & Zero-Stutter Render Pipeline                             | `[DONE]`   |
 | TASK-021 | Phase v4.1   | Precision TTS Word-Timing Sync, Clean Audio Mix & Broadcast Hook/Subtitle Polish                                                               | `[DONE]`   |
 | TASK-022 | Phase v4.2   | 1-Click Product-to-Batch Factory: Multi-Angle Script Generator & Per-Video Voice Rotation                                                      | `[DONE]`   |
+| TASK-023 | Phase v4.3   | Zero-Freeze Render Recovery, Resilient TTS Retry, Real-Time Subtitle Sync & Clean Sentence Factory                                             | `[DONE]`   |
+| TASK-024 | Phase v4.3   | Repo-Embedded Cloud TTS Server v2.1, Silent Auto-Connect & Minimalist User UI                                                                  | `[DONE]`   |
 
 ---
 
@@ -369,3 +371,26 @@ Lộ trình dự án được tổ chức theo cấu trúc **7 Core MVP + 2 Nân
   - **Giọng đọc riêng từng video (`src/adapters/proEditorCanvasAdapter.ts`, `aiVoiceCanvasAdapter.ts`, `webCodecsAdapter.ts`)**: Ưu tiên `const effectiveVoice = slot.voiceOverride ?? voiceConfig.voice`, giữ nguyên 100% mạch trộn âm thanh và `wordTimings` Karaoke của `TASK-019`/`TASK-021`.
   - **Store & Giao diện Nhà máy 1 chạm (`useBatchStudioStore.ts`, `UnifiedStudioPage.tsx`)**: Lưu bền vững `productBrief` trong `localStorage`, thêm các action `updateProductBrief`, `fillSampleProductBrief`, `generateBatchFromProductBrief`, `oneClickProduceBatch`, `updateScriptVoiceOverride`, bổ sung bảng thu gọn **"Nhà máy kịch bản & dựng hàng loạt (1-Click Factory)"** cùng Tag góc bán hàng và dropdown chọn giọng riêng trên từng card video.
   - **Kiểm thử & 5 cổng chất lượng**: Tạo `tests/services/productBatchFactoryService.test.ts` và mở rộng `tests/adapters/proEditorCanvasAdapter.test.ts` xác nhận `voiceOverride` gửi đúng giọng tới `ttsAdapter`; vượt qua đủ 5 cổng chất lượng (22/22 task — mốc `v4.2.0`).
+
+---
+
+### `[DONE]` TASK-023 — Zero-Freeze Render Recovery, Resilient TTS Retry, Real-Time Subtitle Sync & Clean Sentence Factory (Phase v4.2.1)
+
+- **Đầu vào**: 4 lỗi thực tế phát hiện khi test 1-Click Factory trên trình duyệt (cắt cụt câu giữa `productName`/USP, lỗi tạm thời `HTTP 500` / edge-tts 1006, trượt phụ đề khi phiên âm `Flyco`/`IPX7`, và đứng hình/lệch tiến độ `%` khi cắt quá nhiều cảnh trên video 30s).
+- **Đầu ra**:
+  - **Clean Sentence Factory (`src/services/productBatchFactoryService.ts`)**: Loại bỏ hoàn toàn cắt ngang số từ trên `productName`, USP và CTA; giữ trọn vẹn câu hoàn chỉnh kết thúc bằng dấu câu (`.`, `!`, `?`) và cân độ dài theo từng mốc `15s` / `30s` / `45s` bằng cách chọn số lượng USP & câu trải nghiệm trọn vẹn.
+  - **Resilient TTS Retry & Sentence-Scoped Alignment (`src/adapters/ttsAdapter.ts`)**: Tự động retry tối đa 2 lần (backoff `500ms`, `1200ms`, có thể override `retryDelayMs: 0` trong unit test) cho lỗi tạm thời (`HTTP 429/500/502/503/504`, lỗi mạng `TypeError`), tuyệt đối không retry `400/401/403/404`; nâng cấp `alignWordTimingsToOriginalScript()` ánh xạ **theo từng câu** (bám ranh giới câu & khoảng nghỉ) chống trượt các câu sau khi gặp `Flyco`/`3D`/`IPX7`, và thêm `calibrateWordTimingsToAudioDuration()` khớp sát `AudioBuffer.duration` thực tế.
+  - **Smooth Cinema Pacing, Timeline Sync & Zero-Freeze Stall Recovery (`src/services/smartEditPlanner.ts`, `src/adapters/proEditorCanvasAdapter.ts`)**: Giữ mật độ cảnh mượt cho video `30s` ở mức **6–8 cảnh** (`3.0s–4.5s`/cảnh, tổng thời lượng khớp `< 0.01s`); thêm `normalizeShotsToDuration()` đồng bộ `effectiveDurationSec` với độ dài TTS thực tế để `%` và `cảnh k/N` không bao giờ lệch; cấp 2 kênh `<video>` A/B độc lập cho mọi nguồn xuất hiện > 1 lần; thêm `ensureVideoPlaybackProgress()` tự gọi `play()` khi `paused/ended` và kéo `currentTime` khi drift > `0.45s`, kèm giới hạn chờ sẵn sàng `<= 250ms`.
+  - **Real-Time Karaoke Subtitle Sync (`src/adapters/browserCanvasAdapter.ts`, `src/adapters/proEditorCanvasAdapter.ts`)**: Khóa đồng hồ phụ đề vào đúng `ttsElapsedSec = Math.max(0, audioContext.currentTime - ttsStartAudioTime)` và thu gọn cụm Karaoke mặc định về **3–5 từ/cụm** để chữ chạy nhạy, bám sát tốc độ đọc tiếng Việt.
+  - **Kiểm thử & 5 cổng chất lượng**: Bổ sung unit test trong `tests/services/productBatchFactoryService.test.ts`, `tests/adapters/aiVoiceCanvasAdapter.test.ts`, `tests/services/smartEditPlanner.test.ts` và `tests/adapters/proEditorCanvasAdapter.test.ts`; vượt qua đủ 5 cổng chất lượng.
+
+---
+
+### `[DONE]` TASK-024 — Repo-Embedded Cloud TTS Server v2.1, Silent Auto-Connect & Minimalist User UI (Phase v4.3)
+
+- **Đầu vào**: Nhu cầu đóng gói sẵn máy chủ TTS tiếng Việt v2.1 ngay trong repo GitHub để deploy 1 chạm lên Render / Hugging Face Spaces, tự kết nối ngầm không cần API key hay cấu hình thủ công trên GitHub Pages, và tối giản tối đa giao diện Mục 3 cho người dùng phổ thông.
+- **Đầu ra**:
+  - **Repo-Embedded TTS Server v2.1 (`tts-server/`, `render.yaml`, `.prettierignore`)**: Đóng gói sẵn `tts_server.py` (FastAPI v2.1, CORS + Private Network Access, 6 giọng Hoài My / Nam Minh, `PRONUNCIATION_MAP` phiên âm chuẩn tiếng Việt, `asyncio.Lock()` + 4 lần retry bỏ `pitch` chống lỗi Edge-TTS `1006`, hỗ trợ `GET /`, `POST /v1/audio/speech`, `POST /v1/audio/speech-with-timings`), `requirements.txt`, `Dockerfile`, `render.yaml` Blueprint 1 chạm và `tts-server/README.md`.
+  - **Zero-Config Endpoint & Silent Auto-Connect (`src/domain/ttsConfig.ts`, `src/adapters/ttsAdapter.ts`, `.github/workflows/deploy-pages.yml`)**: Đọc biến công khai `VITE_PUBLIC_TTS_BASE_URL` (tuyệt đối không tạo/commit `.env`), truyền biến vào workflow deploy GitHub Pages, hỗ trợ chế độ không cần API Key cho cả server Cloud công khai của dự án lẫn `localhost/127.0.0.1`, và triển khai `autoConnectAndWakeTtsServer()` tự đánh thức ngầm và tự failover linh hoạt giữa Cloud HTTPS và `127.0.0.1:5050`.
+  - **Minimalist User UI (`useBatchStudioStore.ts`, `UnifiedStudioPage.tsx`)**: Tự động gọi ngầm `autoWakeTtsServer()` ngay khi mở studio; Mục 3 mặc định chỉ hiển thị trạng thái gọn (`Giọng AI sẵn sàng` / `Đang kết nối máy chủ giọng AI…`), dropdown 6 giọng Việt, thanh tốc độ đọc (`0.85x–1.5x`) và nút **Nghe thử giọng (3s)**, giấu toàn bộ thông số kỹ thuật vào nút thu gọn **`Cài đặt máy chủ / API riêng ▾`**.
+  - **Kiểm thử & 5 cổng chất lượng**: Bổ sung unit test cho `resolveDefaultTtsEndpoint()`, `isProjectPublicTtsUrl()` và failover 2 chiều của `autoConnectAndWakeTtsServer()` trong `tests/adapters/aiVoiceCanvasAdapter.test.ts`; vượt qua đủ 5 cổng chất lượng (24/24 task — mốc `v4.3.0`).

@@ -536,4 +536,34 @@ describe('smartEditPlanner', () => {
     expect(closeupShot!.qualityScore).toBeGreaterThanOrEqual(90);
     expect(closeupShot!.selectionReason).toContain('Cận cảnh sản phẩm');
   });
+
+  it('keeps 30s videos at smooth cinema shot density (6–8 shots) summing strictly to targetDurationSec (TASK-023)', () => {
+    const [plan] = buildUniqueEditPlans({
+      sourceDurationSec: 36,
+      seed: 2026,
+      scripts: [
+        {
+          ...FIXTURE_VIDEO_SCRIPTS[0]!,
+          slotIndex: 0,
+          targetDurationSec: 30,
+          contentText: [
+            'Còn chịu cảnh bất tiện mỗi sáng khi chưa biết Máy cạo râu Flyco 3D chống nước IPX7?',
+            'Nhìn cận cảnh thiết kế công nghệ: Đầu lưỡi kép 3D tự mài ôm sát mọi góc cạnh khuôn mặt.',
+            'Bật máy lướt thử thực tế: Chống nước toàn thân chuẩn IPX7 rửa trực tiếp dưới vòi nước.',
+            'Giải phóng áp lực mỗi sáng cho nam giới bận rộn, nổi bật với Pin sạc nhanh dùng tới 60 ngày kèm màn hình LED hiển thị thông minh.',
+            'Chốt ngay kẻo lỡ: Ưu đãi giảm 40% hôm nay, bấm ngay giỏ hàng góc trái.',
+          ].join(' '),
+        },
+      ],
+    });
+
+    expect(plan).toBeDefined();
+    expect(plan!.shots.length).toBeGreaterThanOrEqual(6);
+    expect(plan!.shots.length).toBeLessThanOrEqual(8);
+    expect(plan!.shots.every((shot) => shot.durationSec >= 3.0 && shot.durationSec <= 4.5)).toBe(
+      true,
+    );
+    const totalDuration = plan!.shots.reduce((sum, s) => sum + s.durationSec, 0);
+    expect(Math.abs(totalDuration - 30)).toBeLessThan(0.01);
+  });
 });

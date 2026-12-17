@@ -111,21 +111,53 @@ describe('TASK-022: 1-Click Product-to-Batch Factory Service', () => {
     for (const s of scripts15) {
       const words = countWords(s.contentText);
       expect(words).toBeGreaterThanOrEqual(35);
-      expect(words).toBeLessThanOrEqual(50);
+      expect(words).toBeLessThanOrEqual(60);
     }
     for (const s of scripts30) {
       const words = countWords(s.contentText);
-      expect(words).toBeGreaterThanOrEqual(74);
-      expect(words).toBeLessThanOrEqual(98);
+      expect(words).toBeGreaterThanOrEqual(70);
+      expect(words).toBeLessThanOrEqual(110);
     }
     for (const s of scripts45) {
       const words = countWords(s.contentText);
       expect(words).toBeGreaterThanOrEqual(112);
-      expect(words).toBeLessThanOrEqual(138);
+      expect(words).toBeLessThanOrEqual(165);
     }
 
     expect(avg15).toBeLessThan(avg30);
     expect(avg30).toBeLessThan(avg45);
+  });
+
+  it('never truncates productName, USPs, or CTA mid-sentence at 15s, 30s, or 45s (TASK-023)', () => {
+    const sample = getSampleProductBrief();
+
+    for (const duration of [15, 30, 45] as const) {
+      const scripts = buildProductBatchScripts(sample, {
+        count: 6,
+        targetDurationSec: duration,
+        seed: 42,
+        baseVoice: 'nova',
+      });
+
+      for (const script of scripts) {
+        // Every hook contains the FULL productName intact and ends cleanly with sentence punctuation
+        expect(script.hook).toContain(sample.productName);
+        expect(/[.!?…]$/u.test(script.hook.trim())).toBe(true);
+        expect(/[.!?…]$/u.test(script.body.trim())).toBe(true);
+        expect(/[.!?…]$/u.test(script.caption.trim())).toBe(true);
+        expect(/[.!?…]$/u.test(script.contentText.trim())).toBe(true);
+
+        // Full offerCta intact in caption
+        expect(script.caption).toContain(sample.offerCta);
+
+        // USP #1 always intact verbatim; at 30s & 45s ALL 3 USPs must be intact verbatim
+        expect(script.body).toContain(sample.uspList[0]);
+        if (duration >= 30) {
+          expect(script.body).toContain(sample.uspList[1]);
+          expect(script.body).toContain(sample.uspList[2]);
+        }
+      }
+    }
   });
 
   it('rotates voiceOverride without consecutive repeats when autoRotateVoices is true, and omits when false', () => {

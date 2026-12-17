@@ -33,11 +33,13 @@ import {
   type AiTone,
 } from '../../../adapters/scriptGeneratorAdapter';
 import {
+  autoConnectAndWakeTtsServer,
   checkLocalTtsHealth as probeLocalTtsHealth,
   ensureDecodableAudioBuffer,
   loadTtsSettings,
   saveTtsSettings,
   synthesizeSpeechWithTtsAdapter,
+  type AutoConnectTtsOptions,
 } from '../../../adapters/ttsAdapter';
 import {
   createAdapterRegistry,
@@ -77,6 +79,7 @@ import {
   type VoiceConfigContract,
 } from '../../../domain/contracts';
 import { createSampleScriptsCsv, parseScriptsCsv } from '../../../domain/csvScriptParser';
+import { resolveDefaultTtsEndpoint } from '../../../domain/ttsConfig';
 import {
   FIXTURE_BATCH_CONFIG,
   FIXTURE_SCRIPTS_IMPORT_JSON,
@@ -1205,6 +1208,65 @@ export const batchStudioActions = {
       setState({ localTtsHealth: nextHealth });
     }
     return nextHealth;
+  },
+
+  /**
+   * Silently probes & wakes the zero-config TTS server on Studio mount (TASK-024),
+   * automatically switching between Cloud HTTPS and local `127.0.0.1:5050` when needed.
+   */
+  async autoWakeTtsServer(options?: AutoConnectTtsOptions): Promise<LocalTtsHealthState> {
+    const voiceConfig = { ...DEFAULT_VOICE_CONFIG, ...state.config.voiceConfig };
+    if (voiceConfig.providerMode === 'byok-cloud') {
+      return state.localTtsHealth;
+    }
+
+    const token = ++ttsHealthToken;
+    setState({
+      localTtsHealth: {
+        status: 'checking',
+        hostLabel: extractHostLabel(voiceConfig.localBaseUrl),
+        voices: state.localTtsHealth.voices,
+        error: null,
+      },
+    });
+
+    const result = await autoConnectAndWakeTtsServer(voiceConfig.localBaseUrl, options);
+    const nextHealth: LocalTtsHealthState = result.ok
+      ? {
+          status: 'connected',
+          hostLabel: extractHostLabel(result.activeBaseUrl),
+          voices: result.voices,
+          error: null,
+        }
+      : {
+          status: 'disconnected',
+          hostLabel: extractHostLabel(result.activeBaseUrl),
+          voices: [],
+          error: result.error ?? 'Chưa kết nối được máy chủ giọng đọc AI.',
+        };
+
+    if (token === ttsHealthToken) {
+      if (result.ok && result.activeBaseUrl !== voiceConfig.localBaseUrl) {
+        const syncedVoiceConfig: VoiceConfigContract = {
+          ...voiceConfig,
+          providerMode: 'local-free',
+          localBaseUrl: result.activeBaseUrl,
+        };
+        saveTtsSettings(syncedVoiceConfig);
+        commitInputs({ config: { ...state.config, voiceConfig: syncedVoiceConfig } });
+      }
+      setState({ localTtsHealth: nextHealth });
+    }
+    return nextHealth;
+  },
+
+  resetTtsToDefaultEndpoint(): void {
+    const resolved = resolveDefaultTtsEndpoint();
+    batchStudioActions.updateVoiceConfig({
+      providerMode: resolved.providerMode,
+      localBaseUrl: resolved.baseUrl,
+    });
+    void batchStudioActions.autoWakeTtsServer();
   },
 
   async previewTtsVoice(options?: {

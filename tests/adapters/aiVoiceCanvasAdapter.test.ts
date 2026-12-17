@@ -17,6 +17,8 @@ import {
   TTS_SETTINGS_LOCAL_KEY,
   TtsAdapterError,
   alignWordTimingsToOriginalScript,
+  autoConnectAndWakeTtsServer,
+  calibrateWordTimingsToAudioDuration,
   checkLocalTtsHealth,
   createSilentWavBuffer,
   ensureDecodableAudioBuffer,
@@ -36,6 +38,7 @@ import {
   createAdapterRegistry,
 } from '../../src/adapters/videoRenderAdapter';
 import { CONTRACT_VERSION, DEFAULT_VOICE_CONFIG } from '../../src/domain/contracts';
+import { isProjectPublicTtsUrl, resolveDefaultTtsEndpoint } from '../../src/domain/ttsConfig';
 import {
   FIXTURE_BATCH_CONFIG,
   FIXTURE_SOURCE_ASSET,
@@ -1001,6 +1004,207 @@ describe('TASK-009: ttsAdapter & AiVoiceCanvasAdapter', () => {
       ]);
       expect(result.audioData.byteLength).toBe(mp3Bytes.byteLength);
       expect(result.wordTimings).toBeUndefined();
+    });
+  });
+
+  describe('TASK-023: Resilient TTS Retry, Sentence-Scoped Alignment & Audio Duration Calibration', () => {
+    it('retries automatically on transient HTTP 500 (attempt 1 -> 500, attempt 2 -> 200) and never retries HTTP 400/401/403', async () => {
+      const mp3Bytes = new Uint8Array([0x49, 0x44, 0x33, 0x03, 0x00, 0x00, 0x00, 0x00]);
+      const audioBase64 = btoa(String.fromCharCode(...mp3Bytes));
+
+      let attempts = 0;
+      const flakyFetch = vi.fn<typeof fetch>(async () => {
+        attempts += 1;
+        if (attempts === 1) {
+          return new Response(JSON.stringify({ detail: 'ConnectionClosedBeforeAudio 1006' }), {
+            status: 500,
+          });
+        }
+        return new Response(
+          JSON.stringify({
+            audioBase64,
+            mimeType: 'audio/mpeg',
+            durationSec: 2.0,
+            timings: [
+              { text: 'Xin', startSec: 0, endSec: 0.5 },
+              { text: 'chào', startSec: 0.5, endSec: 1.2 },
+            ],
+          }),
+          { status: 200, headers: { 'Content-Type': 'application/json' } },
+        );
+      });
+
+      const result = await synthesizeSpeechWithTtsAdapter({
+        input: 'Xin chào',
+        providerMode: 'local-free',
+        localBaseUrl: 'http://127.0.0.1:5050/v1',
+        storageOverride: createFakeStorage(),
+        fetchImpl: flakyFetch,
+        fallbackMode: 'never',
+        retryDelayMs: 0,
+      });
+
+      expect(attempts).toBe(2);
+      expect(result.audioData.byteLength).toBe(mp3Bytes.byteLength);
+      expect(result.wordTimings).toHaveLength(2);
+
+      // Non-retryable 401 must fail immediately without retry
+      let authAttempts = 0;
+      const authFetch = vi.fn<typeof fetch>(async () => {
+        authAttempts += 1;
+        return new Response(JSON.stringify({ error: { message: 'Invalid key' } }), { status: 401 });
+      });
+      await expect(
+        synthesizeSpeechWithTtsAdapter({
+          input: 'Test auth fail',
+          providerMode: 'byok-cloud',
+          provider: { baseUrl: 'https://api.openai.com/v1', apiKey: 'sk-bad' },
+          storageOverride: createFakeStorage(),
+          fetchImpl: authFetch,
+          fallbackMode: 'never',
+          retryDelayMs: 0,
+        }),
+      ).rejects.toMatchObject({ code: 'auth', status: 401, retryable: false });
+      expect(authAttempts).toBe(1);
+    });
+
+    it('keeps Flyco/IPX7 phonetic expansion scoped inside sentence 1 without drifting sentence 2, and calibrates to decoded audio duration', () => {
+      // Sentence 1 expands "Flyco" (2 tokens) + "IPX7" (4 tokens) = 9 spoken tokens (0.0s..2.5s),
+      // followed by a natural sentence pause (2.5s..2.9s), then Sentence 2 (2.9s..4.4s, 5 exact tokens).
+      const rawTimings = [
+        { text: 'máy', startSec: 0.0, endSec: 0.25 },
+        { text: 'flai', startSec: 0.25, endSec: 0.5 },
+        { text: 'cô', startSec: 0.5, endSec: 0.75 },
+        { text: 'chống', startSec: 0.75, endSec: 1.05 },
+        { text: 'nước', startSec: 1.05, endSec: 1.35 },
+        { text: 'ai', startSec: 1.35, endSec: 1.6 },
+        { text: 'pi', startSec: 1.6, endSec: 1.9 },
+        { text: 'ích', startSec: 1.9, endSec: 2.2 },
+        { text: 'bảy', startSec: 2.2, endSec: 2.5 },
+        // Sentence 2 starts cleanly at 2.9s
+        { text: 'cạo', startSec: 2.9, endSec: 3.2 },
+        { text: 'rất', startSec: 3.2, endSec: 3.5 },
+        { text: 'êm', startSec: 3.5, endSec: 3.8 },
+        { text: 'mỗi', startSec: 3.8, endSec: 4.1 },
+        { text: 'sáng', startSec: 4.1, endSec: 4.4 },
+      ];
+
+      const originalScript = 'Máy Flyco chống nước IPX7. Cạo rất êm mỗi sáng.';
+      const aligned = alignWordTimingsToOriginalScript(rawTimings, originalScript);
+
+      expect(aligned.map((w) => w.text)).toEqual([
+        'Máy',
+        'Flyco',
+        'chống',
+        'nước',
+        'IPX7.',
+        'Cạo',
+        'rất',
+        'êm',
+        'mỗi',
+        'sáng.',
+      ]);
+      // Sentence 2 ("Cạo".."sáng.") must stay locked to its exact 2.9s..4.4s real spoken window (zero drift!)
+      expect(aligned[5]!.text).toBe('Cạo');
+      expect(aligned[5]!.startSec).toBeCloseTo(2.9, 2);
+      expect(aligned[9]!.text).toBe('sáng.');
+      expect(aligned[9]!.endSec).toBeCloseTo(4.4, 2);
+
+      // Calibrating to real decoded MP3 duration (e.g. 5.5s vs 4.4s) stretches smoothly to end at 5.5s
+      const calibrated = calibrateWordTimingsToAudioDuration(aligned, 5.5);
+      expect(calibrated).toHaveLength(aligned.length);
+      expect(calibrated[0]!.startSec).toBe(0);
+      expect(calibrated.at(-1)!.endSec).toBeCloseTo(5.5, 2);
+      expect(calibrated[5]!.startSec).toBeCloseTo(2.9 * (5.5 / 4.4), 2);
+    });
+  });
+
+  describe('TASK-024: Repo-Embedded Cloud TTS Auto-Connect & Endpoint Resolution', () => {
+    it('resolves default TTS endpoint cleanly between public cloud and local-free', () => {
+      const localDefault = resolveDefaultTtsEndpoint('');
+      expect(localDefault).toEqual({
+        baseUrl: 'http://127.0.0.1:5050/v1',
+        providerMode: 'local-free',
+        isPublicCloud: false,
+      });
+
+      const cloudDefault = resolveDefaultTtsEndpoint('https://demo-tts.onrender.com/v1');
+      expect(cloudDefault).toEqual({
+        baseUrl: 'https://demo-tts.onrender.com/v1',
+        providerMode: 'local-free',
+        isPublicCloud: true,
+      });
+
+      expect(
+        isProjectPublicTtsUrl(
+          'https://demo-tts.onrender.com/v1/audio/speech',
+          'https://demo-tts.onrender.com/v1',
+        ),
+      ).toBe(true);
+      expect(
+        isProjectPublicTtsUrl('https://api.openai.com/v1', 'https://demo-tts.onrender.com/v1'),
+      ).toBe(false);
+    });
+
+    it('autoConnectAndWakeTtsServer fails over seamlessly between Cloud HTTPS and Local 127.0.0.1:5050', async () => {
+      // Case 1: Cloud server is offline -> automatically connects to running local 127.0.0.1:5050
+      const probedOrigins1: string[] = [];
+      const cloudDownLocalUpFetch = vi.fn<typeof fetch>(async (url) => {
+        const str = String(url);
+        probedOrigins1.push(str);
+        if (str.startsWith('https://demo-tts.onrender.com')) {
+          throw new TypeError('Cloud sleeping / unreachable');
+        }
+        return new Response(
+          JSON.stringify({
+            status: 'ok',
+            version: 2.1,
+            supportsTimings: true,
+            voices: ['nova', 'shimmer', 'alloy', 'onyx', 'echo', 'fable'],
+          }),
+          { status: 200, headers: { 'Content-Type': 'application/json' } },
+        );
+      });
+
+      const fallbackLocal = await autoConnectAndWakeTtsServer('https://demo-tts.onrender.com/v1', {
+        publicCloudBaseUrl: 'https://demo-tts.onrender.com/v1',
+        localBaseUrl: 'http://127.0.0.1:5050/v1',
+        fetchImpl: cloudDownLocalUpFetch,
+      });
+      expect(fallbackLocal.ok).toBe(true);
+      expect(fallbackLocal.source).toBe('local');
+      expect(fallbackLocal.activeBaseUrl).toBe('http://127.0.0.1:5050/v1');
+      expect(fallbackLocal.voices).toHaveLength(6);
+      expect(probedOrigins1).toEqual(['https://demo-tts.onrender.com/', 'http://127.0.0.1:5050/']);
+
+      // Case 2: Local 127.0.0.1:5050 is not running -> automatically wakes & switches to Cloud HTTPS
+      const probedOrigins2: string[] = [];
+      const localDownCloudUpFetch = vi.fn<typeof fetch>(async (url) => {
+        const str = String(url);
+        probedOrigins2.push(str);
+        if (str.startsWith('http://127.0.0.1:5050')) {
+          throw new TypeError('Connection refused');
+        }
+        return new Response(
+          JSON.stringify({
+            status: 'ok',
+            version: 2.1,
+            supportsTimings: true,
+            voices: ['nova', 'onyx'],
+          }),
+          { status: 200, headers: { 'Content-Type': 'application/json' } },
+        );
+      });
+
+      const fallbackCloud = await autoConnectAndWakeTtsServer('http://127.0.0.1:5050/v1', {
+        publicCloudBaseUrl: 'https://demo-tts.onrender.com/v1',
+        localBaseUrl: 'http://127.0.0.1:5050/v1',
+        fetchImpl: localDownCloudUpFetch,
+      });
+      expect(fallbackCloud.ok).toBe(true);
+      expect(fallbackCloud.source).toBe('public-cloud');
+      expect(fallbackCloud.activeBaseUrl).toBe('https://demo-tts.onrender.com/v1');
+      expect(probedOrigins2).toEqual(['http://127.0.0.1:5050/', 'https://demo-tts.onrender.com/']);
     });
   });
 });
