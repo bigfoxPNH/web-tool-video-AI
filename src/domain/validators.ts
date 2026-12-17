@@ -17,12 +17,14 @@ import {
   CONTRACT_VERSION,
   DEFAULT_BATCH_CONFIG,
   DEFAULT_BGM_CONFIG,
+  DEFAULT_BRAND_KIT,
   DEFAULT_OVERLAY_STYLE,
   DEFAULT_VOICE_CONFIG,
   EDIT_STYLE_PRESETS,
   FRAME_RATES,
   JOB_STATUSES,
   LIMITS,
+  LOGO_POSITIONS,
   OUTPUT_FORMATS,
   OVERLAY_BACKDROP_STYLES,
   OVERLAY_POSITIONS,
@@ -37,8 +39,10 @@ import {
   type BatchConfigContract,
   type BatchManifestContract,
   type BgmConfigContract,
+  type BrandKitContract,
   type ColorGradePreset,
   type JobStatus,
+  type LogoPosition,
   type OverlayBackdropStyle,
   type OverlayStyle,
   type RenderJobContract,
@@ -407,6 +411,111 @@ export function validateBgmConfig(
   }));
 }
 
+export function validateBrandKitContract(
+  input: unknown,
+  path = 'config.brandKit',
+): ValidationResult<BrandKitContract> {
+  const c = new IssueCollector();
+  if (input === undefined || input === null) {
+    return c.result(() => ({ ...DEFAULT_BRAND_KIT }));
+  }
+  if (!isRecord(input)) {
+    c.error(path, 'type', 'brandKit phải là một object hợp lệ.');
+    return c.result(() => ({ ...DEFAULT_BRAND_KIT }));
+  }
+
+  const {
+    logoEnabled = DEFAULT_BRAND_KIT.logoEnabled,
+    logoFileName = DEFAULT_BRAND_KIT.logoFileName ?? null,
+    logoPosition = DEFAULT_BRAND_KIT.logoPosition,
+    logoOpacity = DEFAULT_BRAND_KIT.logoOpacity,
+    logoScalePct = DEFAULT_BRAND_KIT.logoScalePct,
+    endCardEnabled = DEFAULT_BRAND_KIT.endCardEnabled,
+    endCardDurationSec = DEFAULT_BRAND_KIT.endCardDurationSec,
+    endCardHeadline = DEFAULT_BRAND_KIT.endCardHeadline,
+    endCardSubtext = DEFAULT_BRAND_KIT.endCardSubtext,
+    endCardAccentColor = DEFAULT_BRAND_KIT.endCardAccentColor,
+  } = input;
+
+  if (typeof logoEnabled !== 'boolean') {
+    c.error(`${path}.logoEnabled`, 'type', 'brandKit.logoEnabled phải là boolean.');
+  }
+  if (logoFileName !== null && logoFileName !== undefined) {
+    checkText(
+      c,
+      `${path}.logoFileName`,
+      logoFileName,
+      LIMITS.maxFileNameLength,
+      'Tên file logo',
+      true,
+    );
+  }
+  checkEnum(c, `${path}.logoPosition`, logoPosition, LOGO_POSITIONS, 'Vị trí logo watermark');
+  checkNumber(
+    c,
+    `${path}.logoOpacity`,
+    logoOpacity,
+    LIMITS.minLogoOpacity,
+    LIMITS.maxLogoOpacity,
+    'Độ mờ logo',
+  );
+  checkNumber(
+    c,
+    `${path}.logoScalePct`,
+    logoScalePct,
+    LIMITS.minLogoScalePct,
+    LIMITS.maxLogoScalePct,
+    'Kích thước logo (%)',
+  );
+  if (typeof endCardEnabled !== 'boolean') {
+    c.error(`${path}.endCardEnabled`, 'type', 'brandKit.endCardEnabled phải là boolean.');
+  }
+  checkNumber(
+    c,
+    `${path}.endCardDurationSec`,
+    endCardDurationSec,
+    LIMITS.minEndCardDurationSec,
+    LIMITS.maxEndCardDurationSec,
+    'Thời lượng End-Card (giây)',
+  );
+  checkText(
+    c,
+    `${path}.endCardHeadline`,
+    endCardHeadline,
+    LIMITS.maxEndCardHeadlineLength,
+    'Tiêu đề End-Card',
+    endCardEnabled === true,
+  );
+  checkText(
+    c,
+    `${path}.endCardSubtext`,
+    endCardSubtext,
+    LIMITS.maxEndCardSubtextLength,
+    'Mô tả phụ End-Card',
+  );
+  if (!isString(endCardAccentColor) || !HEX_COLOR_RE.test(endCardAccentColor)) {
+    c.error(
+      `${path}.endCardAccentColor`,
+      'format',
+      'Màu nhấn End-Card phải ở dạng mã hex (#fff hoặc #ffffff).',
+    );
+  }
+
+  return c.result(() => ({
+    logoEnabled: logoEnabled as boolean,
+    logoFileName:
+      logoFileName === null || logoFileName === undefined ? null : (logoFileName as string).trim(),
+    logoPosition: logoPosition as LogoPosition,
+    logoOpacity: logoOpacity as number,
+    logoScalePct: logoScalePct as number,
+    endCardEnabled: endCardEnabled as boolean,
+    endCardDurationSec: endCardDurationSec as number,
+    endCardHeadline: (endCardHeadline as string).trim(),
+    endCardSubtext: (endCardSubtext as string).trim(),
+    endCardAccentColor: endCardAccentColor as string,
+  }));
+}
+
 export function validateBatchConfigContract(
   input: unknown,
   source: Pick<SourceAssetContract, 'durationSec'> | null = null,
@@ -431,6 +540,7 @@ export function validateBatchConfigContract(
     enableSpeedRamp = DEFAULT_BATCH_CONFIG.enableSpeedRamp ?? true,
     voiceConfig,
     bgmConfig,
+    brandKit,
   } = input;
 
   const countOk = checkInt(
@@ -480,6 +590,9 @@ export function validateBatchConfigContract(
   const bgmResult = validateBgmConfig(bgmConfig, `${path}.bgmConfig`);
   c.merge(bgmResult.ok ? bgmResult.warnings : bgmResult.issues);
 
+  const brandKitResult = validateBrandKitContract(brandKit, `${path}.brandKit`);
+  c.merge(brandKitResult.ok ? brandKitResult.warnings : brandKitResult.issues);
+
   if (source && durationOk) {
     if (countOk && strategyOk && segmentStrategy !== 'random-seeded') {
       const requiredSec = videoCount * clipDurationSec;
@@ -506,6 +619,7 @@ export function validateBatchConfigContract(
     enableSpeedRamp: enableSpeedRamp as boolean,
     voiceConfig: (voiceResult as Extract<typeof voiceResult, { ok: true }>).value,
     bgmConfig: (bgmResult as Extract<typeof bgmResult, { ok: true }>).value,
+    brandKit: (brandKitResult as Extract<typeof brandKitResult, { ok: true }>).value,
   }));
 }
 
@@ -917,8 +1031,15 @@ function validateSceneShot(
     c.error(path, 'type', 'Cảnh dựng phải là một object hợp lệ.');
     return c.result(() => input as never);
   }
-  const { sourceStartSec, sourceEndSec, durationSec, playbackRate, transitionIn, motionEffect } =
-    input;
+  const {
+    sourceStartSec,
+    sourceEndSec,
+    durationSec,
+    playbackRate,
+    transitionIn,
+    motionEffect,
+    roleTag,
+  } = input;
   const startOk = checkNumber(
     c,
     `${path}.sourceStartSec`,
@@ -953,6 +1074,9 @@ function validateSceneShot(
   );
   checkEnum(c, `${path}.transitionIn`, transitionIn, SHOT_TRANSITIONS, 'Kiểu chuyển cảnh');
   checkEnum(c, `${path}.motionEffect`, motionEffect, SHOT_MOTION_EFFECTS, 'Hiệu ứng chuyển động');
+  if (roleTag !== undefined) {
+    checkEnum(c, `${path}.roleTag`, roleTag, ANALYZED_SCENE_ROLE_TAGS, 'Nhãn vai trò cảnh');
+  }
   if (startOk && endOk && sourceEndSec <= sourceStartSec) {
     c.error(`${path}.sourceEndSec`, 'range', 'Mốc cuối cảnh phải lớn hơn mốc đầu cảnh.');
   }
@@ -963,6 +1087,7 @@ function validateSceneShot(
     playbackRate: playbackRate as number,
     transitionIn: transitionIn as SceneShotContract['transitionIn'],
     motionEffect: motionEffect as SceneShotContract['motionEffect'],
+    ...(roleTag !== undefined ? { roleTag: roleTag as AnalyzedSceneRoleTag } : {}),
   }));
 }
 

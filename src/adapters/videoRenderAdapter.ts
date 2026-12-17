@@ -28,6 +28,8 @@ export interface RenderRequest {
   source: Blob;
   /** Optional local `.mp3`/`.wav` background music Blob shared across the batch (TASK-014). */
   bgmSource?: Blob | null;
+  /** Optional local `.png`/`.webp` brand watermark logo Blob (TASK-015). */
+  logoSource?: Blob | null;
   /** Optional source analysis result used for audio auto-ducking windows (TASK-014). */
   sourceAnalysis?: SourceAnalysisContract | null;
   signal: AbortSignal;

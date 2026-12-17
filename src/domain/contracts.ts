@@ -49,6 +49,9 @@ export const ANALYZED_SCENE_ROLE_TAGS = [
 ] as const;
 export type AnalyzedSceneRoleTag = (typeof ANALYZED_SCENE_ROLE_TAGS)[number];
 
+export const LOGO_POSITIONS = ['top-left', 'top-right', 'bottom-left', 'bottom-right'] as const;
+export type LogoPosition = (typeof LOGO_POSITIONS)[number];
+
 export const TTS_VOICES = ['alloy', 'nova', 'shimmer', 'echo', 'onyx'] as const;
 export type TtsVoice = (typeof TTS_VOICES)[number];
 
@@ -134,6 +137,14 @@ export const LIMITS = {
   minSpeechRate: 0.5,
   maxSpeechRate: 2,
   maxBgmFadeOutSec: 10,
+  minLogoOpacity: 0.1,
+  maxLogoOpacity: 1,
+  minLogoScalePct: 6,
+  maxLogoScalePct: 25,
+  minEndCardDurationSec: 1.5,
+  maxEndCardDurationSec: 3,
+  maxEndCardHeadlineLength: 80,
+  maxEndCardSubtextLength: 140,
 } as const;
 
 // ─── 1. SourceAssetContract ───────────────────────────────────────────────────
@@ -215,6 +226,25 @@ export interface BgmConfigContract {
   fadeOutSec: number;
 }
 
+/** Optional Brand Kit Watermark Logo & CTA End-Card configuration (TASK-015). */
+export interface BrandKitContract {
+  logoEnabled: boolean;
+  /** File name of the local PNG/WebP logo persisted in session/IndexedDB (never base64 in localStorage). */
+  logoFileName?: string | null;
+  logoPosition: LogoPosition;
+  /** Watermark opacity in [0.1, 1.0] (default `0.75`). */
+  logoOpacity: number;
+  /** Logo width as % of output frame width in [6, 25] (default `14`). */
+  logoScalePct: number;
+  endCardEnabled: boolean;
+  /** End-card display duration in [1.5, 3.0] seconds (default `2.0`). */
+  endCardDurationSec: number;
+  endCardHeadline: string;
+  endCardSubtext: string;
+  /** CSS hex color for the CTA pill/accent (`#rgb` or `#rrggbb`, default `'#FF4D4F'`). */
+  endCardAccentColor: string;
+}
+
 /** Global production configuration for one batch run. */
 export interface BatchConfigContract {
   /** Number of output videos to produce. */
@@ -237,6 +267,8 @@ export interface BatchConfigContract {
   voiceConfig?: VoiceConfigContract;
   /** Optional background music & auto-ducking mastering config (TASK-014). */
   bgmConfig?: BgmConfigContract;
+  /** Optional brand watermark logo & CTA end-card configuration (TASK-015). */
+  brandKit?: BrandKitContract;
 }
 
 // ─── 3. VideoScriptItem ───────────────────────────────────────────────────────
@@ -288,6 +320,8 @@ export interface SceneShotContract {
   playbackRate: number;
   transitionIn: ShotTransition;
   motionEffect: ShotMotionEffect;
+  /** Optional analyzed scene role tag for Visual Shot Timeline badges (TASK-015). */
+  roleTag?: AnalyzedSceneRoleTag;
 }
 
 export interface PlannedCaptionContract {
@@ -475,6 +509,19 @@ export const DEFAULT_BGM_CONFIG: Readonly<BgmConfigContract> = Object.freeze({
   fadeOutSec: 1.5,
 });
 
+export const DEFAULT_BRAND_KIT: Readonly<BrandKitContract> = Object.freeze({
+  logoEnabled: false,
+  logoFileName: null,
+  logoPosition: 'top-left',
+  logoOpacity: 0.75,
+  logoScalePct: 14,
+  endCardEnabled: false,
+  endCardDurationSec: 2.0,
+  endCardHeadline: 'Đặt mua ngay hôm nay!',
+  endCardSubtext: 'Bấm vào giỏ hàng hoặc liên kết bên dưới',
+  endCardAccentColor: '#FF4D4F',
+});
+
 export const DEFAULT_BATCH_CONFIG: Readonly<BatchConfigContract> = Object.freeze({
   videoCount: 3,
   clipDurationSec: 6,
@@ -488,6 +535,7 @@ export const DEFAULT_BATCH_CONFIG: Readonly<BatchConfigContract> = Object.freeze
   enableSpeedRamp: true,
   voiceConfig: DEFAULT_VOICE_CONFIG,
   bgmConfig: DEFAULT_BGM_CONFIG,
+  brandKit: DEFAULT_BRAND_KIT,
 });
 
 export function createEmptyVideoScriptItem(slotIndex: number): VideoScriptItem {

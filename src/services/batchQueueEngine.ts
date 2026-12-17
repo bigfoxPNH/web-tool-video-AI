@@ -24,6 +24,7 @@ import type {
   ValidatedBatchManifest,
 } from '../domain/contracts';
 import { assertValidatedManifest } from '../domain/validators';
+import { acquireScreenWakeLock } from './wakeLockService';
 
 // ─── Pure Segment Planning ────────────────────────────────────────────────────
 
@@ -115,6 +116,7 @@ export class BatchQueueEngine {
   private manifest: ValidatedBatchManifest | null = null;
   private source: Blob | null = null;
   private bgmSource: Blob | null = null;
+  private logoSource: Blob | null = null;
   private sourceAnalysis: SourceAnalysisContract | null = null;
   private controller: AbortController | null = null;
 
@@ -156,7 +158,11 @@ export class BatchQueueEngine {
   load(
     manifest: ValidatedBatchManifest,
     source: Blob,
-    options: { bgmSource?: Blob | null; sourceAnalysis?: SourceAnalysisContract | null } = {},
+    options: {
+      bgmSource?: Blob | null;
+      logoSource?: Blob | null;
+      sourceAnalysis?: SourceAnalysisContract | null;
+    } = {},
   ): QueueSnapshot {
     assertValidatedManifest(manifest);
     if (this.isRunning) {
@@ -169,6 +175,7 @@ export class BatchQueueEngine {
     this.manifest = manifest;
     this.source = source;
     this.bgmSource = options.bgmSource ?? null;
+    this.logoSource = options.logoSource ?? null;
     this.sourceAnalysis = options.sourceAnalysis ?? null;
     this.outputs.clear();
 
@@ -213,21 +220,30 @@ export class BatchQueueEngine {
     const startedAt = this.opts.now().toISOString();
     this.emit({ ...this.snapshot, status: 'running' });
 
-    const pendingIds = this.snapshot.jobs.filter((j) => j.status === 'queued').map((j) => j.id);
-    const workerCount = Math.max(
-      1,
-      Math.min(this.opts.concurrency, this.adapter.capabilities.maxConcurrency, pendingIds.length),
-    );
+    const wakeLock = await acquireScreenWakeLock();
+    try {
+      const pendingIds = this.snapshot.jobs.filter((j) => j.status === 'queued').map((j) => j.id);
+      const workerCount = Math.max(
+        1,
+        Math.min(
+          this.opts.concurrency,
+          this.adapter.capabilities.maxConcurrency,
+          pendingIds.length,
+        ),
+      );
 
-    const runWorker = async () => {
-      for (let jobId = pendingIds.shift(); jobId !== undefined; jobId = pendingIds.shift()) {
-        if (controller.signal.aborted) break;
-        await this.processJob(jobId, manifest, source, controller.signal);
+      const runWorker = async () => {
+        for (let jobId = pendingIds.shift(); jobId !== undefined; jobId = pendingIds.shift()) {
+          if (controller.signal.aborted) break;
+          await this.processJob(jobId, manifest, source, controller.signal);
+        }
+      };
+
+      if (pendingIds.length > 0) {
+        await Promise.all(Array.from({ length: workerCount }, runWorker));
       }
-    };
-
-    if (pendingIds.length > 0) {
-      await Promise.all(Array.from({ length: workerCount }, runWorker));
+    } finally {
+      await wakeLock.release();
     }
 
     const cancelled = controller.signal.aborted;
@@ -317,6 +333,7 @@ export class BatchQueueEngine {
     this.manifest = null;
     this.source = null;
     this.bgmSource = null;
+    this.logoSource = null;
     this.sourceAnalysis = null;
     this.outputs.clear();
     this.emit(IDLE_SNAPSHOT);
@@ -358,6 +375,7 @@ export class BatchQueueEngine {
           editPlan: manifest.editPlans?.[slot.slotIndex],
           source,
           bgmSource: this.bgmSource,
+          logoSource: this.logoSource,
           sourceAnalysis: this.sourceAnalysis,
           signal,
           onProgress: (ratio, stageLabel) => {

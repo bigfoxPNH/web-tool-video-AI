@@ -3,6 +3,7 @@ import {
   DownloadOutlined,
   EyeOutlined,
   FileDoneOutlined,
+  FileZipOutlined,
   HistoryOutlined,
   ReloadOutlined,
 } from '@ant-design/icons';
@@ -44,6 +45,7 @@ const STATUS_COLOR: Record<JobStatus, string> = {
 export default function ExportHistoryPage() {
   const { message } = AntApp.useApp();
   const history = useBatchStudioStore((s) => s.history);
+  const zipExporting = useBatchStudioStore((s) => s.zipExporting);
   const [preview, setPreview] = useState<{ title: string; url: string } | null>(null);
 
   useEffect(() => {
@@ -204,7 +206,22 @@ export default function ExportHistoryPage() {
                   </Space>
                 }
                 extra={
-                  <Space size="small">
+                  <Space size="small" wrap>
+                    <Button
+                      size="small"
+                      type="primary"
+                      icon={<FileZipOutlined />}
+                      loading={zipExporting}
+                      disabled={entry.summary.completed === 0 || zipExporting}
+                      onClick={() => {
+                        void batchStudioActions.downloadHistoryEntryZip(entry).then((res) => {
+                          if (res.ok) void message.success(res.message);
+                          else void message.error(res.message);
+                        });
+                      }}
+                    >
+                      Tải toàn bộ lô (.ZIP)
+                    </Button>
                     <Button
                       size="small"
                       icon={<FileDoneOutlined />}

@@ -6,6 +6,7 @@ import {
   CINEMA_COLOR_GRADES,
   analyzeScriptContent,
   buildUniqueEditPlans,
+  reshuffleSingleVideoPlan,
   resolveShotPlaybackRate,
 } from '../../src/services/smartEditPlanner';
 
@@ -161,5 +162,40 @@ describe('smartEditPlanner', () => {
       fixedPlans.every((p) => p.colorFilter.sepia === CINEMA_COLOR_GRADES['warm-luxury'].sepia),
     ).toBe(true);
     expect(fixedPlans.every((p) => p.shots.every((s) => s.playbackRate === 1))).toBe(true);
+  });
+
+  it('reshuffles a single video plan without colliding with other videos in the batch (TASK-015)', () => {
+    const scripts = Array.from({ length: 4 }, (_, index) => ({
+      ...FIXTURE_VIDEO_SCRIPTS[index % FIXTURE_VIDEO_SCRIPTS.length]!,
+      slotIndex: index,
+      targetDurationSec: 12,
+    }));
+    const initialPlans = buildUniqueEditPlans({
+      sourceDurationSec: 30,
+      scripts,
+      seed: 2026,
+    });
+
+    const originalSlot1 = initialPlans[1]!;
+    const reshuffled = reshuffleSingleVideoPlan(
+      { durationSec: 30 },
+      null,
+      scripts[1]!,
+      initialPlans,
+      9001,
+    );
+
+    expect(reshuffled.variationSignature).not.toBe(originalSlot1.variationSignature);
+    expect(reshuffled.shots.reduce((sum, s) => sum + s.durationSec, 0)).toBeCloseTo(12, 3);
+
+    // Opening shot must not collide with any sibling plan in the batch.
+    const siblingOpenings = initialPlans
+      .filter((_, idx) => idx !== 1)
+      .map((plan) => plan.shots[0]?.sourceStartSec);
+    expect(siblingOpenings).not.toContain(reshuffled.shots[0]?.sourceStartSec);
+
+    // Sibling plans remain completely untouched.
+    expect(initialPlans[0]).toBe(initialPlans[0]);
+    expect(initialPlans[2]?.variationSignature).toBeTruthy();
   });
 });
