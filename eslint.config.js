@@ -26,6 +26,8 @@ const UI_FORBIDDEN = [
       '**/adapters/proEditorCanvasAdapter.ts',
       '**/services/smartEditPlanner',
       '**/services/smartEditPlanner.ts',
+      '**/services/sourceVideoAnalyzer',
+      '**/services/sourceVideoAnalyzer.ts',
     ],
     message: 'UI layer must not touch services/adapters. Go through the store (state/).',
   },

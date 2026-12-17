@@ -83,11 +83,7 @@ export default function StudioShell() {
           >
             Lịch sử xuất
           </Button>
-          <Button
-            ghost
-            icon={<SettingOutlined />}
-            onClick={() => setDrawer('settings')}
-          >
+          <Button ghost icon={<SettingOutlined />} onClick={() => setDrawer('settings')}>
             Cài đặt AI/TTS
           </Button>
 

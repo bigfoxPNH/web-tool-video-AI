@@ -13,7 +13,13 @@
  *   (`fallbackMode: 'auto'`), respecting `AbortSignal` and reporting progress
  *   while returning a deterministic non-empty video `Blob`.
  */
-import type { OutputFormat, OverlayBackdropStyle, OverlayStyle } from '../domain/contracts';
+import {
+  DEFAULT_OVERLAY_STYLE,
+  LIMITS,
+  type OutputFormat,
+  type OverlayBackdropStyle,
+  type OverlayStyle,
+} from '../domain/contracts';
 import {
   activeCues,
   buildOverlayTimeline,
@@ -241,6 +247,240 @@ export interface TextBlockOptions {
   alpha: number;
 }
 
+export interface BottomKaraokeSubtitleOptions {
+  bottomMarginPct: number;
+  backdropStyle: OverlayBackdropStyle;
+  fontPx: number;
+  bold?: boolean;
+  textColor: string;
+  highlightColor: string;
+  karaokeHighlight: boolean;
+  backgroundOpacity: number;
+  alpha: number;
+  elapsedInCueSec: number;
+  cueDurationSec: number;
+  maxLines?: number;
+  maxWordsPerPhrase?: number;
+}
+
+export interface BottomKaraokeSubtitleLayout {
+  anchorY: number;
+  topY: number;
+  lines: string[];
+  phrase: string;
+  activeWordIndex: number;
+  textBaseline: 'bottom';
+}
+
+export function computeBottomSubtitleAnchorY(
+  canvasHeight: number,
+  bottomMarginPct: number,
+): number {
+  const clampedPct = Math.min(
+    LIMITS.maxBottomMarginPct,
+    Math.max(LIMITS.minBottomMarginPct, bottomMarginPct),
+  );
+  return canvasHeight * (1 - clampedPct / 100);
+}
+
+export function splitSubtitlePhrases(text: string, maxWords = 7): string[] {
+  const words = text.trim().split(/\s+/u).filter(Boolean);
+  if (words.length === 0) return [];
+  const limit = Math.max(4, Math.min(8, maxWords));
+  if (words.length <= limit + 1) return [words.join(' ')];
+  const phrases: string[] = [];
+  for (let i = 0; i < words.length; i += limit) {
+    phrases.push(words.slice(i, i + limit).join(' '));
+  }
+  return phrases;
+}
+
+export function selectActiveSubtitlePhrase(
+  text: string,
+  elapsedInCueSec: number,
+  cueDurationSec: number,
+  maxWords = 7,
+): { phrase: string; phraseElapsedSec: number; phraseDurationSec: number } {
+  const phrases = splitSubtitlePhrases(text, maxWords);
+  if (phrases.length === 0) {
+    return { phrase: '', phraseElapsedSec: 0, phraseDurationSec: Math.max(0.1, cueDurationSec) };
+  }
+  const safeDuration = Math.max(0.1, cueDurationSec);
+  const clampedElapsed = Math.min(safeDuration, Math.max(0, elapsedInCueSec));
+  const phraseDurationSec = safeDuration / phrases.length;
+  const phraseIndex = Math.min(
+    phrases.length - 1,
+    Math.max(0, Math.floor(clampedElapsed / phraseDurationSec)),
+  );
+  return {
+    phrase: phrases[phraseIndex]!,
+    phraseElapsedSec: Math.max(0, clampedElapsed - phraseIndex * phraseDurationSec),
+    phraseDurationSec,
+  };
+}
+
+export function computeKaraokeWordIndex(
+  words: readonly string[],
+  elapsedSec: number,
+  durationSec: number,
+): number {
+  if (words.length <= 1) return 0;
+  const progress = Math.min(0.9999, Math.max(0, elapsedSec / Math.max(0.05, durationSec)));
+  return Math.min(words.length - 1, Math.floor(progress * words.length));
+}
+
+export function clampToTwoSubtitleLines(
+  ctx: CanvasRenderingContext2D,
+  text: string,
+  maxWidth: number,
+  maxLines = 2,
+): string[] {
+  const wrapped = wrapText(ctx, text, maxWidth);
+  if (wrapped.length <= maxLines) return wrapped;
+  const kept = wrapped.slice(0, maxLines);
+  const lastIdx = maxLines - 1;
+  let lastLine = kept[lastIdx] ?? '';
+  while (lastLine.length > 1 && ctx.measureText(`${lastLine}…`).width > maxWidth) {
+    lastLine = lastLine.slice(0, -1).trimEnd();
+  }
+  kept[lastIdx] = `${lastLine}…`;
+  return kept;
+}
+
+/**
+ * CapCut-style bottom-locked subtitle renderer (TASK-012):
+ *  - Anchors bottom-up (`textBaseline = 'bottom'`) at `canvasHeight * (1 - bottomMarginPct / 100)`.
+ *  - Restricts text to short 4–8 word phrases & max 2 lines so center product area stays clear.
+ *  - Highlights active spoken word in `highlightColor` with subtle 1.06x pop-in + dark stroke.
+ */
+export function drawBottomKaraokeSubtitle(
+  ctx: CanvasRenderingContext2D,
+  text: string,
+  canvasWidth: number,
+  canvasHeight: number,
+  opts: BottomKaraokeSubtitleOptions,
+): BottomKaraokeSubtitleLayout {
+  const anchorY = computeBottomSubtitleAnchorY(canvasHeight, opts.bottomMarginPct);
+  const { phrase, phraseElapsedSec, phraseDurationSec } = selectActiveSubtitlePhrase(
+    text,
+    opts.elapsedInCueSec,
+    opts.cueDurationSec,
+    opts.maxWordsPerPhrase ?? 7,
+  );
+
+  if (!phrase) {
+    return {
+      anchorY,
+      topY: anchorY,
+      lines: [],
+      phrase: '',
+      activeWordIndex: -1,
+      textBaseline: 'bottom',
+    };
+  }
+
+  ctx.save();
+  ctx.globalAlpha = Math.min(1, Math.max(0, opts.alpha));
+  ctx.font = `${opts.bold === false ? 700 : 800} ${opts.fontPx}px system-ui, -apple-system, "Segoe UI", Roboto, sans-serif`;
+  ctx.textBaseline = 'bottom';
+  ctx.textAlign = 'center';
+
+  const maxWidth = canvasWidth * 0.84;
+  const lines = clampToTwoSubtitleLines(ctx, phrase, maxWidth, opts.maxLines ?? 2);
+  const lineHeight = opts.fontPx * 1.26;
+  const padX = opts.fontPx * 0.56;
+  const padY = opts.fontPx * 0.36;
+  const blockHeight = lines.length * lineHeight + padY * 2;
+  const topY = anchorY - blockHeight;
+  const widestLine = Math.max(...lines.map((line) => ctx.measureText(line).width), 0);
+  const blockWidth = Math.min(maxWidth + padX * 2, widestLine + padX * 2);
+  const left = (canvasWidth - blockWidth) / 2;
+
+  if (opts.backdropStyle === 'solid-pill' && opts.backgroundOpacity > 0) {
+    ctx.fillStyle = `rgba(0, 0, 0, ${opts.backgroundOpacity})`;
+    ctx.beginPath();
+    if (typeof ctx.roundRect === 'function') {
+      ctx.roundRect(left, topY, blockWidth, blockHeight, opts.fontPx * 0.42);
+    } else {
+      ctx.rect(left, topY, blockWidth, blockHeight);
+    }
+    ctx.fill();
+  } else if (opts.backdropStyle === 'subtitle-bar' && opts.backgroundOpacity > 0) {
+    ctx.fillStyle = `rgba(0, 0, 0, ${Math.min(1, opts.backgroundOpacity + 0.12)})`;
+    ctx.fillRect(0, topY, canvasWidth, blockHeight);
+  }
+
+  const allWords = lines.flatMap((line) => line.split(/\s+/u).filter(Boolean));
+  const activeWordIndex = opts.karaokeHighlight
+    ? computeKaraokeWordIndex(allWords, phraseElapsedSec, phraseDurationSec)
+    : -1;
+
+  ctx.lineWidth = Math.max(3, opts.fontPx * 0.15);
+  ctx.lineJoin = 'round';
+  ctx.strokeStyle = 'rgba(0, 0, 0, 0.94)';
+  ctx.shadowColor = 'rgba(0, 0, 0, 0.88)';
+  ctx.shadowBlur = opts.fontPx * 0.28;
+  ctx.shadowOffsetY = opts.fontPx * 0.06;
+
+  let runningWordIdx = 0;
+  const spaceWidth = ctx.measureText(' ').width;
+
+  lines.forEach((line, lineIdx) => {
+    // Anchor bottom-up: last line sits directly above `anchorY - padY`.
+    const lineBottomY = anchorY - padY - (lines.length - 1 - lineIdx) * lineHeight;
+    if (!opts.karaokeHighlight) {
+      ctx.textAlign = 'center';
+      ctx.fillStyle = opts.textColor;
+      ctx.strokeText(line, canvasWidth / 2, lineBottomY);
+      ctx.fillText(line, canvasWidth / 2, lineBottomY);
+      return;
+    }
+
+    const words = line.split(/\s+/u).filter(Boolean);
+    const widths = words.map((word) => ctx.measureText(word).width);
+    const totalLineWidth =
+      widths.reduce((sum, w) => sum + w, 0) + Math.max(0, words.length - 1) * spaceWidth;
+    let cursorX = (canvasWidth - totalLineWidth) / 2;
+
+    words.forEach((word, idx) => {
+      const wordWidth = widths[idx]!;
+      const centerX = cursorX + wordWidth / 2;
+      const isActive = runningWordIdx === activeWordIndex;
+
+      ctx.save();
+      ctx.textAlign = 'center';
+      ctx.textBaseline = 'bottom';
+      if (isActive) {
+        const popCenterY = lineBottomY - opts.fontPx * 0.4;
+        ctx.translate(centerX, popCenterY);
+        ctx.scale(1.06, 1.06);
+        ctx.fillStyle = opts.highlightColor;
+        ctx.strokeText(word, 0, opts.fontPx * 0.4);
+        ctx.fillText(word, 0, opts.fontPx * 0.4);
+      } else {
+        ctx.fillStyle = opts.textColor;
+        ctx.strokeText(word, centerX, lineBottomY);
+        ctx.fillText(word, centerX, lineBottomY);
+      }
+      ctx.restore();
+
+      cursorX += wordWidth + spaceWidth;
+      runningWordIdx += 1;
+    });
+  });
+
+  ctx.restore();
+
+  return {
+    anchorY,
+    topY,
+    lines,
+    phrase,
+    activeWordIndex,
+    textBaseline: 'bottom',
+  };
+}
+
 export function drawTextBlock(
   ctx: CanvasRenderingContext2D,
   text: string,
@@ -319,35 +559,38 @@ function drawOverlays(
   height: number,
 ): void {
   const base = height * 0.034 * style.fontScale;
-  const mainAnchor: Anchor = style.position;
-  const mainY =
-    mainAnchor === 'top' ? height * 0.17 : mainAnchor === 'bottom' ? height * 0.73 : height * 0.48;
-  const captionAtTop = style.position === 'bottom';
+  const bottomMarginPct = style.bottomMarginPct ?? DEFAULT_OVERLAY_STYLE.bottomMarginPct;
+  const karaokeHighlight = style.karaokeHighlight ?? DEFAULT_OVERLAY_STYLE.karaokeHighlight;
+  const highlightColor = style.highlightColor ?? DEFAULT_OVERLAY_STYLE.highlightColor;
 
   for (const cue of activeCues(cues, clipTimeSec)) {
-    const fadeOut = Math.min(1, Math.max(0, (cue.endSec - clipTimeSec) / 0.3));
-    const fadeIn = Math.min(1, Math.max(0, (clipTimeSec - cue.startSec) / 0.2));
-    if (cue.kind === 'caption') {
+    const fadeOut = Math.min(1, Math.max(0, (cue.endSec - clipTimeSec) / 0.25));
+    const fadeIn = Math.min(1, Math.max(0, (clipTimeSec - cue.startSec) / 0.18));
+    if (cue.kind === 'hook') {
+      if (clipTimeSec > 2.5) continue;
       drawTextBlock(ctx, cue.text, width, {
-        anchorY: captionAtTop ? height * 0.16 : height * 0.74,
-        anchor: captionAtTop ? 'top' : 'bottom',
+        anchorY: height * 0.17,
+        anchor: 'top',
         backdropStyle: style.backdropStyle,
-        fontPx: base * 0.8,
-        bold: false,
-        color: style.textColor,
-        backgroundOpacity: style.backgroundOpacity * 0.85,
-        alpha: 1,
-      });
-    } else {
-      drawTextBlock(ctx, cue.text, width, {
-        anchorY: mainY,
-        anchor: mainAnchor,
-        backdropStyle: style.backdropStyle,
-        fontPx: cue.kind === 'hook' ? base * 1.35 : base,
-        bold: cue.kind === 'hook',
+        fontPx: base * 1.25,
+        bold: true,
         color: style.textColor,
         backgroundOpacity: style.backgroundOpacity,
-        alpha: cue.kind === 'hook' ? Math.min(fadeIn, fadeOut) : fadeIn,
+        alpha: Math.min(fadeIn, fadeOut),
+      });
+    } else {
+      drawBottomKaraokeSubtitle(ctx, cue.text, width, height, {
+        bottomMarginPct,
+        backdropStyle: style.backdropStyle,
+        fontPx: cue.kind === 'caption' ? base * 0.92 : base,
+        bold: true,
+        textColor: style.textColor,
+        highlightColor,
+        karaokeHighlight,
+        backgroundOpacity: style.backgroundOpacity,
+        alpha: Math.min(fadeIn, fadeOut),
+        elapsedInCueSec: Math.max(0, clipTimeSec - cue.startSec),
+        cueDurationSec: Math.max(0.1, cue.endSec - cue.startSec),
       });
     }
   }

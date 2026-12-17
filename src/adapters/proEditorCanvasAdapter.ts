@@ -1,15 +1,19 @@
 import {
+  DEFAULT_OVERLAY_STYLE,
   DEFAULT_VOICE_CONFIG,
+  type OverlayStyle,
   type PlannedCaptionContract,
   type SceneShotContract,
   type VideoEditPlanContract,
 } from '../domain/contracts';
 import {
+  drawBottomKaraokeSubtitle,
   drawTextBlock,
   isJsdomOrTestEnvironment,
   isRecordingSupported,
   pickRecorderMimeType,
   supportedOutputFormats,
+  type BottomKaraokeSubtitleLayout,
 } from './browserCanvasAdapter';
 import { synthesizeSpeechWithTtsAdapter } from './ttsAdapter';
 import {
@@ -111,6 +115,7 @@ function drawShot(
   elapsedSec: number,
   timelineSec: number,
   plan: VideoEditPlanContract,
+  overlay: Readonly<OverlayStyle>,
 ): void {
   ctx.fillStyle = '#000';
   ctx.fillRect(0, 0, width, height);
@@ -136,7 +141,12 @@ function drawShot(
   const drawnWidth = sourceWidth * cover * zoom;
   const drawnHeight = sourceHeight * cover * zoom;
   ctx.save();
-  const toneShift = plan.colorFilter.tone === 'warm' ? 'hue-rotate(-6deg)' : plan.colorFilter.tone === 'cool' ? 'hue-rotate(7deg)' : '';
+  const toneShift =
+    plan.colorFilter.tone === 'warm'
+      ? 'hue-rotate(-6deg)'
+      : plan.colorFilter.tone === 'cool'
+        ? 'hue-rotate(7deg)'
+        : '';
   ctx.filter = `contrast(${plan.colorFilter.contrast}) saturate(${plan.colorFilter.saturate}) brightness(${plan.colorFilter.brightness}) sepia(${plan.colorFilter.sepia}) ${toneShift}`;
   ctx.drawImage(
     video,
@@ -150,7 +160,9 @@ function drawShot(
   const activeCaptions = plan.captions.filter(
     (caption) => timelineSec >= caption.startSec && timelineSec < caption.endSec,
   );
-  activeCaptions.forEach((caption) => drawCaption(ctx, caption, width, height, timelineSec));
+  activeCaptions.forEach((caption) =>
+    drawPlannedCaption(ctx, caption, width, height, timelineSec, overlay),
+  );
 
   const vignette = ctx.createRadialGradient(
     width / 2,
@@ -166,27 +178,63 @@ function drawShot(
   ctx.fillRect(0, 0, width, height);
 }
 
-function drawCaption(
+/**
+ * Renders one planned caption cue (TASK-012):
+ *  - Hook titles only appear in the first 2.5s with a bold top-safe pop-in, then clear
+ *    so the center product frame remains completely unobstructed.
+ *  - All body/CTA subtitles lock to the bottom (`textBaseline = 'bottom'`) at
+ *    `height * (1 - bottomMarginPct / 100)`, max 2 lines, with optional word-by-word karaoke.
+ */
+export function drawPlannedCaption(
   ctx: CanvasRenderingContext2D,
   caption: PlannedCaptionContract,
   width: number,
   height: number,
   elapsedSec: number,
-): void {
-  const fadeIn = Math.min(1, Math.max(0, (elapsedSec - caption.startSec) / 0.18));
-  const fadeOut = Math.min(1, Math.max(0, (caption.endSec - elapsedSec) / 0.22));
-  const anchor = caption.kind === 'cta' ? 'bottom' : caption.kind === 'hook' ? 'top' : 'center';
-  const anchorY =
-    anchor === 'top' ? height * 0.2 : anchor === 'bottom' ? height * 0.74 : height * 0.52;
-  drawTextBlock(ctx, caption.text, width, {
-    anchor,
-    anchorY,
-    backdropStyle: caption.backdropStyle,
-    fontPx: height * (caption.kind === 'hook' ? 0.041 : 0.034),
-    bold: caption.kind !== 'body',
-    color: '#ffffff',
-    backgroundOpacity: 0.68,
-    alpha: Math.min(fadeIn, fadeOut),
+  overlay: Readonly<OverlayStyle> = DEFAULT_OVERLAY_STYLE,
+): BottomKaraokeSubtitleLayout | null {
+  const effectiveEndSec = caption.kind === 'hook' ? Math.min(caption.endSec, 2.5) : caption.endSec;
+  if (elapsedSec < caption.startSec || elapsedSec >= effectiveEndSec) {
+    return null;
+  }
+
+  const fadeIn = Math.min(1, Math.max(0, (elapsedSec - caption.startSec) / 0.16));
+  const fadeOut = Math.min(1, Math.max(0, (effectiveEndSec - elapsedSec) / 0.2));
+  const alpha = Math.min(fadeIn, fadeOut);
+  const fontScale = overlay.fontScale ?? DEFAULT_OVERLAY_STYLE.fontScale;
+
+  if (caption.kind === 'hook') {
+    const popScale = 0.94 + 0.06 * fadeIn;
+    ctx.save();
+    ctx.translate(width / 2, height * 0.17);
+    ctx.scale(popScale, popScale);
+    ctx.translate(-width / 2, -(height * 0.17));
+    drawTextBlock(ctx, caption.text, width, {
+      anchor: 'top',
+      anchorY: height * 0.17,
+      backdropStyle: overlay.backdropStyle ?? caption.backdropStyle,
+      fontPx: height * 0.04 * fontScale,
+      bold: true,
+      color: overlay.highlightColor ?? DEFAULT_OVERLAY_STYLE.highlightColor,
+      backgroundOpacity: Math.max(0.62, overlay.backgroundOpacity),
+      alpha,
+    });
+    ctx.restore();
+    return null;
+  }
+
+  return drawBottomKaraokeSubtitle(ctx, caption.text, width, height, {
+    bottomMarginPct: overlay.bottomMarginPct ?? DEFAULT_OVERLAY_STYLE.bottomMarginPct,
+    backdropStyle: overlay.backdropStyle ?? caption.backdropStyle,
+    fontPx: height * 0.035 * fontScale,
+    bold: true,
+    textColor: overlay.textColor ?? DEFAULT_OVERLAY_STYLE.textColor,
+    highlightColor: overlay.highlightColor ?? DEFAULT_OVERLAY_STYLE.highlightColor,
+    karaokeHighlight: overlay.karaokeHighlight ?? DEFAULT_OVERLAY_STYLE.karaokeHighlight,
+    backgroundOpacity: overlay.backgroundOpacity ?? DEFAULT_OVERLAY_STYLE.backgroundOpacity,
+    alpha,
+    elapsedInCueSec: Math.max(0, elapsedSec - caption.startSec),
+    cueDurationSec: Math.max(0.1, effectiveEndSec - caption.startSec),
   });
 }
 
@@ -335,102 +383,104 @@ export class ProEditorCanvasAdapter implements VideoRenderAdapter {
     const disposers: Array<() => void> = [];
     let recorder: MediaRecorder | null = null;
     try {
-    const sourceUrl = URL.createObjectURL(source);
-    disposers.push(() => URL.revokeObjectURL(sourceUrl));
-    const video = document.createElement('video');
-    disposers.push(() => {
-      video.pause();
-      video.removeAttribute('src');
-      video.load();
-    });
-    video.preload = 'auto';
-    video.playsInline = true;
-    video.muted = true;
-    const metadata = waitForMediaEvent(video, 'loadeddata', signal, this.options.mediaTimeoutMs);
-    video.src = sourceUrl;
-    await metadata;
-
-    const canvas = document.createElement('canvas');
-    canvas.width = width;
-    canvas.height = height;
-    const ctx = canvas.getContext('2d', { alpha: false });
-    if (!ctx) {
-      throw new RenderAdapterError('Không khởi tạo được Canvas 2D context.', { retryable: false });
-    }
-    const previousFrame = document.createElement('canvas');
-    previousFrame.width = width;
-    previousFrame.height = height;
-    const previousContext = previousFrame.getContext('2d');
-    if (!previousContext) {
-      throw new RenderAdapterError('Không khởi tạo được bộ đệm chuyển cảnh.', { retryable: false });
-    }
-
-    const stream = canvas.captureStream(manifest.config.fps);
-    const tracks = stream.getTracks();
-    disposers.push(() => tracks.forEach((track) => track.stop()));
-    let audioContext: AudioContext | null = null;
-    let audioContextCleanupAdded = false;
-    const addAudioContextCleanup = () => {
-      if (audioContext && !audioContextCleanupAdded) {
-        audioContextCleanupAdded = true;
-        disposers.push(() => void audioContext?.close());
-      }
-    };
-    let ttsBuffer: AudioBuffer | null = null;
-    const voiceConfig = { ...DEFAULT_VOICE_CONFIG, ...manifest.config.voiceConfig };
-    if (voiceConfig.enabled && slot.contentText.trim()) {
-      onProgress(0.08, 'Đang tổng hợp giọng đọc AI');
-      const tts = await synthesizeSpeechWithTtsAdapter({
-        input: slot.contentText,
-        model: voiceConfig.ttsModel,
-        voice: voiceConfig.voice,
-        speed: voiceConfig.speechRate,
-        signal,
+      const sourceUrl = URL.createObjectURL(source);
+      disposers.push(() => URL.revokeObjectURL(sourceUrl));
+      const video = document.createElement('video');
+      disposers.push(() => {
+        video.pause();
+        video.removeAttribute('src');
+        video.load();
       });
-      if (typeof AudioContext !== 'undefined') {
-        audioContext = new AudioContext();
-        addAudioContextCleanup();
-        ttsBuffer = await audioContext.decodeAudioData(tts.audioData.slice(0));
-      }
-    }
-    if (typeof AudioContext !== 'undefined' && (voiceConfig.enabled || tracks.length > 0)) {
-      try {
-        audioContext ??= new AudioContext();
-        addAudioContextCleanup();
-        const destination = audioContext.createMediaStreamDestination();
-        const sourceAudio = audioContext.createMediaElementSource(video);
-        const sourceGain = audioContext.createGain();
-        sourceGain.gain.value = voiceConfig.enabled
-          ? voiceConfig.sourceAudioVolume
-          : 1;
-        sourceAudio.connect(sourceGain).connect(destination);
-        tracks.push(...destination.stream.getAudioTracks());
-        video.muted = false;
-        if (ttsBuffer) {
-          const voiceSource = audioContext.createBufferSource();
-          voiceSource.buffer = ttsBuffer;
-          voiceSource.playbackRate.value = voiceConfig.speechRate;
-          voiceSource.connect(destination);
-          voiceSource.start();
-        }
-        await audioContext.resume();
-      } catch (error) {
-        throw new RenderAdapterError('Không thể trộn âm thanh nguồn và giọng đọc TTS.', {
-          cause: error,
+      video.preload = 'auto';
+      video.playsInline = true;
+      video.muted = true;
+      const metadata = waitForMediaEvent(video, 'loadeddata', signal, this.options.mediaTimeoutMs);
+      video.src = sourceUrl;
+      await metadata;
+
+      const canvas = document.createElement('canvas');
+      canvas.width = width;
+      canvas.height = height;
+      const ctx = canvas.getContext('2d', { alpha: false });
+      if (!ctx) {
+        throw new RenderAdapterError('Không khởi tạo được Canvas 2D context.', {
           retryable: false,
         });
       }
-    }
-    const activeRecorder = new MediaRecorder(stream, {
-      mimeType,
-      videoBitsPerSecond: this.options.videoBitsPerSecond,
-    });
-    recorder = activeRecorder;
-    const chunks: Blob[] = [];
-    activeRecorder.ondataavailable = (event) => {
-      if (event.data.size > 0) chunks.push(event.data);
-    };
-    activeRecorder.start(250);
+      const previousFrame = document.createElement('canvas');
+      previousFrame.width = width;
+      previousFrame.height = height;
+      const previousContext = previousFrame.getContext('2d');
+      if (!previousContext) {
+        throw new RenderAdapterError('Không khởi tạo được bộ đệm chuyển cảnh.', {
+          retryable: false,
+        });
+      }
+
+      const stream = canvas.captureStream(manifest.config.fps);
+      const tracks = stream.getTracks();
+      disposers.push(() => tracks.forEach((track) => track.stop()));
+      let audioContext: AudioContext | null = null;
+      let audioContextCleanupAdded = false;
+      const addAudioContextCleanup = () => {
+        if (audioContext && !audioContextCleanupAdded) {
+          audioContextCleanupAdded = true;
+          disposers.push(() => void audioContext?.close());
+        }
+      };
+      let ttsBuffer: AudioBuffer | null = null;
+      const voiceConfig = { ...DEFAULT_VOICE_CONFIG, ...manifest.config.voiceConfig };
+      if (voiceConfig.enabled && slot.contentText.trim()) {
+        onProgress(0.08, 'Đang tổng hợp giọng đọc AI');
+        const tts = await synthesizeSpeechWithTtsAdapter({
+          input: slot.contentText,
+          model: voiceConfig.ttsModel,
+          voice: voiceConfig.voice,
+          speed: voiceConfig.speechRate,
+          signal,
+        });
+        if (typeof AudioContext !== 'undefined') {
+          audioContext = new AudioContext();
+          addAudioContextCleanup();
+          ttsBuffer = await audioContext.decodeAudioData(tts.audioData.slice(0));
+        }
+      }
+      if (typeof AudioContext !== 'undefined' && (voiceConfig.enabled || tracks.length > 0)) {
+        try {
+          audioContext ??= new AudioContext();
+          addAudioContextCleanup();
+          const destination = audioContext.createMediaStreamDestination();
+          const sourceAudio = audioContext.createMediaElementSource(video);
+          const sourceGain = audioContext.createGain();
+          sourceGain.gain.value = voiceConfig.enabled ? voiceConfig.sourceAudioVolume : 1;
+          sourceAudio.connect(sourceGain).connect(destination);
+          tracks.push(...destination.stream.getAudioTracks());
+          video.muted = false;
+          if (ttsBuffer) {
+            const voiceSource = audioContext.createBufferSource();
+            voiceSource.buffer = ttsBuffer;
+            voiceSource.playbackRate.value = voiceConfig.speechRate;
+            voiceSource.connect(destination);
+            voiceSource.start();
+          }
+          await audioContext.resume();
+        } catch (error) {
+          throw new RenderAdapterError('Không thể trộn âm thanh nguồn và giọng đọc TTS.', {
+            cause: error,
+            retryable: false,
+          });
+        }
+      }
+      const activeRecorder = new MediaRecorder(stream, {
+        mimeType,
+        videoBitsPerSecond: this.options.videoBitsPerSecond,
+      });
+      recorder = activeRecorder;
+      const chunks: Blob[] = [];
+      activeRecorder.ondataavailable = (event) => {
+        if (event.data.size > 0) chunks.push(event.data);
+      };
+      activeRecorder.start(250);
 
       let outputElapsed = 0;
       for (let shotIndex = 0; shotIndex < plan.shots.length; shotIndex += 1) {
@@ -452,7 +502,17 @@ export class ProEditorCanvasAdapter implements VideoRenderAdapter {
               return;
             }
             const elapsed = Math.min(shot.durationSec, (now - shotStart) / 1000);
-            drawShot(ctx, video, width, height, shot, elapsed, outputElapsed + elapsed, plan);
+            drawShot(
+              ctx,
+              video,
+              width,
+              height,
+              shot,
+              elapsed,
+              outputElapsed + elapsed,
+              plan,
+              slot.overlay,
+            );
             if (shotIndex > 0 && elapsed < 0.35) {
               drawTransition(ctx, previousFrame, shot.transitionIn, elapsed / 0.35, width, height);
             }
@@ -478,9 +538,12 @@ export class ProEditorCanvasAdapter implements VideoRenderAdapter {
 
       onProgress(0.95, 'Đang hoàn thiện file video');
       await new Promise<void>((resolve, reject) => {
-        const timeout = setTimeout(() => {
-          reject(new RenderAdapterError('MediaRecorder không hoàn tất trong thời gian chờ.'));
-        }, Math.max(10_000, durationSec * 1000));
+        const timeout = setTimeout(
+          () => {
+            reject(new RenderAdapterError('MediaRecorder không hoàn tất trong thời gian chờ.'));
+          },
+          Math.max(10_000, durationSec * 1000),
+        );
         activeRecorder.onstop = () => {
           clearTimeout(timeout);
           resolve();
@@ -516,4 +579,3 @@ export class ProEditorCanvasAdapter implements VideoRenderAdapter {
     }
   }
 }
-

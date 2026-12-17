@@ -4,9 +4,11 @@ import {
   OVERLAY_BACKDROP_STYLES,
   SHOT_MOTION_EFFECTS,
   SHOT_TRANSITIONS,
+  type AnalyzedSceneContract,
   type EditStylePreset,
   type PlannedCaptionContract,
   type SceneShotContract,
+  type SourceAnalysisContract,
   type VideoEditPlanContract,
   type VideoScriptItem,
 } from '../domain/contracts';
@@ -25,17 +27,15 @@ function splitSentences(text: string): string[] {
 }
 
 function splitReadableChunks(text: string): string[] {
-  return text
-    .split(/(?<=[,;:])\s+/u)
-    .flatMap((sentence) => {
-      const words = sentence.split(/\s+/u).filter(Boolean);
-      if (words.length <= 10) return [sentence];
-      const chunks: string[] = [];
-      for (let index = 0; index < words.length; index += 10) {
-        chunks.push(words.slice(index, index + 10).join(' '));
-      }
-      return chunks;
-    });
+  return text.split(/(?<=[,;:])\s+/u).flatMap((sentence) => {
+    const words = sentence.split(/\s+/u).filter(Boolean);
+    if (words.length <= 8) return [sentence];
+    const chunks: string[] = [];
+    for (let index = 0; index < words.length; index += 7) {
+      chunks.push(words.slice(index, index + 7).join(' '));
+    }
+    return chunks;
+  });
 }
 
 export function analyzeScriptContent(contentText: string): AnalyzedScriptContent {
@@ -80,8 +80,10 @@ function makeCaptions(
 ): PlannedCaptionContract[] {
   const analyzed = analyzeScriptContent(script.contentText);
   const captions: PlannedCaptionContract[] = [];
-  const backdropStyle = OVERLAY_BACKDROP_STYLES[styleIndex % OVERLAY_BACKDROP_STYLES.length]!;
-  const hookEnd = analyzed.hook ? Math.min(3, durationSec * 0.35) : 0;
+  const backdropStyle =
+    script.overlay.backdropStyle ??
+    OVERLAY_BACKDROP_STYLES[styleIndex % OVERLAY_BACKDROP_STYLES.length]!;
+  const hookEnd = analyzed.hook ? Math.min(2.5, durationSec * 0.35) : 0;
   const ctaStart = analyzed.cta
     ? Math.max(hookEnd, durationSec - Math.min(2, durationSec * 0.3))
     : durationSec;
@@ -144,7 +146,7 @@ function selectSourceRegion(
   const localStartMax = Math.max(0, Math.min(maxStart, regionEnd - sourceSpan));
   const localStartMin = Math.min(localStartMax, Math.max(0, regionStart));
   let startSec = localStartMin;
-  if (variationCount > 1 && regionIndex === (variationIndex % 4)) {
+  if (variationCount > 1 && regionIndex === variationIndex % 4) {
     startSec = (maxStart * variationIndex) / (variationCount - 1);
   } else if (localStartMax > localStartMin) {
     startSec += random() * (localStartMax - localStartMin);
@@ -195,10 +197,8 @@ function createShots(
       sourceEndSec: source.endSec,
       durationSec,
       playbackRate: Math.max(0.5, Math.min(2, source.playbackRate)),
-      transitionIn:
-        SHOT_TRANSITIONS[(variationIndex + index * 2) % SHOT_TRANSITIONS.length]!,
-      motionEffect:
-        SHOT_MOTION_EFFECTS[(variationIndex * 3 + index) % SHOT_MOTION_EFFECTS.length]!,
+      transitionIn: SHOT_TRANSITIONS[(variationIndex + index * 2) % SHOT_TRANSITIONS.length]!,
+      motionEffect: SHOT_MOTION_EFFECTS[(variationIndex * 3 + index) % SHOT_MOTION_EFFECTS.length]!,
     };
   });
 }
@@ -211,24 +211,193 @@ const STYLE_FILTERS: ReadonlyArray<VideoEditPlanContract['colorFilter']> = [
   { contrast: 1.08, saturate: 1.08, brightness: 1.04, sepia: 0.16, tone: 'warm' },
 ];
 
+function selectSegmentFromScene(params: {
+  scene: AnalyzedSceneContract;
+  sourceDurationSec: number;
+  outputDurationSec: number;
+  audioPeaks: readonly number[];
+  staggerRatio: number;
+  random: () => number;
+  avoidStarts?: ReadonlySet<number>;
+}): { startSec: number; endSec: number; playbackRate: number } {
+  const {
+    scene,
+    sourceDurationSec,
+    outputDurationSec,
+    audioPeaks,
+    staggerRatio,
+    random,
+    avoidStarts,
+  } = params;
+  const sceneStart = Math.max(0, Math.min(sourceDurationSec - 0.1, scene.startSec));
+  const sceneEnd = Math.max(sceneStart + 0.1, Math.min(sourceDurationSec, scene.endSec));
+  const availableSpan = Math.max(0.1, sceneEnd - sceneStart);
+
+  const desiredSpan = Math.max(
+    Math.min(availableSpan, outputDurationSec * 0.55),
+    Math.min(availableSpan, outputDurationSec * (0.82 + random() * 0.16)),
+  );
+  const sourceSpan = Math.max(0.1, Math.min(availableSpan, desiredSpan));
+  const maxLocalOffset = Math.max(0, availableSpan - sourceSpan);
+
+  let startSec = sceneStart + maxLocalOffset * Math.min(1, Math.max(0, staggerRatio));
+
+  // Snap toward an audio peak inside this scene if it sits close to the candidate cut point.
+  const nearbyPeak = audioPeaks.find(
+    (peak) =>
+      peak >= sceneStart &&
+      peak <= sceneEnd - Math.min(sourceSpan, 0.5) &&
+      Math.abs(peak - startSec) <= 0.45,
+  );
+  if (nearbyPeak !== undefined && (!avoidStarts || !avoidStarts.has(round3(nearbyPeak)))) {
+    startSec = nearbyPeak;
+  }
+
+  // Ensure distinct opening start times across variations when requested.
+  if (avoidStarts && avoidStarts.has(round3(startSec)) && maxLocalOffset > 0.02) {
+    for (let step = 1; step <= 12; step += 1) {
+      const candidate = round3(sceneStart + ((staggerRatio + step * 0.13) % 1) * maxLocalOffset);
+      if (!avoidStarts.has(candidate)) {
+        startSec = candidate;
+        break;
+      }
+    }
+  }
+
+  startSec = Math.max(sceneStart, Math.min(sceneEnd - 0.08, startSec));
+  const endSec = Math.min(sceneEnd, Math.max(startSec + 0.08, startSec + sourceSpan));
+  const actualSpan = Math.max(0.08, endSec - startSec);
+  const playbackRate = Math.max(0.5, Math.min(2, round3(actualSpan / outputDurationSec)));
+
+  return {
+    startSec: round3(startSec),
+    endSec: round3(endSec),
+    playbackRate,
+  };
+}
+
+function createAnalyzedShots(params: {
+  script: Readonly<VideoScriptItem>;
+  sourceDurationSec: number;
+  usableScenes: readonly AnalyzedSceneContract[];
+  rankedOpeningScenes: readonly AnalyzedSceneContract[];
+  audioPeaks: readonly number[];
+  variationIndex: number;
+  variationCount: number;
+  usedOpeningStarts: Set<number>;
+  random: () => number;
+}): SceneShotContract[] {
+  const {
+    script,
+    sourceDurationSec,
+    usableScenes,
+    rankedOpeningScenes,
+    audioPeaks,
+    variationIndex,
+    variationCount,
+    usedOpeningStarts,
+    random,
+  } = params;
+  const shotCount = Math.max(1, Math.ceil(script.targetDurationSec / LIMITS.maxShotDurationSec));
+  const shotDuration = script.targetDurationSec / shotCount;
+
+  const openingPool = rankedOpeningScenes.length > 0 ? rankedOpeningScenes : usableScenes;
+  const openingScene = openingPool[variationIndex % openingPool.length]!;
+  const cycleCount = Math.max(1, Math.ceil(variationCount / openingPool.length));
+  const cycleIndex = Math.floor(variationIndex / openingPool.length);
+  const openingStagger = cycleCount > 1 ? cycleIndex / cycleCount : 0;
+
+  // Build deterministic per-variation scene rotation starting with the unique opening scene.
+  const orderedScenes = [
+    openingScene,
+    ...usableScenes.filter((scene) => scene.sceneId !== openingScene.sceneId),
+  ];
+  for (let i = orderedScenes.length - 1; i > 1; i -= 1) {
+    const swapIdx = 1 + Math.floor(random() * i);
+    [orderedScenes[i], orderedScenes[swapIdx]] = [orderedScenes[swapIdx]!, orderedScenes[i]!];
+  }
+
+  return Array.from({ length: shotCount }, (_, index) => {
+    const roundedShotDuration = round3(shotDuration);
+    const durationSec =
+      index === shotCount - 1
+        ? round3(script.targetDurationSec - roundedShotDuration * (shotCount - 1))
+        : roundedShotDuration;
+    const scene = orderedScenes[index % orderedScenes.length]!;
+    const staggerRatio = index === 0 ? openingStagger : random();
+    const segment = selectSegmentFromScene({
+      scene,
+      sourceDurationSec,
+      outputDurationSec: durationSec,
+      audioPeaks,
+      staggerRatio,
+      random,
+      avoidStarts: index === 0 ? usedOpeningStarts : undefined,
+    });
+    if (index === 0) {
+      usedOpeningStarts.add(segment.startSec);
+    }
+    return {
+      sourceStartSec: segment.startSec,
+      sourceEndSec: segment.endSec,
+      durationSec,
+      playbackRate: segment.playbackRate,
+      transitionIn: SHOT_TRANSITIONS[(variationIndex + index * 2) % SHOT_TRANSITIONS.length]!,
+      motionEffect: SHOT_MOTION_EFFECTS[(variationIndex * 3 + index) % SHOT_MOTION_EFFECTS.length]!,
+    };
+  });
+}
+
 export function buildUniqueEditPlans(params: {
   sourceDurationSec: number;
   scripts: readonly VideoScriptItem[];
   seed?: number;
+  sourceAnalysis?: SourceAnalysisContract | null;
 }): VideoEditPlanContract[] {
   const random = createRandom(params.seed ?? 42);
   const signatures = new Set<string>();
+  const usedOpeningStarts = new Set<number>();
+
+  const analyzedScenes = params.sourceAnalysis?.scenes ?? [];
+  const hasAnalysis = analyzedScenes.length > 0;
+  const nonLowQuality = analyzedScenes.filter((scene) => scene.roleTag !== 'low-quality');
+  const usableScenes = nonLowQuality.length > 0 ? nonLowQuality : analyzedScenes;
+
+  // Prioritize hook-candidate & action-highlight scenes sorted by qualityScore descending.
+  const highlightPool = usableScenes
+    .filter((scene) => scene.roleTag === 'hook-candidate' || scene.roleTag === 'action-highlight')
+    .sort((a, b) => b.qualityScore - a.qualityScore);
+  const secondaryPool = usableScenes
+    .filter((scene) => scene.roleTag !== 'hook-candidate' && scene.roleTag !== 'action-highlight')
+    .sort((a, b) => b.qualityScore - a.qualityScore);
+  const rankedOpeningScenes = [...highlightPool, ...secondaryPool];
+  const audioPeaks = params.sourceAnalysis?.audioPeakTimestampsSec ?? [];
 
   return params.scripts.map((script, variationIndex) => {
     const stylePreset: EditStylePreset =
       EDIT_STYLE_PRESETS[variationIndex % EDIT_STYLE_PRESETS.length]!;
-    let shots = createShots(
-      script,
-      params.sourceDurationSec,
-      variationIndex,
-      params.scripts.length,
-      random,
-    );
+    const buildShotsForAttempt = (attemptIndex: number): SceneShotContract[] =>
+      hasAnalysis
+        ? createAnalyzedShots({
+            script,
+            sourceDurationSec: params.sourceDurationSec,
+            usableScenes,
+            rankedOpeningScenes,
+            audioPeaks,
+            variationIndex: variationIndex + attemptIndex * params.scripts.length,
+            variationCount: params.scripts.length,
+            usedOpeningStarts,
+            random,
+          })
+        : createShots(
+            script,
+            params.sourceDurationSec,
+            variationIndex + attemptIndex * params.scripts.length,
+            params.scripts.length,
+            random,
+          );
+
+    let shots = buildShotsForAttempt(0);
     let variationSignature = '';
     let attempt = 0;
     while (attempt < 8) {
@@ -241,13 +410,7 @@ export function buildUniqueEditPlans(params: {
       variationSignature = hashSignature(candidate);
       if (!signatures.has(variationSignature)) break;
       attempt += 1;
-      shots = createShots(
-        script,
-        params.sourceDurationSec,
-        variationIndex + attempt * params.scripts.length,
-        params.scripts.length,
-        random,
-      );
+      shots = buildShotsForAttempt(attempt);
     }
     signatures.add(variationSignature);
     return {
@@ -260,4 +423,3 @@ export function buildUniqueEditPlans(params: {
     };
   });
 }
-

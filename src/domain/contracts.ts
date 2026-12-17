@@ -34,8 +34,20 @@ export type SegmentStrategy = (typeof SEGMENT_STRATEGIES)[number];
 export const OVERLAY_POSITIONS = ['top', 'center', 'bottom'] as const;
 export type OverlayPosition = (typeof OVERLAY_POSITIONS)[number];
 
+export const SUBTITLE_POSITIONS = ['bottom'] as const;
+export type SubtitlePosition = (typeof SUBTITLE_POSITIONS)[number];
+
 export const OVERLAY_BACKDROP_STYLES = ['solid-pill', 'outline-shadow', 'subtitle-bar'] as const;
 export type OverlayBackdropStyle = (typeof OVERLAY_BACKDROP_STYLES)[number];
+
+export const ANALYZED_SCENE_ROLE_TAGS = [
+  'hook-candidate',
+  'detail-closeup',
+  'action-highlight',
+  'b-roll',
+  'low-quality',
+] as const;
+export type AnalyzedSceneRoleTag = (typeof ANALYZED_SCENE_ROLE_TAGS)[number];
 
 export const TTS_VOICES = ['alloy', 'nova', 'shimmer', 'echo', 'onyx'] as const;
 export type TtsVoice = (typeof TTS_VOICES)[number];
@@ -101,6 +113,8 @@ export const LIMITS = {
   maxShotDurationSec: 4.5,
   minFontScale: 0.5,
   maxFontScale: 2,
+  minBottomMarginPct: 4,
+  maxBottomMarginPct: 28,
   maxSeed: 2 ** 31 - 1,
   maxTtsModelLength: 80,
   minSpeechRate: 0.5,
@@ -119,6 +133,41 @@ export interface SourceAssetContract {
   width: number;
   height: number;
   lastModified: number;
+}
+
+/** One detected scene inside the source MP4 with visual/audio quality scores. */
+export interface AnalyzedSceneContract {
+  sceneId: string;
+  startSec: number;
+  endSec: number;
+  durationSec: number;
+  /** Motion intensity score in [0, 100]. */
+  motionScore: number;
+  /** Exposure / luminance balance score in [0, 100]. */
+  brightnessScore: number;
+  /** Edge sharpness / contrast score in [0, 100]. */
+  sharpnessScore: number;
+  /** Audio energy score in [0, 100]. */
+  audioEnergyScore: number;
+  /** Composite scene quality score in [0, 100]. */
+  qualityScore: number;
+  roleTag: AnalyzedSceneRoleTag;
+}
+
+/** Deep source analysis result produced locally by `sourceVideoAnalyzer.ts`. */
+export interface SourceAnalysisContract {
+  sourceId: string;
+  durationSec: number;
+  analyzedAt: string;
+  sampleIntervalSec: number;
+  scenes: AnalyzedSceneContract[];
+  /** Detected audio energy peak timestamps in seconds (for beat-aligned cutting). */
+  audioPeakTimestampsSec: number[];
+  summary: {
+    totalScenes: number;
+    highlightScenes: number;
+    filteredLowQualityScenes: number;
+  };
 }
 
 // ─── 2. BatchConfigContract ───────────────────────────────────────────────────
@@ -160,6 +209,14 @@ export interface BatchConfigContract {
 
 export interface OverlayStyle {
   position: OverlayPosition;
+  /** Locked CapCut-style subtitle anchor (always `'bottom'` by default). */
+  subtitlePosition: SubtitlePosition;
+  /** Distance from the bottom edge as % of frame height in [4, 28] (default `8`). */
+  bottomMarginPct: number;
+  /** Enables per-word karaoke highlight & subtle pop-in animation (default `true`). */
+  karaokeHighlight: boolean;
+  /** CSS hex color for the active karaoke word (`#rgb` or `#rrggbb`, default `'#FFE033'`). */
+  highlightColor: string;
   /** Visual style behind/around the overlay text. */
   backdropStyle: OverlayBackdropStyle;
   /** Multiplier applied to the base overlay font size (1 = default). */
@@ -355,6 +412,10 @@ export type ValidationResult<T> =
 
 export const DEFAULT_OVERLAY_STYLE: Readonly<OverlayStyle> = Object.freeze({
   position: 'bottom',
+  subtitlePosition: 'bottom',
+  bottomMarginPct: 8,
+  karaokeHighlight: true,
+  highlightColor: '#FFE033',
   backdropStyle: 'solid-pill',
   fontScale: 1,
   textColor: '#ffffff',

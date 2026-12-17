@@ -103,7 +103,8 @@ export default function SourceSetupPage() {
                 </p>
                 <p className="ant-upload-text">Kéo thả video gốc định dạng .MP4 vào đây</p>
                 <p className="ant-upload-hint">
-                  Chỉ chấp nhận MP4 (video/mp4). File được đọc trực tiếp trên máy của bạn, không tải lên máy chủ.
+                  Chỉ chấp nhận MP4 (video/mp4). File được đọc trực tiếp trên máy của bạn, không tải
+                  lên máy chủ.
                 </p>
               </Upload.Dragger>
             </Card>

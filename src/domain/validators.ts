@@ -11,6 +11,7 @@
  * that prevents unvalidated data from ever entering the production queue.
  */
 import {
+  ANALYZED_SCENE_ROLE_TAGS,
   ASPECT_RATIOS,
   CONTRACT_VERSION,
   DEFAULT_BATCH_CONFIG,
@@ -26,8 +27,11 @@ import {
   SEGMENT_STRATEGIES,
   SHOT_MOTION_EFFECTS,
   SHOT_TRANSITIONS,
+  SUBTITLE_POSITIONS,
   SUPPORTED_SOURCE_MIME_TYPES,
   TTS_VOICES,
+  type AnalyzedSceneContract,
+  type AnalyzedSceneRoleTag,
   type BatchConfigContract,
   type BatchManifestContract,
   type JobStatus,
@@ -37,8 +41,10 @@ import {
   type RenderOutputMeta,
   type SceneShotContract,
   type SessionDraft,
+  type SourceAnalysisContract,
   type SourceAssetContract,
   type SourceMimeType,
+  type SubtitlePosition,
   type TimeSegment,
   type TtsVoice,
   type ValidatedBatchManifest,
@@ -422,13 +428,42 @@ export function validateOverlayStyle(input: unknown, path: string): ValidationRe
   }
 
   const {
-    position,
+    position = DEFAULT_OVERLAY_STYLE.position,
+    subtitlePosition = DEFAULT_OVERLAY_STYLE.subtitlePosition,
+    bottomMarginPct = DEFAULT_OVERLAY_STYLE.bottomMarginPct,
+    karaokeHighlight = DEFAULT_OVERLAY_STYLE.karaokeHighlight,
+    highlightColor = DEFAULT_OVERLAY_STYLE.highlightColor,
     backdropStyle = DEFAULT_OVERLAY_STYLE.backdropStyle,
     fontScale,
     textColor,
     backgroundOpacity,
   } = input;
   checkEnum(c, `${path}.position`, position, OVERLAY_POSITIONS, 'Vị trí overlay');
+  checkEnum(
+    c,
+    `${path}.subtitlePosition`,
+    subtitlePosition,
+    SUBTITLE_POSITIONS,
+    'Vị trí khóa phụ đề',
+  );
+  checkNumber(
+    c,
+    `${path}.bottomMarginPct`,
+    bottomMarginPct,
+    LIMITS.minBottomMarginPct,
+    LIMITS.maxBottomMarginPct,
+    'Khoảng cách đáy phụ đề (%)',
+  );
+  if (typeof karaokeHighlight !== 'boolean') {
+    c.error(`${path}.karaokeHighlight`, 'type', 'Hiệu ứng Karaoke từng từ phải là boolean.');
+  }
+  if (!isString(highlightColor) || !HEX_COLOR_RE.test(highlightColor)) {
+    c.error(
+      `${path}.highlightColor`,
+      'format',
+      'Màu nổi bật Karaoke phải ở dạng mã hex (#fff hoặc #ffffff).',
+    );
+  }
   checkEnum(
     c,
     `${path}.backdropStyle`,
@@ -451,10 +486,179 @@ export function validateOverlayStyle(input: unknown, path: string): ValidationRe
 
   return c.result(() => ({
     position: position as OverlayStyle['position'],
+    subtitlePosition: subtitlePosition as SubtitlePosition,
+    bottomMarginPct: bottomMarginPct as number,
+    karaokeHighlight: karaokeHighlight as boolean,
+    highlightColor: highlightColor as string,
     backdropStyle: backdropStyle as OverlayBackdropStyle,
     fontScale: fontScale as number,
     textColor: textColor as string,
     backgroundOpacity: backgroundOpacity as number,
+  }));
+}
+
+// ─── 1.1. SourceAnalysisContract & AnalyzedSceneContract ──────────────────────
+
+export function validateAnalyzedSceneContract(
+  input: unknown,
+  maxDurationSec: number | null = null,
+  path = 'scene',
+): ValidationResult<AnalyzedSceneContract> {
+  const c = new IssueCollector();
+  if (!isRecord(input)) {
+    c.error(path, 'required', 'Thiếu dữ liệu cảnh phân tích.');
+    return c.result(() => input as never);
+  }
+
+  const {
+    sceneId,
+    startSec,
+    endSec,
+    durationSec,
+    motionScore,
+    brightnessScore,
+    sharpnessScore,
+    audioEnergyScore,
+    qualityScore,
+    roleTag,
+  } = input;
+
+  checkText(c, `${path}.sceneId`, sceneId, LIMITS.maxIdLength, 'Mã cảnh', true);
+  const startOk = checkNumber(
+    c,
+    `${path}.startSec`,
+    startSec,
+    0,
+    LIMITS.maxSourceDurationSec,
+    'Mốc bắt đầu cảnh',
+  );
+  const endOk = checkNumber(
+    c,
+    `${path}.endSec`,
+    endSec,
+    0,
+    LIMITS.maxSourceDurationSec,
+    'Mốc kết thúc cảnh',
+  );
+  const durOk = checkNumber(
+    c,
+    `${path}.durationSec`,
+    durationSec,
+    0.05,
+    LIMITS.maxSourceDurationSec,
+    'Thời lượng cảnh',
+  );
+
+  if (startOk && endOk) {
+    if (endSec <= startSec) {
+      c.error(`${path}.endSec`, 'range', 'Mốc kết thúc cảnh phải lớn hơn mốc bắt đầu.');
+    }
+    if (maxDurationSec !== null && endSec > maxDurationSec + 0.05) {
+      c.error(`${path}.endSec`, 'overflow', 'Mốc kết thúc cảnh vượt quá thời lượng video nguồn.');
+    }
+    if (durOk && Math.abs(endSec - startSec - durationSec) > 0.05) {
+      c.error(`${path}.durationSec`, 'mismatch', 'durationSec không khớp endSec - startSec.');
+    }
+  }
+
+  checkNumber(c, `${path}.motionScore`, motionScore, 0, 100, 'Điểm chuyển động');
+  checkNumber(c, `${path}.brightnessScore`, brightnessScore, 0, 100, 'Điểm độ sáng');
+  checkNumber(c, `${path}.sharpnessScore`, sharpnessScore, 0, 100, 'Điểm độ nét');
+  checkNumber(c, `${path}.audioEnergyScore`, audioEnergyScore, 0, 100, 'Điểm năng lượng âm thanh');
+  checkNumber(c, `${path}.qualityScore`, qualityScore, 0, 100, 'Điểm chất lượng tổng hợp');
+  checkEnum(c, `${path}.roleTag`, roleTag, ANALYZED_SCENE_ROLE_TAGS, 'Nhãn vai trò cảnh');
+
+  return c.result(() => ({
+    sceneId: (sceneId as string).trim(),
+    startSec: startSec as number,
+    endSec: endSec as number,
+    durationSec: durationSec as number,
+    motionScore: motionScore as number,
+    brightnessScore: brightnessScore as number,
+    sharpnessScore: sharpnessScore as number,
+    audioEnergyScore: audioEnergyScore as number,
+    qualityScore: qualityScore as number,
+    roleTag: roleTag as AnalyzedSceneRoleTag,
+  }));
+}
+
+export function validateSourceAnalysisContract(
+  input: unknown,
+  path = 'sourceAnalysis',
+): ValidationResult<SourceAnalysisContract> {
+  const c = new IssueCollector();
+  if (!isRecord(input)) {
+    c.error(path, 'required', 'Thiếu kết quả phân tích video nguồn.');
+    return c.result(() => input as never);
+  }
+
+  const { sourceId, durationSec, analyzedAt, sampleIntervalSec, scenes, audioPeakTimestampsSec } =
+    input;
+  checkText(c, `${path}.sourceId`, sourceId, LIMITS.maxIdLength, 'ID nguồn phân tích', true);
+  const durationOk = checkNumber(
+    c,
+    `${path}.durationSec`,
+    durationSec,
+    LIMITS.minClipDurationSec,
+    LIMITS.maxSourceDurationSec,
+    'Thời lượng phân tích (giây)',
+  );
+  if (!isIsoTimestamp(analyzedAt)) {
+    c.error(`${path}.analyzedAt`, 'format', 'analyzedAt phải là ISO-8601.');
+  }
+  checkNumber(c, `${path}.sampleIntervalSec`, sampleIntervalSec, 0.1, 5, 'Chu kỳ lấy mẫu (giây)');
+
+  const validScenes: AnalyzedSceneContract[] = [];
+  if (!Array.isArray(scenes) || scenes.length === 0) {
+    c.error(`${path}.scenes`, 'required', 'Danh sách cảnh phân tích phải là mảng không rỗng.');
+  } else {
+    scenes.forEach((scene, idx) => {
+      const res = validateAnalyzedSceneContract(
+        scene,
+        durationOk ? durationSec : null,
+        `${path}.scenes[${idx}]`,
+      );
+      if (res.ok) validScenes.push(res.value);
+      else c.merge(res.issues);
+    });
+  }
+
+  const validPeaks: number[] = [];
+  if (!Array.isArray(audioPeakTimestampsSec)) {
+    c.error(`${path}.audioPeakTimestampsSec`, 'type', 'audioPeakTimestampsSec phải là mảng số.');
+  } else {
+    audioPeakTimestampsSec.forEach((peak, idx) => {
+      const maxPeak = durationOk ? durationSec : LIMITS.maxSourceDurationSec;
+      if (
+        checkNumber(
+          c,
+          `${path}.audioPeakTimestampsSec[${idx}]`,
+          peak,
+          0,
+          maxPeak,
+          'Mốc đỉnh âm thanh',
+        )
+      ) {
+        validPeaks.push(peak);
+      }
+    });
+  }
+
+  return c.result(() => ({
+    sourceId: (sourceId as string).trim(),
+    durationSec: durationSec as number,
+    analyzedAt: analyzedAt as string,
+    sampleIntervalSec: sampleIntervalSec as number,
+    scenes: validScenes,
+    audioPeakTimestampsSec: validPeaks,
+    summary: {
+      totalScenes: validScenes.length,
+      highlightScenes: validScenes.filter(
+        (scene) => scene.roleTag === 'hook-candidate' || scene.roleTag === 'action-highlight',
+      ).length,
+      filteredLowQualityScenes: validScenes.filter((scene) => scene.roleTag === 'low-quality')
+        .length,
+    },
   }));
 }
 
@@ -515,9 +719,15 @@ export function validateVideoScriptItem(
     'Nội dung video',
     true,
   );
+  const contentValue = contentOk ? contentText : isString(contentText) ? contentText : '';
 
   if (hookOk && bodyOk && captionOk) {
-    if (hook.trim() === '' && body.trim() === '' && caption.trim() === '' && contentText.trim() === '') {
+    if (
+      hook.trim() === '' &&
+      body.trim() === '' &&
+      caption.trim() === '' &&
+      contentValue.trim() === ''
+    ) {
       c.error(
         path,
         'required',
@@ -618,8 +828,22 @@ function validateSceneShot(
   }
   const { sourceStartSec, sourceEndSec, durationSec, playbackRate, transitionIn, motionEffect } =
     input;
-  const startOk = checkNumber(c, `${path}.sourceStartSec`, sourceStartSec, 0, source.durationSec, 'Mốc đầu cảnh');
-  const endOk = checkNumber(c, `${path}.sourceEndSec`, sourceEndSec, 0, source.durationSec, 'Mốc cuối cảnh');
+  const startOk = checkNumber(
+    c,
+    `${path}.sourceStartSec`,
+    sourceStartSec,
+    0,
+    source.durationSec,
+    'Mốc đầu cảnh',
+  );
+  const endOk = checkNumber(
+    c,
+    `${path}.sourceEndSec`,
+    sourceEndSec,
+    0,
+    source.durationSec,
+    'Mốc cuối cảnh',
+  );
   checkNumber(
     c,
     `${path}.durationSec`,
@@ -668,7 +892,14 @@ function validateEditPlans(
     }
     const { variationId, variationSignature, stylePreset, colorFilter, shots, captions } = value;
     checkText(c, `${path}.variationId`, variationId, LIMITS.maxIdLength, 'variationId', true);
-    checkText(c, `${path}.variationSignature`, variationSignature, LIMITS.maxIdLength, 'variationSignature', true);
+    checkText(
+      c,
+      `${path}.variationSignature`,
+      variationSignature,
+      LIMITS.maxIdLength,
+      'variationSignature',
+      true,
+    );
     checkEnum(c, `${path}.stylePreset`, stylePreset, EDIT_STYLE_PRESETS, 'Phong cách dựng');
 
     let normalizedFilter: VideoEditPlanContract['colorFilter'] = {
@@ -730,9 +961,29 @@ function validateEditPlans(
         const { kind, text, startSec, endSec, backdropStyle } = caption;
         checkEnum(c, `${captionPath}.kind`, kind, ['hook', 'body', 'cta'], 'Loại phụ đề');
         checkText(c, `${captionPath}.text`, text, LIMITS.maxBodyLength, 'Nội dung phụ đề', true);
-        checkNumber(c, `${captionPath}.startSec`, startSec, 0, slot.targetDurationSec, 'Thời điểm bắt đầu phụ đề');
-        checkNumber(c, `${captionPath}.endSec`, endSec, 0, slot.targetDurationSec, 'Thời điểm kết thúc phụ đề');
-        checkEnum(c, `${captionPath}.backdropStyle`, backdropStyle, OVERLAY_BACKDROP_STYLES, 'Kiểu nền phụ đề');
+        checkNumber(
+          c,
+          `${captionPath}.startSec`,
+          startSec,
+          0,
+          slot.targetDurationSec,
+          'Thời điểm bắt đầu phụ đề',
+        );
+        checkNumber(
+          c,
+          `${captionPath}.endSec`,
+          endSec,
+          0,
+          slot.targetDurationSec,
+          'Thời điểm kết thúc phụ đề',
+        );
+        checkEnum(
+          c,
+          `${captionPath}.backdropStyle`,
+          backdropStyle,
+          OVERLAY_BACKDROP_STYLES,
+          'Kiểu nền phụ đề',
+        );
         if (isFiniteNumber(startSec) && isFiniteNumber(endSec) && endSec <= startSec) {
           c.error(`${captionPath}.endSec`, 'range', 'Phụ đề phải có thời lượng lớn hơn 0.');
         }
@@ -1006,7 +1257,11 @@ export function validateBatchManifest(input: unknown): ValidationResult<Validate
     c.merge(plansRes.ok ? plansRes.warnings : plansRes.issues);
     if (plansRes.ok) editPlans = plansRes.value;
   } else if (input.editPlans !== undefined) {
-    c.error('editPlans', 'state', 'Không thể kiểm định kế hoạch dựng nếu nguồn hoặc kịch bản không hợp lệ.');
+    c.error(
+      'editPlans',
+      'state',
+      'Không thể kiểm định kế hoạch dựng nếu nguồn hoặc kịch bản không hợp lệ.',
+    );
   }
 
   return c.result(() => {
@@ -1079,8 +1334,7 @@ export function parseScriptsImport(
       body: item.body ?? '',
       caption: item.caption ?? '',
       targetDurationSec:
-        item.targetDurationSec ??
-        (config?.clipDurationSec ?? DEFAULT_BATCH_CONFIG.clipDurationSec),
+        item.targetDurationSec ?? config?.clipDurationSec ?? DEFAULT_BATCH_CONFIG.clipDurationSec,
       contentText:
         item.contentText ??
         [item.hook, item.body, item.caption]

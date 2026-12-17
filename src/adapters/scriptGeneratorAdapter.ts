@@ -232,8 +232,29 @@ function normalizeOverlay(rawOverlay: unknown): VideoScriptItem['overlay'] {
       ? rawOverlay.textColor.trim()
       : DEFAULT_OVERLAY_STYLE.textColor;
 
+  const highlightColor =
+    typeof rawOverlay.highlightColor === 'string' &&
+    HEX_COLOR_RE.test(rawOverlay.highlightColor.trim())
+      ? rawOverlay.highlightColor.trim()
+      : DEFAULT_OVERLAY_STYLE.highlightColor;
+
   return {
+    ...DEFAULT_OVERLAY_STYLE,
     position,
+    subtitlePosition: 'bottom',
+    bottomMarginPct: round3(
+      clampNumber(
+        rawOverlay.bottomMarginPct,
+        LIMITS.minBottomMarginPct,
+        LIMITS.maxBottomMarginPct,
+        DEFAULT_OVERLAY_STYLE.bottomMarginPct,
+      ),
+    ),
+    karaokeHighlight:
+      typeof rawOverlay.karaokeHighlight === 'boolean'
+        ? rawOverlay.karaokeHighlight
+        : DEFAULT_OVERLAY_STYLE.karaokeHighlight,
+    highlightColor,
     backdropStyle,
     textColor,
     fontScale: round3(

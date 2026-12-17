@@ -2,6 +2,7 @@ import { describe, expect, it } from 'vitest';
 
 import {
   CONTRACT_VERSION,
+  DEFAULT_OVERLAY_STYLE,
   DEFAULT_VOICE_CONFIG,
   SAFE_ZONE_9_16,
   createEmptyVideoScriptItem,
@@ -24,7 +25,9 @@ import {
   parseSessionDraft,
   validateBatchConfigContract,
   validateBatchManifest,
+  validateOverlayStyle,
   validateRenderJobContract,
+  validateSourceAnalysisContract,
   validateSourceAssetContract,
   validateVideoScriptItem,
   validateVideoScriptList,
@@ -308,8 +311,11 @@ describe('DATA-CONTRACT validators', () => {
     });
 
     it('migrates v1 scripts to per-video duration and merged content, requiring old sources to be reselected', () => {
-      const { targetDurationSec: _duration, contentText: _content, ...legacyScript } =
-        FIXTURE_VIDEO_SCRIPTS[0]!;
+      const {
+        targetDurationSec: _duration,
+        contentText: _content,
+        ...legacyScript
+      } = FIXTURE_VIDEO_SCRIPTS[0]!;
       const { mimeType: _mime, fileName: _name, ...oldSource } = FIXTURE_SOURCE_ASSET;
       const migrated = parseSessionDraft({
         contractVersion: '1.0.0',
@@ -339,6 +345,76 @@ describe('DATA-CONTRACT validators', () => {
       if (!res.ok) {
         expect(issuesForPath(res.issues, 'scripts[0]').length).toBeGreaterThan(0);
         expect(issuesForPath(res.issues, 'scripts[1]')).toHaveLength(0);
+      }
+    });
+
+    it('backfills bottom-locked subtitle fields for legacy OverlayStyle drafts and enforces bounds', () => {
+      const legacy = validateOverlayStyle(
+        {
+          position: 'bottom',
+          backdropStyle: 'solid-pill',
+          fontScale: 1,
+          textColor: '#ffffff',
+          backgroundOpacity: 0.55,
+        },
+        'scripts[0].overlay',
+      );
+      expect(legacy.ok).toBe(true);
+      if (legacy.ok) {
+        expect(legacy.value.subtitlePosition).toBe('bottom');
+        expect(legacy.value.bottomMarginPct).toBe(DEFAULT_OVERLAY_STYLE.bottomMarginPct);
+        expect(legacy.value.karaokeHighlight).toBe(true);
+        expect(legacy.value.highlightColor).toBe('#FFE033');
+      }
+
+      const invalid = validateOverlayStyle(
+        {
+          ...DEFAULT_OVERLAY_STYLE,
+          bottomMarginPct: 45,
+          karaokeHighlight: 'yes',
+          highlightColor: 'yellow',
+        },
+        'scripts[0].overlay',
+      );
+      expect(invalid.ok).toBe(false);
+      if (!invalid.ok) {
+        const paths = invalid.issues.map((i) => i.path);
+        expect(paths).toContain('scripts[0].overlay.bottomMarginPct');
+        expect(paths).toContain('scripts[0].overlay.karaokeHighlight');
+        expect(paths).toContain('scripts[0].overlay.highlightColor');
+      }
+    });
+
+    it('validates SourceAnalysisContract bounds and rejects malformed scene scores', () => {
+      const invalid = validateSourceAnalysisContract({
+        sourceId: '',
+        durationSec: 18,
+        analyzedAt: 'not-a-date',
+        sampleIntervalSec: 0.5,
+        scenes: [
+          {
+            sceneId: 'scene-1',
+            startSec: 5,
+            endSec: 4,
+            durationSec: -1,
+            motionScore: 150,
+            brightnessScore: 50,
+            sharpnessScore: 50,
+            audioEnergyScore: 50,
+            qualityScore: 50,
+            roleTag: 'unknown-tag',
+          },
+        ],
+        audioPeakTimestampsSec: [999],
+      });
+      expect(invalid.ok).toBe(false);
+      if (!invalid.ok) {
+        const paths = invalid.issues.map((i) => i.path);
+        expect(paths).toContain('sourceAnalysis.sourceId');
+        expect(paths).toContain('sourceAnalysis.scenes[0].endSec');
+        expect(paths).toContain('sourceAnalysis.scenes[0].motionScore');
+        expect(paths).toContain('sourceAnalysis.scenes[0].roleTag');
+        expect(paths).toContain('sourceAnalysis.audioPeakTimestampsSec[0]');
       }
     });
   });

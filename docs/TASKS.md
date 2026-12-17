@@ -1,21 +1,27 @@
 # TASKS — Lộ trình phát triển `ai-video-batch-studio`
 
-Lộ trình dự án được tổ chức theo cấu trúc **7 Core MVP + 2 Nâng cao** (tổng cộng 9 task), tuân thủ nghiêm ngặt kiến trúc **Client-Side Modular, Contract-Driven & Local-First** trong [AGENTS.md](../AGENTS.md) và [DATA-CONTRACT.md](./DATA-CONTRACT.md).
+Lộ trình dự án được tổ chức theo cấu trúc **7 Core MVP + 2 Nâng cao + Core v2.0 + 6 hạng mục Phase v2.1 → v3.0** (tổng cộng 16 task), tuân thủ nghiêm ngặt kiến trúc **Client-Side Modular, Contract-Driven & Local-First** trong [AGENTS.md](../AGENTS.md) và [DATA-CONTRACT.md](./DATA-CONTRACT.md).
 
 ## Tổng quan trạng thái
 
-| Mã Task  | Nhóm     | Tên hạng mục                                                        | Trạng thái |
-| -------- | -------- | ------------------------------------------------------------------- | ---------- |
-| TASK-001 | Core MVP | Khởi tạo nền tảng dự án, CI & Git Hygiene                           | `[DONE]`   |
-| TASK-002 | Core MVP | Thiết kế 4 hợp đồng `DATA-CONTRACT`, Validators & Fixtures chuẩn    | `[DONE]`   |
-| TASK-003 | Core MVP | Inspection video nguồn cục bộ & màn hình `SourceSetupPage`          | `[DONE]`   |
-| TASK-004 | Core MVP | Import kịch bản hàng loạt từ CSV/Excel + tải file CSV mẫu           | `[DONE]`   |
-| TASK-005 | Core MVP | Bật/tắt lưới Safe-Zone 9:16 (TikTok/Shopee) & kiểu nền chữ overlay  | `[DONE]`   |
-| TASK-006 | Core MVP | Hàng đợi `BatchQueueEngine` & `BrowserCanvasAdapter` cục bộ         | `[DONE]`   |
-| TASK-007 | Core MVP | Lưu trữ cục bộ (`localStorage` + `IndexedDB`) & `ExportHistoryPage` | `[DONE]`   |
-| TASK-008 | Nâng cao | AI sinh biến thể kịch bản / hook hàng loạt (BYOK)                   | `[DONE]`   |
-| TASK-009 | Nâng cao | Adapter giọng đọc AI TTS & khớp phụ đề theo mốc thời gian           | `[DONE]`   |
-| TASK-010 | Core v2.0 | Core Pro Auto-Editor: planner độc bản, dựng đa cảnh & studio thống nhất | `[DONE]` |
+| Mã Task  | Nhóm         | Tên hạng mục                                                                                              | Trạng thái  |
+| -------- | ------------ | --------------------------------------------------------------------------------------------------------- | ----------- |
+| TASK-001 | Core MVP     | Khởi tạo nền tảng dự án, CI & Git Hygiene                                                                 | `[DONE]`    |
+| TASK-002 | Core MVP     | Thiết kế 4 hợp đồng `DATA-CONTRACT`, Validators & Fixtures chuẩn                                          | `[DONE]`    |
+| TASK-003 | Core MVP     | Inspection video nguồn cục bộ & màn hình `SourceSetupPage`                                                | `[DONE]`    |
+| TASK-004 | Core MVP     | Import kịch bản hàng loạt từ CSV/Excel + tải file CSV mẫu                                                 | `[DONE]`    |
+| TASK-005 | Core MVP     | Bật/tắt lưới Safe-Zone 9:16 (TikTok/Shopee) & kiểu nền chữ overlay                                        | `[DONE]`    |
+| TASK-006 | Core MVP     | Hàng đợi `BatchQueueEngine` & `BrowserCanvasAdapter` cục bộ                                               | `[DONE]`    |
+| TASK-007 | Core MVP     | Lưu trữ cục bộ (`localStorage` + `IndexedDB`) & `ExportHistoryPage`                                       | `[DONE]`    |
+| TASK-008 | Nâng cao     | AI sinh biến thể kịch bản / hook hàng loạt (BYOK)                                                         | `[DONE]`    |
+| TASK-009 | Nâng cao     | Adapter giọng đọc AI TTS & khớp phụ đề theo mốc thời gian                                                 | `[DONE]`    |
+| TASK-010 | Core v2.0    | Core Pro Auto-Editor: planner độc bản, dựng đa cảnh & studio thống nhất                                   | `[DONE]`    |
+| TASK-011 | Phase v2.1–3 | Deep Source Video Analyzer (quét chuyển cảnh, độ nét, năng lượng chuyển động & đỉnh âm thanh từ suộc MP4) | `[DONE]`    |
+| TASK-012 | Phase v2.1–3 | Bottom-Locked CapCut Subtitle Engine (khóa phụ đề dưới cùng, tối đa 2 dòng, karaoke highlight & cách đáy) | `[DONE]`    |
+| TASK-013 | Phase v2.1–3 | Cinema Color Grading, Speed Ramp & Whip FX                                                                | `[PLANNED]` |
+| TASK-014 | Phase v2.1–3 | Nhạc nền (BGM) & Auto-Ducking Audio Mastering                                                             | `[PLANNED]` |
+| TASK-015 | Phase v2.1–3 | Brand Kit Watermark, CTA End-Card & Visual Shot Timeline                                                  | `[PLANNED]` |
+| TASK-016 | Phase v2.1–3 | Production Turbo (Batch ZIP Export, Screen Wake Lock & WebCodecs)                                         | `[PLANNED]` |
 
 ---
 
@@ -163,18 +169,6 @@ Lộ trình dự án được tổ chức theo cấu trúc **7 Core MVP + 2 Nân
   - Mọi kịch bản AI sinh ra đều đi qua `validateVideoScriptList()` và tự kẹp thời gian nằm gọn trong thời lượng video nguồn.
   - Có unit test mock `fetch` đầy đủ (JSON chuẩn, clamp thời gian, lỗi 401/429/500, hủy qua `AbortSignal`).
 
-  ---
-
-  ## Mốc v2.0 — Core Pro Auto-Editor
-
-  ### `[DONE]` TASK-010 — Core Pro Auto-Editor (v2.0)
-
-  - MP4-only được cưỡng chế ở hợp đồng nguồn, luồng nạp file và adapter; draft `1.0.0` được migrate về thời lượng riêng và nội dung hợp nhất.
-  - `smartEditPlanner` phân tích Hook/Thân bài/CTA, lập các shot theo vùng nguồn, hiệu ứng và bộ lọc tất định, khớp đúng thời lượng từng video kể cả khi đầu ra dài hơn nguồn.
-  - `ProEditorCanvasAdapter` là adapter mặc định, dựng đa cảnh với chuyển cảnh, chuyển động, lọc màu, phụ đề và tiến độ theo shot; có fallback test và hủy qua `AbortSignal`.
-  - `UnifiedStudioPage` gom nạp nguồn, cấu hình, nội dung, dựng và tiến độ trên một màn hình; lịch sử và AI/TTS nâng cao vẫn mở qua Drawer.
-  - Acceptance: planner và adapter có unit test; UI không được import planner/adapter trực tiếp; đủ năm cổng `format:check`, `lint`, `typecheck`, `test`, `build`.
-
 ---
 
 ### `[DONE]` TASK-009 — Adapter giọng đọc AI TTS & khớp phụ đề theo mốc thời gian
@@ -196,3 +190,84 @@ Lộ trình dự án được tổ chức theo cấu trúc **7 Core MVP + 2 Nân
   - Đăng ký adapter mới qua `AdapterRegistry` mà không sửa `BatchQueueEngine`, giữ tương thích ngược 100% với bản nháp `localStorage` cũ chưa có `voiceConfig`.
   - Phụ đề động chia đều mốc hiển thị nối tiếp nhau theo tổng `audioDurationSec`, thời lượng render kẹp an toàn ≤ `source.durationSec` và tự lặp mượt đoạn nguồn khi giọng đọc dài hơn đoạn cắt gốc.
   - Hỗ trợ huỷ tức thì qua `AbortSignal`, báo lỗi API TTS rõ ràng mà tuyệt đối không lộ API key, và vượt qua đủ 5 cổng chất lượng.
+
+---
+
+## Phần C — Mốc v2.0 (Core Pro Auto-Editor)
+
+### `[DONE]` TASK-010 — Core Pro Auto-Editor (v2.0)
+
+- **Đầu vào**: 01 video suộc gốc định dạng `.mp4`, cấu hình lô và kịch bản/thời lượng riêng (Phút/Giây + Nội dung) cho từng video.
+- **Đầu ra**:
+  - Khóa MP4-only ở hợp đồng nguồn, luồng nạp file và adapter; migrate bản nháp `1.0.0` sang thời lượng riêng và nội dung hợp nhất (`CONTRACT_VERSION = 2.0.0`).
+  - `src/services/smartEditPlanner.ts` phân tích Hook/Thân bài/CTA, lập các shot theo vùng nguồn, hiệu ứng và bộ lọc tất định, khớp đúng thời lượng từng video kể cả khi đầu ra dài hơn nguồn.
+  - `src/adapters/proEditorCanvasAdapter.ts` là adapter mặc định, dựng đa cảnh với chuyển cảnh, chuyển động, lọc màu, phụ đề và tiến độ theo shot; có fallback test và hủy qua `AbortSignal`.
+  - `src/features/video-batch/pages/UnifiedStudioPage.tsx` gom nạp nguồn, cấu hình, nội dung, dựng và tiến độ trên một màn hình; lịch sử và AI/TTS nâng cao vẫn mở qua Drawer.
+- **Tiêu chí nghiệm thu (Acceptance Criteria)**:
+  - `smartEditPlanner` và `ProEditorCanvasAdapter` đều có unit test riêng (`tests/services/smartEditPlanner.test.ts`, `tests/adapters/proEditorCanvasAdapter.test.ts`).
+  - UI không import trực tiếp planner/adapter (được khóa trong `eslint.config.js`).
+  - Vượt qua đầy đủ 5 cổng `format:check`, `lint`, `typecheck`, `test`, `build`.
+
+---
+
+## Phần D — Phase v2.1 → v3.0 — Pro Auto-Editor & Deep Analysis
+
+### `[DONE]` TASK-011 — Deep Source Video Analyzer
+
+- **Đầu vào**: File video suộc gốc `.mp4` được người dùng chọn/kéo thả hoặc video MP4 mẫu cục bộ.
+- **Đầu ra**:
+  - Hợp đồng `SourceAnalysisContract` & `AnalyzedSceneContract` trong `src/domain/contracts.ts`, kiểm định trong `src/domain/validators.ts` và đặc tả trong `docs/DATA-CONTRACT.md`.
+  - Pure service `src/services/sourceVideoAnalyzer.ts` lấy mẫu khung hình offscreen (`96×54`) phát hiện chuyển cảnh thật, chấm điểm độ sáng/độ nét/năng lượng chuyển động, phân tích đỉnh âm thanh (`audioPeakTimestampsSec`), báo tiến độ `%` realtime và hỗ trợ hủy qua `AbortSignal`.
+  - Nâng cấp `src/services/smartEditPlanner.ts` ưu tiên `SourceAnalysisContract`: lọc bỏ cảnh `low-quality`, chọn cảnh Hook mở đầu từ `hook-candidate` / `action-highlight` không trùng nhau giữa `N` video và căn mốc cắt bám ranh giới cảnh thật & nhịp âm thanh.
+  - Hiển thị tiến trình quét và tóm tắt phân tích ngay dưới video nguồn trên `UnifiedStudioPage.tsx`.
+- **File tác động**:
+  - `src/domain/contracts.ts`, `src/domain/validators.ts`, `docs/DATA-CONTRACT.md`
+  - `src/services/sourceVideoAnalyzer.ts`, `src/services/smartEditPlanner.ts`
+  - `src/features/video-batch/state/useBatchStudioStore.ts`, `src/features/video-batch/pages/UnifiedStudioPage.tsx`
+  - `eslint.config.js`, `tests/services/sourceVideoAnalyzer.test.ts`
+- **Tiêu chí nghiệm thu (Acceptance Criteria)**:
+  - Phát hiện chính xác ranh giới chuyển cảnh thật, phân loại và lọc bỏ cảnh tối/mờ `low-quality`.
+  - Chọn cảnh mở đầu Highlight không trùng lặp cho 5–10 video trong batch và căn mốc cắt trong ranh giới cảnh thật.
+  - Khóa `sourceVideoAnalyzer.ts` trong `eslint.config.js` để tầng UI không import trực tiếp.
+
+---
+
+### `[DONE]` TASK-012 — Bottom-Locked CapCut Subtitle Engine
+
+- **Đầu vào**: `OverlayStyle` của từng `VideoScriptItem` và cấu hình vị trí phụ đề từ `UnifiedStudioPage.tsx`.
+- **Đầu ra**:
+  - Mở rộng `OverlayStyle` (tương thích ngược hoàn toàn với bản nháp `localStorage` cũ): khóa mặc định `position: 'bottom'` & `subtitlePosition: 'bottom'`, bổ sung `bottomMarginPct` (`4%–28%`, mặc định `8%`), `karaokeHighlight` (mặc định `true`) và `highlightColor` (mặc định `'#FFE033'`).
+  - Nâng cấp trình vẽ chữ trong `src/adapters/proEditorCanvasAdapter.ts` và đồng bộ helper ở `src/adapters/browserCanvasAdapter.ts`: tự ngắt phụ đề ngắn (4–8 từ, tối đa 2 dòng), neo đáy lên (`textBaseline = 'bottom'`) tại `canvasHeight * (1 - bottomMarginPct / 100)`, hiệu ứng Karaoke highlight từng từ kèm pop-in `1.06x`, viền đen/đổ bóng sắc nét; Hook tiêu đề chỉ hiển thị 2.5 giây đầu rồi trả không gian sạch cho sản phẩm.
+  - Cụm điều khiển **"Vị trí phụ đề (Dưới cùng)"** trên `UnifiedStudioPage.tsx` gồm slider `Cách đáy (%)`, nút preset _Sát đáy (8%)_ / _Né thanh TikTok/Shopee (22%)_, công tắc Karaoke từng từ và xem trước vị trí chữ trực tiếp trên khung video nguồn.
+- **File tác động**:
+  - `src/domain/contracts.ts`, `src/domain/validators.ts`, `src/domain/fixtures.ts`, `docs/DATA-CONTRACT.md`
+  - `src/adapters/browserCanvasAdapter.ts`, `src/adapters/proEditorCanvasAdapter.ts`
+  - `src/features/video-batch/state/useBatchStudioStore.ts`, `src/features/video-batch/pages/UnifiedStudioPage.tsx`
+  - `tests/adapters/proEditorCanvasAdapter.test.ts`, `tests/domain/validators.test.ts`
+- **Tiêu chí nghiệm thu (Acceptance Criteria)**:
+  - Phụ đề nội dung luôn neo ở phần dưới cùng theo đúng `bottomMarginPct`, tối đa 2 dòng và không che sản phẩm ở giữa khung hình.
+  - Karaoke highlight đổi màu & phóng nhẹ đúng từ đang phát; giữ tương thích ngược 100% với draft `localStorage` cũ.
+
+---
+
+### `[PLANNED]` TASK-013 — Cinema Color Grading, Speed Ramp & Whip FX
+
+- **Mục tiêu**: Bổ sung bộ preset LUT màu điện ảnh (`Teal & Orange`, `Warm Film`, `Clean Commercial`, `Moody Contrast`), đường cong speed-ramp mượt vào/ra giữa các shot và hiệu ứng chuyển cảnh Whip Pan / Zoom Blur chuyên nghiệp trên Canvas.
+
+---
+
+### `[PLANNED]` TASK-014 — Nhạc nền (BGM) & Auto-Ducking Audio Mastering
+
+- **Mục tiêu**: Cho phép nạp nhạc nền `.mp3`/`.wav` cục bộ ngay trên trình duyệt, tự động căn vòng lặp theo thời lượng video và thực hiện Auto-Ducking (tự hạ âm lượng nhạc nền khi giọng đọc AI TTS hoặc tiếng gốc đang nói) qua Web Audio API.
+
+---
+
+### `[PLANNED]` TASK-015 — Brand Kit Watermark, CTA End-Card & Visual Shot Timeline
+
+- **Mục tiêu**: Cho phép gắn logo/watermark thương hiệu (góc, độ mờ, kích thước), tạo thẻ CTA End-Card cuối video và hiển thị thanh Visual Shot Timeline để người dùng xem nhanh chuỗi cảnh đã được planner tự cắt trước khi bấm dựng.
+
+---
+
+### `[PLANNED]` TASK-016 — Production Turbo (Batch ZIP Export, Screen Wake Lock & WebCodecs)
+
+- **Mục tiêu**: Nâng tốc độ sản xuất hàng loạt bằng đóng gói tải 1 chạm `.zip` cục bộ, giữ màn hình luôn bật qua Screen Wake Lock API khi đang chạy batch dài và bổ sung adapter xuất tốc độ cao sử dụng WebCodecs API.

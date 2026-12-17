@@ -39,6 +39,7 @@ import {
 import {
   CONTRACT_VERSION,
   DEFAULT_BATCH_CONFIG,
+  DEFAULT_OVERLAY_STYLE,
   DEFAULT_VOICE_CONFIG,
   LIMITS,
   createEmptyVideoScriptItem,
@@ -48,6 +49,7 @@ import {
   type ExportHistoryEntry,
   type OverlayStyle,
   type QueueSnapshot,
+  type SourceAnalysisContract,
   type SourceAssetContract,
   type ValidatedBatchManifest,
   type ValidationIssue,
@@ -74,6 +76,10 @@ import { BatchQueueEngine } from '../../../services/batchQueueEngine';
 import { captureThumbnail, inspectSourceFile } from '../../../services/mediaInspector';
 import { buildUniqueEditPlans } from '../../../services/smartEditPlanner';
 import {
+  SourceAnalysisAbortedError,
+  analyzeSourceVideo,
+} from '../../../services/sourceVideoAnalyzer';
+import {
   createStorageService,
   downloadBlob,
   type StorageEstimate,
@@ -94,6 +100,11 @@ export interface SourceState {
   error: string | null;
   /** Source metadata restored from localStorage draft; user re-selects the local file. */
   pendingReselect: SourceAssetContract | null;
+  /** Deep scene/quality/audio analysis state for TASK-011. */
+  analysisStatus: 'idle' | 'analyzing' | 'ready' | 'error';
+  analysisProgress: number;
+  analysisStage: string | null;
+  analysis: SourceAnalysisContract | null;
 }
 
 export interface ValidationState {
@@ -174,6 +185,7 @@ let unsubscribeEngine = engine.subscribe((queue) => setState({ queue }));
 let sourceToken = 0;
 let persistTimer: ReturnType<typeof setTimeout> | null = null;
 let aiAbortController: AbortController | null = null;
+let analysisAbortController: AbortController | null = null;
 
 // ─── Pure State Helpers ───────────────────────────────────────────────────────
 
@@ -265,6 +277,10 @@ const emptySource = (pendingReselect: SourceAssetContract | null = null): Source
   progress: 0,
   error: null,
   pendingReselect,
+  analysisStatus: 'idle',
+  analysisProgress: 0,
+  analysisStage: null,
+  analysis: null,
 });
 
 const errorMessage = (err: unknown): string => (err instanceof Error ? err.message : String(err));
@@ -457,6 +473,10 @@ export const batchStudioActions = {
       };
     }
     const token = ++sourceToken;
+    if (analysisAbortController) {
+      analysisAbortController.abort();
+      analysisAbortController = null;
+    }
     const previous = state.source;
     revokeSourcePreview(previous);
 
@@ -482,6 +502,10 @@ export const batchStudioActions = {
           progress: 1,
           error: validated.ok ? null : 'Video suộc gốc chưa đạt DATA-CONTRACT.',
           pendingReselect: null,
+          analysisStatus: validated.ok ? 'analyzing' : 'idle',
+          analysisProgress: 0,
+          analysisStage: validated.ok ? 'Đang quét chuyển cảnh & chất lượng suộc gốc…' : null,
+          analysis: null,
         },
       });
 
@@ -492,6 +516,61 @@ export const batchStudioActions = {
           issues: validated.issues,
         };
       }
+
+      // Launch deep source analysis asynchronously with AbortSignal cancellation.
+      const controller = new AbortController();
+      analysisAbortController = controller;
+      let lastBucket = -1;
+      void analyzeSourceVideo({
+        sourceId: validated.value.id,
+        file,
+        durationSec: validated.value.durationSec,
+        signal: controller.signal,
+        onAnalyzeProgress: (ratio, stageLabel) => {
+          if (token !== sourceToken) return;
+          const bucket = Math.floor(ratio * 50);
+          if (bucket !== lastBucket || ratio >= 1) {
+            lastBucket = bucket;
+            setState({
+              source: {
+                ...state.source,
+                analysisStatus: 'analyzing',
+                analysisProgress: ratio,
+                analysisStage: stageLabel ?? state.source.analysisStage,
+              },
+            });
+          }
+        },
+      })
+        .then((analysis) => {
+          if (token !== sourceToken) return;
+          setState({
+            source: {
+              ...state.source,
+              analysisStatus: 'ready',
+              analysisProgress: 1,
+              analysisStage: 'Hoàn tất phân tích suộc gốc',
+              analysis,
+            },
+          });
+        })
+        .catch((err: unknown) => {
+          if (token !== sourceToken || err instanceof SourceAnalysisAbortedError) return;
+          setState({
+            source: {
+              ...state.source,
+              analysisStatus: 'error',
+              analysisProgress: 0,
+              analysisStage: errorMessage(err),
+              analysis: null,
+            },
+          });
+        })
+        .finally(() => {
+          if (analysisAbortController === controller) {
+            analysisAbortController = null;
+          }
+        });
 
       return {
         ok: true,
@@ -545,6 +624,10 @@ export const batchStudioActions = {
 
   clearSource(): void {
     sourceToken++;
+    if (analysisAbortController) {
+      analysisAbortController.abort();
+      analysisAbortController = null;
+    }
     revokeSourcePreview(state.source);
     commitInputs({ source: emptySource() });
   },
@@ -591,12 +674,28 @@ export const batchStudioActions = {
       sourceDurationSec: state.source.asset.durationSec,
       scripts: state.scripts,
       seed: state.config.seed,
+      sourceAnalysis: state.source.analysis,
     });
   },
 
   applyOverlayToAll(overlay: OverlayStyle): void {
     commitInputs({
       scripts: state.scripts.map((slot) => ({ ...slot, overlay: { ...overlay } })),
+    });
+  },
+
+  applySubtitleSettingsToAll(patch: Partial<OverlayStyle>): void {
+    commitInputs({
+      scripts: state.scripts.map((slot) => ({
+        ...slot,
+        overlay: {
+          ...DEFAULT_OVERLAY_STYLE,
+          ...slot.overlay,
+          ...patch,
+          position: 'bottom',
+          subtitlePosition: 'bottom',
+        },
+      })),
     });
   },
 
@@ -839,6 +938,7 @@ export const batchStudioActions = {
       sourceDurationSec: state.source.asset.durationSec,
       scripts,
       seed: state.config.seed,
+      sourceAnalysis: state.source.analysis,
     });
     const raw: BatchManifestContract = {
       contractVersion: CONTRACT_VERSION,

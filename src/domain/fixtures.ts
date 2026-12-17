@@ -79,9 +79,10 @@ export const FIXTURE_VIDEO_SCRIPTS: readonly VideoScriptItem[] = Object.freeze([
     startOffsetSec: 6,
     overlay: {
       ...DEFAULT_OVERLAY_STYLE,
-      position: 'center',
+      position: 'bottom',
       backdropStyle: 'outline-shadow',
-      textColor: '#ffe58f',
+      textColor: '#ffffff',
+      highlightColor: '#FFE033',
     },
   },
   {
@@ -96,7 +97,7 @@ export const FIXTURE_VIDEO_SCRIPTS: readonly VideoScriptItem[] = Object.freeze([
     startOffsetSec: null,
     overlay: {
       ...DEFAULT_OVERLAY_STYLE,
-      position: 'top',
+      position: 'bottom',
       backdropStyle: 'subtitle-bar',
       fontScale: 1.1,
       backgroundOpacity: 0.7,
