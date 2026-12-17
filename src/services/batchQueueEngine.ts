@@ -225,7 +225,11 @@ export class BatchQueueEngine {
       const pendingIds = this.snapshot.jobs.filter((j) => j.status === 'queued').map((j) => j.id);
       const workerCount = Math.max(
         1,
-        Math.min(this.opts.concurrency, this.adapter.capabilities.maxConcurrency, pendingIds.length),
+        Math.min(
+          this.opts.concurrency,
+          this.adapter.capabilities.maxConcurrency,
+          pendingIds.length,
+        ),
       );
 
       const runWorker = async () => {

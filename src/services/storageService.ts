@@ -279,11 +279,9 @@ export function createStorageService(deps: StorageDeps = {}): StorageService {
         const db = await conn;
         const readStore = db.transaction(STORE_OUTPUTS).objectStore(STORE_OUTPUTS);
         const bgmRecord = (await awaitRequest(readStore.get(SESSION_BGM_KEY))) as
-          | StoredOutputRecord
-          | undefined;
+          StoredOutputRecord | undefined;
         const logoRecord = (await awaitRequest(readStore.get(SESSION_LOGO_KEY))) as
-          | StoredOutputRecord
-          | undefined;
+          StoredOutputRecord | undefined;
         const tx = db.transaction(STORE_OUTPUTS, 'readwrite');
         const store = tx.objectStore(STORE_OUTPUTS);
         store.clear();
