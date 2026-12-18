@@ -1,6 +1,11 @@
 import { afterEach, describe, expect, it, vi } from 'vitest';
 
 import {
+  DEFAULT_BATCH_RENDER_FPS,
+  DEFAULT_VIDEO_BITS_PER_SECOND,
+  pickRecorderMimeType,
+} from '../../src/adapters/browserCanvasAdapter';
+import {
   AI_VOICE_CANVAS_ADAPTER_ID,
   AI_VOICE_CANVAS_ADAPTER_LABEL,
   AiVoiceCanvasAdapter,
@@ -1205,6 +1210,58 @@ describe('TASK-009: ttsAdapter & AiVoiceCanvasAdapter', () => {
       expect(fallbackCloud.source).toBe('public-cloud');
       expect(fallbackCloud.activeBaseUrl).toBe('https://demo-tts.onrender.com/v1');
       expect(probedOrigins2).toEqual(['http://127.0.0.1:5050/', 'https://demo-tts.onrender.com/']);
+    });
+  });
+
+  describe('TASK-025: Real-Time Codec Priority (vp8,opus first) & Safe Bitrate Defaults', () => {
+    it('prioritizes vp8,opus -> h264,opus -> vp9,opus -> video/webm when hasAudio is true and never selects video-only avc1', () => {
+      expect(DEFAULT_BATCH_RENDER_FPS).toBe(25);
+      expect(DEFAULT_VIDEO_BITS_PER_SECOND).toBe(3_500_000);
+
+      class MockCanvas {}
+      (MockCanvas.prototype as unknown as { captureStream: () => void }).captureStream = vi.fn();
+      vi.stubGlobal('window', globalThis);
+      vi.stubGlobal('HTMLCanvasElement', MockCanvas);
+
+      // 1. Prefers vp8,opus over vp9,opus and h264,opus for zero-drop batch stability
+      vi.stubGlobal('MediaRecorder', {
+        isTypeSupported: vi.fn(
+          (mime: string) =>
+            mime === 'video/webm;codecs=vp9,opus' ||
+            mime === 'video/webm;codecs=h264,opus' ||
+            mime === 'video/webm;codecs=vp8,opus' ||
+            mime === 'video/webm',
+        ),
+      });
+      expect(pickRecorderMimeType('webm', { hasAudio: true })).toBe('video/webm;codecs=vp8,opus');
+
+      // 2. Falls back to h264,opus before vp9,opus when vp8,opus is unavailable
+      vi.stubGlobal('MediaRecorder', {
+        isTypeSupported: vi.fn(
+          (mime: string) =>
+            mime === 'video/webm;codecs=h264,opus' ||
+            mime === 'video/webm;codecs=vp9,opus' ||
+            mime === 'video/webm',
+        ),
+      });
+      expect(pickRecorderMimeType('webm', { hasAudio: true })).toBe('video/webm;codecs=h264,opus');
+
+      // 3. Falls back to vp9,opus only when neither vp8,opus nor h264,opus is supported
+      vi.stubGlobal('MediaRecorder', {
+        isTypeSupported: vi.fn(
+          (mime: string) => mime === 'video/webm;codecs=vp9,opus' || mime === 'video/webm',
+        ),
+      });
+      expect(pickRecorderMimeType('webm', { hasAudio: true })).toBe('video/webm;codecs=vp9,opus');
+
+      // 4. Never selects video-only avc1 when hasAudio is true
+      vi.stubGlobal('MediaRecorder', {
+        isTypeSupported: vi.fn(
+          (mime: string) =>
+            mime === 'video/mp4;codecs=avc1' || mime === 'video/webm;codecs=vp8,opus',
+        ),
+      });
+      expect(pickRecorderMimeType('mp4', { hasAudio: true })).toBe('video/webm;codecs=vp8,opus');
     });
   });
 });

@@ -9,7 +9,7 @@
  * `ProEditorCanvasAdapter` whenever WebCodecs is unavailable, codec config is
  * unsupported, or running in Node/jsdom test environments.
  */
-import { supportedOutputFormats } from './browserCanvasAdapter';
+import { DEFAULT_VIDEO_BITS_PER_SECOND, supportedOutputFormats } from './browserCanvasAdapter';
 import {
   ProEditorCanvasAdapter,
   type ProEditorCanvasAdapterOptions,
@@ -96,7 +96,7 @@ export class WebCodecsTurboAdapter implements VideoRenderAdapter {
 
   constructor(options: WebCodecsTurboAdapterOptions = {}) {
     this.forceFallback = options.forceFallback ?? false;
-    this.videoBitsPerSecond = options.videoBitsPerSecond ?? 6_000_000;
+    this.videoBitsPerSecond = options.videoBitsPerSecond ?? DEFAULT_VIDEO_BITS_PER_SECOND;
     this.fallbackAdapter = new ProEditorCanvasAdapter({
       fallbackMode: options.fallbackMode ?? 'auto',
       mediaTimeoutMs: options.mediaTimeoutMs,
@@ -104,6 +104,7 @@ export class WebCodecsTurboAdapter implements VideoRenderAdapter {
       ttsFallbackMode: options.ttsFallbackMode,
       fetchImpl: options.fetchImpl,
       storageOverride: options.storageOverride,
+      verifyBlob: options.verifyBlob,
     });
   }
 

@@ -32,7 +32,11 @@ import {
   validateBatchManifest,
   validateRenderJobContract,
 } from '../../src/domain/validators';
-import { BatchQueueEngine, planSegments } from '../../src/services/batchQueueEngine';
+import {
+  BatchQueueEngine,
+  DEFAULT_INTER_JOB_COOLDOWN_MS,
+  planSegments,
+} from '../../src/services/batchQueueEngine';
 import { inferMimeType } from '../../src/services/mediaInspector';
 import {
   DRAFT_STORAGE_KEY,
@@ -290,6 +294,58 @@ describe('BatchQueueEngine', () => {
     const requeued = engine.requeueUnfinished();
     expect(requeued).toBe(2);
     expect(engine.getSnapshot().status).toBe('idle');
+  });
+
+  it('enforces strictly sequential execution (never overlapping jobs) and honors interJobCooldownMs (TASK-025)', async () => {
+    expect(DEFAULT_INTER_JOB_COOLDOWN_MS).toBe(300);
+
+    const manifest = getValidatedFixtureManifest();
+    const source = new Blob(['video'], { type: 'video/mp4' });
+    let activeRenders = 0;
+    let maxConcurrentObserved = 0;
+    const timeline: Array<{ slot: number; startedAt: number; finishedAt: number }> = [];
+
+    const adapter = createStubAdapter(async (req) => {
+      activeRenders += 1;
+      maxConcurrentObserved = Math.max(maxConcurrentObserved, activeRenders);
+      const startedAt = performance.now();
+      await new Promise((resolve) => setTimeout(resolve, 10));
+      const finishedAt = performance.now();
+      activeRenders -= 1;
+      timeline.push({ slot: req.slot.slotIndex, startedAt, finishedAt });
+      req.onProgress(1);
+      return {
+        blob: new Blob(['ok'], { type: 'video/webm' }),
+        mimeType: 'video/webm',
+        durationSec: 6,
+        width: 720,
+        height: 1280,
+      };
+    }, 4);
+
+    // Even when caller requests concurrency=4 and adapter advertises maxConcurrency=4,
+    // BatchQueueEngine enforces strictly 1 job at a time + interJobCooldownMs between jobs.
+    const cooldownMs = 35;
+    const engine = new BatchQueueEngine(adapter, {
+      concurrency: 4,
+      maxAttempts: 1,
+      interJobCooldownMs: cooldownMs,
+    });
+    engine.load(manifest, source);
+    const summary = await engine.run();
+
+    expect(summary.status).toBe('completed');
+    expect(summary.completed).toBe(3);
+    expect(maxConcurrentObserved).toBe(1);
+    expect(timeline).toHaveLength(3);
+
+    // Verify strict non-overlap and cooldown gap between job 0->1 and job 1->2.
+    expect(timeline[1]!.startedAt - timeline[0]!.finishedAt).toBeGreaterThanOrEqual(
+      cooldownMs - 10,
+    );
+    expect(timeline[2]!.startedAt - timeline[1]!.finishedAt).toBeGreaterThanOrEqual(
+      cooldownMs - 10,
+    );
   });
 });
 

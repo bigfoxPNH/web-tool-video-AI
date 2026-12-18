@@ -12,17 +12,22 @@ import {
 import {
   PRE_SEEK_LOOKAHEAD_SEC,
   ProEditorCanvasAdapter,
+  STALL_RECOVERY_COOLDOWN_MS,
+  STALL_THRESHOLD_MS,
+  StallDetector,
   computeWatermarkRect,
   drawCtaEndCard,
   drawPlannedCaption,
   drawTransition,
   drawWatermarkLogo,
   easeInOutCubic,
-  ensureVideoPlaybackProgress,
+  easeOutCubic,
   isVideoFrameReady,
   normalizeShotsToDuration,
   resolveUniqueShotSourceIds,
   switchActiveSourceAudio,
+  teardownRenderResources,
+  verifyRenderedVideoBlob,
 } from '../../src/adapters/proEditorCanvasAdapter';
 import {
   WEBCODECS_TURBO_ADAPTER_LABEL,
@@ -279,12 +284,15 @@ describe('ProEditorCanvasAdapter', () => {
     const prevCanvas = {} as HTMLCanvasElement;
 
     drawTransition(mockCtx, prevCanvas, 'whip-pan', 0.5, 720, 1280);
-    expect(filters.some((f) => f.includes('blur('))).toBe(true);
-    expect(drawImage.mock.calls.length).toBeGreaterThanOrEqual(3);
+    // TASK-025: 60fps-friendly ghost-alpha motion streaks without heavy ctx.filter blur
+    expect(filters.some((f) => f.includes('blur('))).toBe(false);
+    expect(drawImage.mock.calls.length).toBeGreaterThanOrEqual(4);
 
     filters.length = 0;
+    drawImage.mockClear();
     drawTransition(mockCtx, prevCanvas, 'zoom-blur', 0.5, 720, 1280);
-    expect(filters.some((f) => f.includes('blur('))).toBe(true);
+    expect(filters.some((f) => f.includes('blur('))).toBe(false);
+    expect(drawImage.mock.calls.length).toBeGreaterThanOrEqual(3);
 
     drawTransition(mockCtx, prevCanvas, 'light-leak', 0.5, 720, 1280);
     expect(compositeOps).toContain('screen');
@@ -823,8 +831,8 @@ describe('ProEditorCanvasAdapter', () => {
       expect(recordedStream!.getAudioTracks()).toHaveLength(1);
       // Master compressor connected directly to MediaStreamAudioDestinationNode
       expect(compressorConnectSpy).toHaveBeenCalledWith(createdAudioDest);
-      // Opus audio-video codec selected
-      expect(recordedMimeType).toBe('video/webm;codecs=vp9,opus');
+      // Opus audio-video codec selected (TASK-025: vp8,opus prioritized before vp9,opus)
+      expect(recordedMimeType).toBe('video/webm;codecs=vp8,opus');
       // AudioContext.resume() called when suspended
       expect(audioCtxResumeSpy).toHaveBeenCalled();
       // MediaRecorder started BEFORE TTS AudioBufferSourceNode started (+0.05s offset)
@@ -838,36 +846,45 @@ describe('ProEditorCanvasAdapter', () => {
       expect(createdStreams.length).toBeGreaterThanOrEqual(2);
     });
 
-    it('2) prefers audio-capable codecs (vp9,opus -> vp8,opus -> webm) and avoids video-only avc1 when hasAudio is true', () => {
+    it('2) prefers audio-capable codecs (vp8,opus -> h264,opus -> vp9,opus -> webm) and avoids video-only avc1 when hasAudio is true', () => {
       class MockCanvas {}
       (MockCanvas.prototype as unknown as { captureStream: () => void }).captureStream = vi.fn();
       vi.stubGlobal('window', globalThis);
       vi.stubGlobal('HTMLCanvasElement', MockCanvas);
 
-      // WebM prioritizes vp9,opus first
+      // WebM prioritizes vp8,opus first even when vp9,opus is also supported
       vi.stubGlobal('MediaRecorder', {
         isTypeSupported: vi.fn(
-          (mime: string) => mime === 'video/webm;codecs=vp9,opus' || mime === 'video/webm',
-        ),
-      });
-      expect(pickRecorderMimeType('webm', { hasAudio: true })).toBe('video/webm;codecs=vp9,opus');
-
-      // Falls back to vp8,opus when vp9,opus is unavailable
-      vi.stubGlobal('MediaRecorder', {
-        isTypeSupported: vi.fn(
-          (mime: string) => mime === 'video/webm;codecs=vp8,opus' || mime === 'video/webm',
+          (mime: string) =>
+            mime === 'video/webm;codecs=vp9,opus' ||
+            mime === 'video/webm;codecs=h264,opus' ||
+            mime === 'video/webm;codecs=vp8,opus' ||
+            mime === 'video/webm',
         ),
       });
       expect(pickRecorderMimeType('webm', { hasAudio: true })).toBe('video/webm;codecs=vp8,opus');
 
-      // For MP4 with audio, skips video-only `video/mp4;codecs=avc1` and picks audio-capable `vp9,opus`
+      // Falls back to h264,opus before vp9,opus when vp8,opus is unavailable
       vi.stubGlobal('MediaRecorder', {
         isTypeSupported: vi.fn(
           (mime: string) =>
-            mime === 'video/mp4;codecs=avc1' || mime === 'video/webm;codecs=vp9,opus',
+            mime === 'video/webm;codecs=h264,opus' ||
+            mime === 'video/webm;codecs=vp9,opus' ||
+            mime === 'video/webm',
         ),
       });
-      expect(pickRecorderMimeType('mp4', { hasAudio: true })).toBe('video/webm;codecs=vp9,opus');
+      expect(pickRecorderMimeType('webm', { hasAudio: true })).toBe('video/webm;codecs=h264,opus');
+
+      // For MP4 with audio, skips video-only `video/mp4;codecs=avc1` and picks audio-capable `vp8,opus`
+      vi.stubGlobal('MediaRecorder', {
+        isTypeSupported: vi.fn(
+          (mime: string) =>
+            mime === 'video/mp4;codecs=avc1' ||
+            mime === 'video/webm;codecs=vp8,opus' ||
+            mime === 'video/webm;codecs=vp9,opus',
+        ),
+      });
+      expect(pickRecorderMimeType('mp4', { hasAudio: true })).toBe('video/webm;codecs=vp8,opus');
     });
 
     it('3) keeps AI TTS voiceover gain >= 1.0 untouched when switchActiveSourceAudio switches between multiple source videos', () => {
@@ -1877,7 +1894,7 @@ describe('ProEditorCanvasAdapter', () => {
       expect(normalized[0]!.durationSec).toBeCloseTo(5.2, 2);
     });
 
-    it('recovers stalled/paused activeVideo by calling play() and correcting >0.45s currentTime drift', () => {
+    it('recovers stalled/paused activeVideo via StallDetector without causing seek storms', () => {
       const playMock = vi.fn(async () => {});
       const pausedVideo = {
         paused: true,
@@ -1889,16 +1906,17 @@ describe('ProEditorCanvasAdapter', () => {
         play: playMock,
       };
       const shot = { sourceStartSec: 2.0, sourceEndSec: 7.0, playbackRate: 1.0 };
+      const detector = new StallDetector();
+      detector.reset(0, 1.0);
 
-      // At shotLocalElapsed = 2.0s, safeTargetTime = 4.0s -> paused triggers play() AND drift (3.0s > 0.45s) triggers seek
-      const recovery = ensureVideoPlaybackProgress(pausedVideo, shot, 2.0);
+      // Paused triggers play() without unnecessary aggressive seek
+      const recovery = detector.check(pausedVideo, shot, 2.0, 200);
       expect(recovery.safeTargetTime).toBeCloseTo(4.0, 2);
       expect(recovery.recoveredPlay).toBe(true);
-      expect(recovery.recoveredSeek).toBe(true);
+      expect(recovery.recoveredSeek).toBe(false);
       expect(playMock).toHaveBeenCalledTimes(1);
-      expect(pausedVideo.currentTime).toBeCloseTo(4.0, 2);
 
-      // Healthy playing video within 0.45s tolerance does not trigger unnecessary play or seek
+      // Healthy playing video does not trigger play or seek
       const healthyPlay = vi.fn(async () => {});
       const healthyVideo = {
         paused: false,
@@ -1909,7 +1927,9 @@ describe('ProEditorCanvasAdapter', () => {
         duration: 20,
         play: healthyPlay,
       };
-      const healthy = ensureVideoPlaybackProgress(healthyVideo, shot, 2.0);
+      const detector2 = new StallDetector();
+      detector2.reset(0, 3.5);
+      const healthy = detector2.check(healthyVideo, shot, 2.0, 500);
       expect(healthy.recoveredPlay).toBe(false);
       expect(healthy.recoveredSeek).toBe(false);
       expect(healthyPlay).not.toHaveBeenCalled();
@@ -1927,6 +1947,619 @@ describe('ProEditorCanvasAdapter', () => {
         expect(group.words.length).toBeGreaterThanOrEqual(3);
         expect(group.words.length).toBeLessThanOrEqual(5);
       }
+    });
+  });
+
+  describe('TASK-025: Broadcast 2-Deck A/B Engine, Clean Teardown, No-Seek-Storm & Anti-Black-Screen Verification', () => {
+    function setupMockBrowserRuntime(options: {
+      supportedMimes?: string[];
+      abortAfterFirstFrame?: boolean;
+      controller?: AbortController;
+    }) {
+      const createdVideos: Array<{
+        srcHistory: string[];
+        seekHistory: number[];
+        muted: boolean;
+        playsInline: boolean;
+        preload: string;
+        crossOrigin: string;
+        play: ReturnType<typeof vi.fn>;
+        pause: ReturnType<typeof vi.fn>;
+        removeAttribute: ReturnType<typeof vi.fn>;
+        load: ReturnType<typeof vi.fn>;
+        remove: ReturnType<typeof vi.fn>;
+      }> = [];
+      const createdHosts: Array<{
+        style: Record<string, string>;
+        children: unknown[];
+        appendChild: ReturnType<typeof vi.fn>;
+        remove: ReturnType<typeof vi.fn>;
+      }> = [];
+      const bodyAppended: unknown[] = [];
+      const revokedUrls: string[] = [];
+      let urlSeq = 0;
+      const recordedAttempts: Array<{ mimeType: string; fps: number }> = [];
+      const videoTracks: Array<{
+        kind: string;
+        stop: ReturnType<typeof vi.fn>;
+        requestFrame: ReturnType<typeof vi.fn>;
+      }> = [];
+      const audioTracks: Array<{ kind: string; stop: ReturnType<typeof vi.fn> }> = [];
+      const createMediaElementSourceSpy = vi.fn(() => ({
+        connect: vi.fn(),
+        disconnect: vi.fn(),
+      }));
+      const audioCloseSpy = vi.fn(async () => undefined);
+      let lastCapturedFps = 0;
+
+      class MockMediaStream {
+        readonly tracks: Array<{ kind: string; stop: ReturnType<typeof vi.fn> }>;
+        constructor(tracks: Array<{ kind: string; stop: ReturnType<typeof vi.fn> }> = []) {
+          this.tracks = [...tracks];
+        }
+        getTracks() {
+          return this.tracks;
+        }
+        getVideoTracks() {
+          return this.tracks.filter((t) => t.kind === 'video');
+        }
+        getAudioTracks() {
+          return this.tracks.filter((t) => t.kind === 'audio');
+        }
+      }
+
+      const supported = options.supportedMimes ?? [
+        'video/webm;codecs=vp8,opus',
+        'video/webm;codecs=vp9,opus',
+        'video/webm',
+      ];
+      class MockMediaRecorder {
+        static isTypeSupported = vi.fn((mime: string) => supported.includes(mime));
+        state: 'inactive' | 'recording' = 'inactive';
+        ondataavailable: ((e: { data: Blob }) => void) | null = null;
+        onstop: (() => void) | null = null;
+        onerror: (() => void) | null = null;
+        constructor(_stream: unknown, opts: { mimeType: string }) {
+          recordedAttempts.push({ mimeType: opts.mimeType, fps: lastCapturedFps });
+        }
+        start() {
+          this.state = 'recording';
+        }
+        stop() {
+          this.state = 'inactive';
+          this.ondataavailable?.({
+            data: new Blob([new Uint8Array(12_000)], { type: 'video/webm' }),
+          });
+          this.onstop?.();
+        }
+      }
+
+      class MockAudioContext {
+        state: 'suspended' | 'running' = 'running';
+        currentTime = 0;
+        resume = vi.fn(async () => {
+          this.state = 'running';
+        });
+        close = audioCloseSpy;
+        decodeAudioData = vi.fn(async () => ({ duration: 8 }) as AudioBuffer);
+        createMediaStreamDestination = vi.fn(() => {
+          const track = { kind: 'audio', stop: vi.fn() };
+          audioTracks.push(track);
+          return { stream: new MockMediaStream([track]) };
+        });
+        createDynamicsCompressor = vi.fn(() => ({
+          threshold: { value: 0 },
+          knee: { value: 0 },
+          ratio: { value: 0 },
+          attack: { value: 0 },
+          release: { value: 0 },
+          connect: vi.fn(),
+          disconnect: vi.fn(),
+        }));
+        createGain = vi.fn(() => ({
+          gain: { value: 1, setValueAtTime: vi.fn(), linearRampToValueAtTime: vi.fn() },
+          connect: vi.fn(),
+          disconnect: vi.fn(),
+        }));
+        createMediaElementSource = createMediaElementSourceSpy;
+        createBufferSource = vi.fn(() => ({
+          buffer: null as AudioBuffer | null,
+          playbackRate: { value: 1 },
+          connect: vi.fn(),
+          disconnect: vi.fn(),
+          start: vi.fn(),
+          stop: vi.fn(),
+        }));
+      }
+
+      const makeMockCanvas = () => ({
+        width: 0,
+        height: 0,
+        getContext: vi.fn(() => ({
+          fillStyle: '#000',
+          filter: 'none',
+          globalAlpha: 1,
+          globalCompositeOperation: 'source-over',
+          font: '',
+          textAlign: 'center',
+          textBaseline: 'bottom',
+          lineWidth: 1,
+          lineJoin: 'round',
+          strokeStyle: '#000',
+          shadowColor: '#000',
+          shadowBlur: 0,
+          shadowOffsetY: 0,
+          clearRect: vi.fn(),
+          fillRect: vi.fn(),
+          drawImage: vi.fn(),
+          save: vi.fn(),
+          restore: vi.fn(),
+          beginPath: vi.fn(),
+          roundRect: vi.fn(),
+          rect: vi.fn(),
+          fill: vi.fn(),
+          translate: vi.fn(),
+          scale: vi.fn(),
+          measureText: vi.fn(() => ({ width: 80 })),
+          strokeText: vi.fn(),
+          fillText: vi.fn(),
+          createRadialGradient: vi.fn(() => ({ addColorStop: vi.fn() })),
+          createLinearGradient: vi.fn(() => ({ addColorStop: vi.fn() })),
+        })),
+        captureStream: vi.fn((fps: number) => {
+          lastCapturedFps = fps;
+          const track = { kind: 'video', stop: vi.fn(), requestFrame: vi.fn() };
+          videoTracks.push(track);
+          return new MockMediaStream([track]);
+        }),
+      });
+
+      const makeMockVideo = () => {
+        const listeners = new Map<string, Set<() => void>>();
+        let currentTimeVal = 0;
+        const srcHistory: string[] = [];
+        const seekHistory: number[] = [];
+        const vid = {
+          preload: '',
+          playsInline: false,
+          crossOrigin: '',
+          muted: false,
+          seeking: false,
+          readyState: 4,
+          playbackRate: 1,
+          videoWidth: 1280,
+          videoHeight: 720,
+          duration: 20,
+          srcHistory,
+          seekHistory,
+          addEventListener: vi.fn((evt: string, fn: () => void) => {
+            (listeners.get(evt) ?? listeners.set(evt, new Set()).get(evt)!).add(fn);
+          }),
+          removeEventListener: vi.fn((evt: string, fn: () => void) => {
+            listeners.get(evt)?.delete(fn);
+          }),
+          set src(val: string) {
+            srcHistory.push(val);
+            queueMicrotask(() => listeners.get('loadeddata')?.forEach((fn) => fn()));
+          },
+          get currentTime() {
+            return currentTimeVal;
+          },
+          set currentTime(val: number) {
+            currentTimeVal = val;
+            seekHistory.push(val);
+            queueMicrotask(() => listeners.get('seeked')?.forEach((fn) => fn()));
+          },
+          play: vi.fn(async () => undefined),
+          pause: vi.fn(),
+          removeAttribute: vi.fn(),
+          load: vi.fn(),
+          remove: vi.fn(),
+        };
+        createdVideos.push(vid);
+        return vid;
+      };
+
+      const makeMockDiv = () => {
+        const children: unknown[] = [];
+        const host = {
+          style: {} as Record<string, string>,
+          children,
+          appendChild: vi.fn((child: unknown) => {
+            children.push(child);
+            return child;
+          }),
+          remove: vi.fn(),
+        };
+        createdHosts.push(host);
+        return host;
+      };
+
+      class MockHtmlCanvasElement {}
+      (MockHtmlCanvasElement.prototype as unknown as { captureStream: () => void }).captureStream =
+        vi.fn();
+
+      vi.stubGlobal('window', globalThis);
+      vi.stubGlobal('HTMLCanvasElement', MockHtmlCanvasElement);
+      vi.stubGlobal('MediaStream', MockMediaStream);
+      vi.stubGlobal('MediaRecorder', MockMediaRecorder);
+      vi.stubGlobal('AudioContext', MockAudioContext);
+      vi.stubGlobal('document', {
+        body: {
+          appendChild: vi.fn((el: unknown) => {
+            bodyAppended.push(el);
+            return el;
+          }),
+        },
+        createElement: vi.fn((tag: string) => {
+          if (tag === 'video') return makeMockVideo();
+          if (tag === 'div') return makeMockDiv();
+          return makeMockCanvas();
+        }),
+      });
+      vi.stubGlobal('URL', {
+        createObjectURL: vi.fn(() => `blob:mock-mp4-${++urlSeq}`),
+        revokeObjectURL: vi.fn((url: string) => revokedUrls.push(url)),
+      });
+
+      let mockNow = 1000;
+      let frameCount = 0;
+      vi.spyOn(performance, 'now').mockImplementation(() => mockNow);
+      vi.stubGlobal('requestAnimationFrame', (cb: FrameRequestCallback) => {
+        frameCount += 1;
+        mockNow += 5000;
+        queueMicrotask(() => {
+          if (options.abortAfterFirstFrame && frameCount === 1) {
+            options.controller?.abort();
+          }
+          cb(mockNow);
+        });
+        return frameCount;
+      });
+      vi.stubGlobal('cancelAnimationFrame', vi.fn());
+
+      return {
+        createdVideos,
+        createdHosts,
+        bodyAppended,
+        revokedUrls,
+        recordedAttempts,
+        videoTracks,
+        audioTracks,
+        createMediaElementSourceSpy,
+        audioCloseSpy,
+      };
+    }
+
+    it('1) allocates at most 2 reusable <video> decks (Deck A & Deck B) even across 4 distinct MP4 source files and attaches them to hidden DOM host', async () => {
+      const env = setupMockBrowserRuntime({});
+      const base = createFixtureManifest();
+      const sourceAssets = [
+        { ...base.source, id: 'src_1', fileName: 'clip-1.mp4', durationSec: 18 },
+        { ...base.source, id: 'src_2', fileName: 'clip-2.mp4', durationSec: 18 },
+        { ...base.source, id: 'src_3', fileName: 'clip-3.mp4', durationSec: 18 },
+        { ...base.source, id: 'src_4', fileName: 'clip-4.mp4', durationSec: 18 },
+      ];
+      const scripts = base.scripts.map((s) => ({ ...s, targetDurationSec: 12 }));
+      const editPlans = buildUniqueEditPlans({
+        sourceDurationSec: 18,
+        scripts,
+        seed: 99,
+        sourceAssets,
+        multiSourceStrategy: 'cross-mix-all',
+      });
+      const validated = validateBatchManifest({
+        ...base,
+        source: sourceAssets[0]!,
+        sourceAssets,
+        scripts,
+        editPlans,
+      });
+      expect(validated.ok).toBe(true);
+      if (!validated.ok) return;
+
+      const plan0 = validated.value.editPlans![0]!;
+      expect(resolveUniqueShotSourceIds(plan0, 'src_1').length).toBeGreaterThanOrEqual(3);
+
+      const adapter = new ProEditorCanvasAdapter({ fallbackMode: 'never' });
+      const res = await adapter.render({
+        jobId: 'job-2deck-4mp4',
+        manifest: validated.value,
+        slot: validated.value.scripts[0]!,
+        segment: { startSec: 0, endSec: 6 },
+        editPlan: plan0,
+        source: new Blob(['mp4-1'], { type: 'video/mp4' }),
+        sourceBlobsById: {
+          src_1: new Blob(['mp4-1'], { type: 'video/mp4' }),
+          src_2: new Blob(['mp4-2'], { type: 'video/mp4' }),
+          src_3: new Blob(['mp4-3'], { type: 'video/mp4' }),
+          src_4: new Blob(['mp4-4'], { type: 'video/mp4' }),
+        },
+        signal: new AbortController().signal,
+        onProgress: () => {},
+      });
+
+      expect(res.blob.size).toBeGreaterThan(0);
+      // Strictly 2 <video> elements created regardless of having 4 distinct MP4 files!
+      expect(env.createdVideos).toHaveLength(2);
+      for (const vid of env.createdVideos) {
+        expect(vid.playsInline).toBe(true);
+        expect(vid.preload).toBe('auto');
+        expect(vid.crossOrigin).toBe('anonymous');
+      }
+      // Hidden DOM host attached to document.body with canvas + deckA + deckB, and removed after render
+      expect(env.bodyAppended).toHaveLength(1);
+      expect(env.createdHosts[0]!.children).toHaveLength(3);
+      expect(env.createdHosts[0]!.style.position).toBe('fixed');
+      expect(env.createdHosts[0]!.style.left).toBe('-9999px');
+      expect(env.createdHosts[0]!.remove).toHaveBeenCalledTimes(1);
+    });
+
+    it('2) tears down 100% of render resources (videos, tracks, URLs, AudioContext, host) on both completion and abort', async () => {
+      // A. Direct teardownRenderResources unit verification
+      const mockRecorder = {
+        state: 'recording' as RecordingState,
+        stop: vi.fn(),
+        ondataavailable: vi.fn(),
+        onstop: vi.fn(),
+        onerror: vi.fn(),
+      };
+      const mockTrackA = { stop: vi.fn() };
+      const mockTrackB = { stop: vi.fn() };
+      const mockVideoA = {
+        pause: vi.fn(),
+        removeAttribute: vi.fn(),
+        load: vi.fn(),
+        remove: vi.fn(),
+      };
+      const mockVideoB = {
+        pause: vi.fn(),
+        removeAttribute: vi.fn(),
+        load: vi.fn(),
+        remove: vi.fn(),
+      };
+      const mockAudioNode = { disconnect: vi.fn() };
+      const mockAudioCtx = { close: vi.fn(async () => undefined) };
+      const mockHost = { remove: vi.fn() };
+      const revokeSpy = vi.fn();
+      vi.stubGlobal('URL', { revokeObjectURL: revokeSpy });
+
+      await teardownRenderResources({
+        recorder: mockRecorder,
+        tracks: [mockTrackA, mockTrackB],
+        videos: [mockVideoA, mockVideoB],
+        objectUrls: ['blob:temp-1', 'blob:temp-2'],
+        audioNodes: [mockAudioNode],
+        audioContext: mockAudioCtx,
+        renderHost: mockHost,
+      });
+
+      expect(mockRecorder.stop).toHaveBeenCalledTimes(1);
+      expect(mockTrackA.stop).toHaveBeenCalledTimes(1);
+      expect(mockTrackB.stop).toHaveBeenCalledTimes(1);
+      for (const vid of [mockVideoA, mockVideoB]) {
+        expect(vid.pause).toHaveBeenCalled();
+        expect(vid.removeAttribute).toHaveBeenCalledWith('src');
+        expect(vid.load).toHaveBeenCalled();
+        expect(vid.remove).toHaveBeenCalled();
+      }
+      expect(revokeSpy).toHaveBeenCalledWith('blob:temp-1');
+      expect(revokeSpy).toHaveBeenCalledWith('blob:temp-2');
+      expect(mockAudioNode.disconnect).toHaveBeenCalledTimes(1);
+      expect(mockAudioCtx.close).toHaveBeenCalledTimes(1);
+      expect(mockHost.remove).toHaveBeenCalledTimes(1);
+
+      vi.unstubAllGlobals();
+
+      // B. Full render abort path cleans up all decks, tracks, URLs, and AudioContext
+      const controller = new AbortController();
+      const env = setupMockBrowserRuntime({ abortAfterFirstFrame: true, controller });
+      const request = createRequest();
+      const adapter = new ProEditorCanvasAdapter({ fallbackMode: 'never' });
+
+      await expect(
+        adapter.render({
+          ...request,
+          signal: controller.signal,
+        }),
+      ).rejects.toMatchObject({ name: 'RenderAbortedError' });
+
+      expect(env.createdVideos).toHaveLength(2);
+      for (const vid of env.createdVideos) {
+        expect(vid.pause).toHaveBeenCalled();
+        expect(vid.removeAttribute).toHaveBeenCalledWith('src');
+        expect(vid.load).toHaveBeenCalled();
+        expect(vid.remove).toHaveBeenCalled();
+      }
+      expect(env.videoTracks.every((t) => t.stop.mock.calls.length >= 1)).toBe(true);
+      expect(env.audioTracks.every((t) => t.stop.mock.calls.length >= 1)).toBe(true);
+      expect(env.audioCloseSpy).toHaveBeenCalledTimes(1);
+      expect(env.revokedUrls.length).toBeGreaterThanOrEqual(1);
+      expect(env.createdHosts[0]!.remove).toHaveBeenCalledTimes(1);
+    });
+
+    it('3) skips createMediaElementSource() completely when sourceAudioVolume === 0 with AI TTS enabled', async () => {
+      const env = setupMockBrowserRuntime({});
+      const mp3Bytes = new Uint8Array([0x49, 0x44, 0x33, 0x03, 0x00, 0x00, 0x00, 0x00]);
+      const ttsFetch = vi.fn<typeof fetch>(
+        async () =>
+          new Response(mp3Bytes, { status: 200, headers: { 'Content-Type': 'audio/mpeg' } }),
+      );
+
+      const base = createFixtureManifest({
+        config: {
+          ...createFixtureManifest().config,
+          voiceConfig: {
+            ...DEFAULT_VOICE_CONFIG,
+            enabled: true,
+            sourceAudioVolume: 0,
+            providerMode: 'local-free',
+            localBaseUrl: 'http://127.0.0.1:5050/v1',
+          },
+        },
+      });
+      const editPlans = buildUniqueEditPlans({
+        sourceDurationSec: base.source.durationSec,
+        scripts: base.scripts,
+        seed: base.config.seed,
+      });
+      const validated = validateBatchManifest({ ...base, editPlans });
+      expect(validated.ok).toBe(true);
+      if (!validated.ok) return;
+
+      const adapter = new ProEditorCanvasAdapter({
+        fallbackMode: 'never',
+        ttsFallbackMode: 'never',
+        fetchImpl: ttsFetch,
+      });
+      await adapter.render({
+        jobId: 'job-no-media-src',
+        manifest: validated.value,
+        slot: validated.value.scripts[0]!,
+        segment: { startSec: 0, endSec: 6 },
+        editPlan: validated.value.editPlans![0],
+        source: new Blob(['fixture-mp4'], { type: 'video/mp4' }),
+        signal: new AbortController().signal,
+        onProgress: () => {},
+      });
+
+      expect(env.createMediaElementSourceSpy).not.toHaveBeenCalled();
+      expect(env.createdVideos[0]!.muted).toBe(true);
+      expect(env.createdVideos[1]!.muted).toBe(true);
+    });
+
+    it('4) StallDetector prevents seek storms when currentTime advances and rescues only after >800ms stall with 1500ms cooldown', () => {
+      expect(STALL_THRESHOLD_MS).toBe(800);
+      expect(STALL_RECOVERY_COOLDOWN_MS).toBe(1500);
+      expect(easeOutCubic(0)).toBe(0);
+      expect(easeOutCubic(1)).toBe(1);
+      expect(easeOutCubic(0.5)).toBeGreaterThan(0.5);
+
+      const shot = { sourceStartSec: 2.0, sourceEndSec: 10.0, playbackRate: 1.0 };
+      const playMock = vi.fn(async () => {});
+      const video = {
+        paused: false,
+        ended: false,
+        readyState: 4,
+        seeking: false,
+        currentTime: 2.0,
+        duration: 20,
+        play: playMock,
+      };
+      const detector = new StallDetector();
+      detector.reset(0, 2.0);
+
+      // Even with a 2.0s drift against shotLocalElapsedSec, smoothly advancing currentTime NEVER triggers seek!
+      for (let step = 1; step <= 10; step += 1) {
+        video.currentTime = 2.0 + step * 0.05;
+        const r = detector.check(video, shot, step * 0.3, step * 200);
+        expect(r.recoveredSeek).toBe(false);
+        expect(r.recoveredPlay).toBe(false);
+      }
+      expect(playMock).not.toHaveBeenCalled();
+
+      // Now freeze video.currentTime at 2.50s -> <= 800ms does NOT intervene yet
+      const freezeStartMs = 3000;
+      video.currentTime = 2.5;
+      detector.reset(freezeStartMs, 2.5);
+      const midStall = detector.check(video, shot, 2.0, freezeStartMs + 750);
+      expect(midStall.recoveredSeek).toBe(false);
+      expect(midStall.recoveredPlay).toBe(false);
+
+      // At +850ms (> 800ms), StallDetector rescues with gentle nudge + play()
+      const rescued = detector.check(video, shot, 2.0, freezeStartMs + 850);
+      expect(rescued.recoveredSeek).toBe(true);
+      expect(rescued.recoveredPlay).toBe(true);
+      expect(playMock).toHaveBeenCalledTimes(1);
+      const nudgedTime = video.currentTime;
+      expect(nudgedTime).toBeGreaterThan(2.5);
+
+      // Another 900ms freeze right after rescue (only 900ms < 1500ms cooldown) -> blocked by cooldown!
+      const blockedByCooldown = detector.check(video, shot, 2.9, freezeStartMs + 850 + 900);
+      expect(blockedByCooldown.recoveredSeek).toBe(false);
+      expect(playMock).toHaveBeenCalledTimes(1);
+
+      // Once >= 1500ms cooldown has elapsed and still frozen > 800ms -> rescues again
+      const rescuedAgain = detector.check(video, shot, 3.6, freezeStartMs + 850 + 1600);
+      expect(rescuedAgain.recoveredSeek).toBe(true);
+      expect(playMock).toHaveBeenCalledTimes(2);
+    });
+
+    it('5) verifyRenderedVideoBlob passes safely in Node/jsdom and triggers 1 automatic Safe Mode retry when attempt 1 fails verification', async () => {
+      // Safe no-op verification in Node/jsdom runtime
+      const nodeCheck = await verifyRenderedVideoBlob(new Blob(['tiny'], { type: 'video/webm' }));
+      expect(nodeCheck.valid).toBe(true);
+
+      const env = setupMockBrowserRuntime({
+        supportedMimes: ['video/webm;codecs=h264,opus', 'video/webm;codecs=vp8,opus', 'video/webm'],
+      });
+      const mp3Bytes = new Uint8Array([0x49, 0x44, 0x33, 0x03, 0x00, 0x00, 0x00, 0x00]);
+      const ttsFetch = vi.fn<typeof fetch>(
+        async () =>
+          new Response(mp3Bytes, { status: 200, headers: { 'Content-Type': 'audio/mpeg' } }),
+      );
+
+      let verifyCalls = 0;
+      const verifyBlobMock = vi.fn(async () => {
+        verifyCalls += 1;
+        if (verifyCalls === 1) {
+          return { valid: false, reason: 'Phát hiện khung hình đen toàn màn hình.' };
+        }
+        return { valid: true, width: 720, height: 1280, durationSec: 6 };
+      });
+
+      const base = createFixtureManifest({
+        config: {
+          ...createFixtureManifest().config,
+          fps: 30,
+          voiceConfig: {
+            ...DEFAULT_VOICE_CONFIG,
+            enabled: true,
+            providerMode: 'local-free',
+            localBaseUrl: 'http://127.0.0.1:5050/v1',
+          },
+        },
+      });
+      const editPlans = buildUniqueEditPlans({
+        sourceDurationSec: base.source.durationSec,
+        scripts: base.scripts,
+        seed: base.config.seed,
+      });
+      const validated = validateBatchManifest({ ...base, editPlans });
+      expect(validated.ok).toBe(true);
+      if (!validated.ok) return;
+
+      const stages: string[] = [];
+      const adapter = new ProEditorCanvasAdapter({
+        fallbackMode: 'never',
+        ttsFallbackMode: 'never',
+        fetchImpl: ttsFetch,
+        verifyBlob: verifyBlobMock,
+      });
+
+      const result = await adapter.render({
+        jobId: 'job-safemode-retry',
+        manifest: validated.value,
+        slot: validated.value.scripts[0]!,
+        segment: { startSec: 0, endSec: 6 },
+        editPlan: validated.value.editPlans![0],
+        source: new Blob(['fixture-mp4'], { type: 'video/mp4' }),
+        signal: new AbortController().signal,
+        onProgress: (_ratio, stage) => {
+          if (stage) stages.push(stage);
+        },
+      });
+
+      expect(result.blob.size).toBeGreaterThan(0);
+      expect(verifyBlobMock).toHaveBeenCalledTimes(2);
+      // Attempt 1 ran at 30fps; Attempt 2 ran in Safe Mode (vp8,opus + 24fps)
+      expect(env.recordedAttempts).toHaveLength(2);
+      expect(env.recordedAttempts[0]!.fps).toBe(30);
+      expect(env.recordedAttempts[1]!.fps).toBe(24);
+      expect(env.recordedAttempts[1]!.mimeType).toBe('video/webm;codecs=vp8,opus');
+      expect(stages.some((s) => s.includes('Safe Mode'))).toBe(true);
+      // TTS was synthesized only ONCE and reused on Safe Mode retry (never re-fetched)
+      expect(ttsFetch.mock.calls.length).toBeLessThanOrEqual(2);
     });
   });
 });

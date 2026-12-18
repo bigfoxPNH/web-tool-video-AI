@@ -21,6 +21,8 @@ import {
   type MasteringAudioGraphHandle,
 } from '../services/audioMasteringService';
 import {
+  DEFAULT_BATCH_RENDER_FPS,
+  DEFAULT_VIDEO_BITS_PER_SECOND,
   balanceSubtitleLines,
   buildWordTimedSubtitleGroups,
   drawBottomKaraokeSubtitle,
@@ -40,6 +42,7 @@ import {
   ensureDecodableAudioBuffer,
   synthesizeSpeechWithTtsAdapter,
   type TtsFallbackMode,
+  type TtsSynthesizeResult,
 } from './ttsAdapter';
 import {
   RenderAbortedError,
@@ -55,8 +58,17 @@ import {
 export const PRO_EDITOR_CANVAS_ADAPTER_ID = 'pro-auto-editor';
 export const PRO_EDITOR_CANVAS_ADAPTER_LABEL = 'Pro Auto-Editor (Multi-Scene & FX)';
 export const PRE_SEEK_LOOKAHEAD_SEC = 0.9;
-export const TRANSITION_DURATION_SEC = 0.32;
+export const TRANSITION_DURATION_SEC = 0.3;
 export const SHOT_READY_WAIT_MS = 250;
+export const DECK_PREPARE_TIMEOUT_MS = 3000;
+export const STALL_THRESHOLD_MS = 800;
+export const STALL_RECOVERY_COOLDOWN_MS = 1500;
+export const STALL_MIN_PROGRESS_SEC = 0.015;
+export const MIN_VALID_VIDEO_BLOB_BYTES = 8192;
+
+type CanvasCaptureVideoTrack = MediaStreamTrack & {
+  requestFrame?: () => void;
+};
 
 function round3(value: number): number {
   return Math.round(value * 1000) / 1000;
@@ -122,65 +134,465 @@ function normalizeCaptionsToDuration(
   });
 }
 
-export interface VideoStallGuardResult {
+// ─── No-Seek-Storm Stall Detector (TASK-025) ──────────────────────────────────
+
+export interface StallCheckVideoLike {
+  paused: boolean;
+  ended: boolean;
+  readyState: number;
+  seeking: boolean;
+  currentTime: number;
+  duration: number;
+  play: () => Promise<void> | void;
+}
+
+export interface StallDetectorResult {
   safeTargetTime: number;
   recoveredPlay: boolean;
   recoveredSeek: boolean;
+  stalledMs: number;
 }
 
 /**
- * Zero-Freeze Video Playback Guard & Stall Recovery (TASK-023):
- *  - Clamps target playback time safely inside `[0, videoDuration - 0.15s]`.
- *  - Automatically calls `video.play()` if the element paused or ended mid-shot.
- *  - Re-syncs `video.currentTime` if the decoder drifts/stalls > `0.45s` behind schedule.
+ * Progress-based No-Seek-Storm Stall Guard (TASK-025):
+ *  - Tracks `lastObservedVideoTime` and `lastProgressPerfMs`.
+ *  - NEVER force-seeks when `video.currentTime` is actively advancing (even if offset from target).
+ *  - Intervenes ONLY when:
+ *      1) `video.paused` or `video.ended` -> calls `play()` (looping to `sourceStartSec` on EOF), OR
+ *      2) `Math.abs(video.currentTime - lastObservedVideoTime) < 0.015` persists continuously
+ *         for `> 800ms` AND at least `1500ms` cooldown has passed since the previous rescue.
  */
-export function ensureVideoPlaybackProgress(
-  video: Pick<
-    HTMLVideoElement,
-    'paused' | 'ended' | 'readyState' | 'seeking' | 'currentTime' | 'duration' | 'play'
-  >,
-  shot: Pick<SceneShotContract, 'sourceStartSec' | 'sourceEndSec' | 'playbackRate'>,
-  shotLocalElapsedSec: number,
-  options: { allowSeekRecovery?: boolean } = {},
-): VideoStallGuardResult {
-  const shotSpan = Math.max(0.08, shot.sourceEndSec - shot.sourceStartSec);
-  const rawOffset = Math.max(0, shotLocalElapsedSec) * Math.max(0.25, shot.playbackRate);
-  const wrappedOffset = rawOffset >= shotSpan - 0.03 ? rawOffset % shotSpan : rawOffset;
-  const videoDuration =
-    typeof video.duration === 'number' && Number.isFinite(video.duration) && video.duration > 0
-      ? video.duration
-      : shot.sourceEndSec;
-  const maxSafeTime = Math.max(0.1, videoDuration - 0.15);
-  const safeTargetTime = round3(
-    Math.min(Math.max(0, shot.sourceStartSec + wrappedOffset), maxSafeTime),
-  );
+export class StallDetector {
+  private lastObservedVideoTime: number | null = null;
+  private lastProgressPerfMs = 0;
+  private lastRecoveryPerfMs = -Infinity;
+  private readonly stallThresholdMs: number;
+  private readonly recoveryCooldownMs: number;
+  private readonly minProgressSec: number;
 
-  const readyOk = typeof video.readyState !== 'number' || video.readyState >= 2;
-  let recoveredPlay = false;
-  let recoveredSeek = false;
+  constructor(
+    options: {
+      stallThresholdMs?: number;
+      recoveryCooldownMs?: number;
+      minProgressSec?: number;
+    } = {},
+  ) {
+    this.stallThresholdMs = options.stallThresholdMs ?? STALL_THRESHOLD_MS;
+    this.recoveryCooldownMs = options.recoveryCooldownMs ?? STALL_RECOVERY_COOLDOWN_MS;
+    this.minProgressSec = options.minProgressSec ?? STALL_MIN_PROGRESS_SEC;
+  }
 
-  if (readyOk && (video.paused || video.ended)) {
-    recoveredPlay = true;
+  reset(nowPerfMs: number, initialVideoTime?: number): void {
+    this.lastObservedVideoTime =
+      typeof initialVideoTime === 'number' && Number.isFinite(initialVideoTime)
+        ? initialVideoTime
+        : null;
+    this.lastProgressPerfMs = nowPerfMs;
+    this.lastRecoveryPerfMs = -Infinity;
+  }
+
+  check(
+    video: StallCheckVideoLike,
+    shot: Pick<SceneShotContract, 'sourceStartSec' | 'sourceEndSec' | 'playbackRate'>,
+    shotLocalElapsedSec: number,
+    nowPerfMs: number,
+  ): StallDetectorResult {
+    const shotSpan = Math.max(0.08, shot.sourceEndSec - shot.sourceStartSec);
+    const rawOffset = Math.max(0, shotLocalElapsedSec) * Math.max(0.25, shot.playbackRate);
+    const wrappedOffset = rawOffset >= shotSpan - 0.03 ? rawOffset % shotSpan : rawOffset;
+    const videoDuration =
+      typeof video.duration === 'number' && Number.isFinite(video.duration) && video.duration > 0
+        ? video.duration
+        : shot.sourceEndSec;
+    const maxSafeTime = Math.max(0.1, videoDuration - 0.15);
+    const safeTargetTime = round3(
+      Math.min(Math.max(0, shot.sourceStartSec + wrappedOffset), maxSafeTime),
+    );
+
+    const readyOk = typeof video.readyState !== 'number' || video.readyState >= 2;
+    let recoveredPlay = false;
+    let recoveredSeek = false;
+
+    const currentVideoTime = Number.isFinite(video.currentTime) ? video.currentTime : 0;
+    if (this.lastObservedVideoTime === null) {
+      this.lastObservedVideoTime = currentVideoTime;
+      this.lastProgressPerfMs = nowPerfMs;
+    } else if (Math.abs(currentVideoTime - this.lastObservedVideoTime) >= this.minProgressSec) {
+      // Video is progressing smoothly — reset stall timer and never interrupt playback.
+      this.lastObservedVideoTime = currentVideoTime;
+      this.lastProgressPerfMs = nowPerfMs;
+    }
+
+    const stalledMs = Math.max(0, nowPerfMs - this.lastProgressPerfMs);
+
+    if (readyOk && (video.paused || video.ended)) {
+      if (video.ended) {
+        const loopStart = round3(Math.min(Math.max(0, shot.sourceStartSec), maxSafeTime));
+        video.currentTime = loopStart;
+        this.lastObservedVideoTime = loopStart;
+        this.lastProgressPerfMs = nowPerfMs;
+      }
+      recoveredPlay = true;
+      try {
+        void Promise.resolve(video.play()).catch(() => undefined);
+      } catch {
+        /* ignore synchronous play rejection */
+      }
+      return { safeTargetTime, recoveredPlay, recoveredSeek, stalledMs };
+    }
+
+    const cooldownElapsed = nowPerfMs - this.lastRecoveryPerfMs >= this.recoveryCooldownMs;
+    if (readyOk && video.seeking !== true && stalledMs > this.stallThresholdMs && cooldownElapsed) {
+      const nextStep = currentVideoTime + 0.08;
+      const withinShot = nextStep <= Math.min(shot.sourceEndSec - 0.05, maxSafeTime);
+      const nudgeTime = round3(Math.min(maxSafeTime, withinShot ? nextStep : safeTargetTime));
+      video.currentTime = nudgeTime;
+      recoveredSeek = true;
+      recoveredPlay = true;
+      this.lastRecoveryPerfMs = nowPerfMs;
+      this.lastObservedVideoTime = nudgeTime;
+      this.lastProgressPerfMs = nowPerfMs;
+      try {
+        void Promise.resolve(video.play()).catch(() => undefined);
+      } catch {
+        /* ignore synchronous play rejection */
+      }
+    }
+
+    return { safeTargetTime, recoveredPlay, recoveredSeek, stalledMs };
+  }
+}
+
+// ─── Clean Resource Teardown (TASK-025) ───────────────────────────────────────
+
+export interface RenderResourcesBag {
+  recorder?: Pick<
+    MediaRecorder,
+    'state' | 'stop' | 'ondataavailable' | 'onstop' | 'onerror'
+  > | null;
+  streams?: ReadonlyArray<Pick<MediaStream, 'getTracks'> | null | undefined>;
+  tracks?: ReadonlyArray<Pick<MediaStreamTrack, 'stop'> | null | undefined>;
+  videos?: ReadonlyArray<
+    | (Pick<HTMLVideoElement, 'pause' | 'removeAttribute' | 'load'> & { remove?: () => void })
+    | null
+    | undefined
+  >;
+  objectUrls?: ReadonlyArray<string>;
+  audioNodes?: ReadonlyArray<{ disconnect?: () => void } | null | undefined>;
+  masteringGraph?: Pick<MasteringAudioGraphHandle, 'stop'> | null;
+  audioContext?: Pick<AudioContext, 'close'> | null;
+  renderHost?: HTMLElement | { remove?: () => void } | null;
+  extraDisposers?: ReadonlyArray<() => void>;
+}
+
+/**
+ * Unconditionally tears down 100% of render resources (MediaRecorder, tracks/streams,
+ * Deck A/B `<video>` elements, temporary ObjectURLs, Web Audio nodes/context, and
+ * hidden DOM render host) to guarantee zero decoder/memory leaks across batch videos.
+ */
+export async function teardownRenderResources(resources: RenderResourcesBag): Promise<void> {
+  if (resources.recorder) {
     try {
-      void Promise.resolve(video.play()).catch(() => undefined);
+      resources.recorder.ondataavailable = null;
+      resources.recorder.onstop = null;
+      resources.recorder.onerror = null;
+      if (resources.recorder.state !== 'inactive') {
+        resources.recorder.stop();
+      }
     } catch {
-      /* ignore synchronous play rejection */
+      /* ignore recorder cleanup error */
     }
   }
 
-  const allowSeek = options.allowSeekRecovery ?? true;
-  if (
-    allowSeek &&
-    readyOk &&
-    video.seeking !== true &&
-    Math.abs(video.currentTime - safeTargetTime) > 0.45
-  ) {
-    video.currentTime = safeTargetTime;
-    recoveredSeek = true;
+  if (resources.masteringGraph) {
+    try {
+      resources.masteringGraph.stop();
+    } catch {
+      /* ignore mastering stop error */
+    }
   }
 
-  return { safeTargetTime, recoveredPlay, recoveredSeek };
+  for (const node of resources.audioNodes ?? []) {
+    try {
+      node?.disconnect?.();
+    } catch {
+      /* ignore disconnect error */
+    }
+  }
+
+  const uniqueTracks = new Set<Pick<MediaStreamTrack, 'stop'>>();
+  for (const track of resources.tracks ?? []) {
+    if (track) uniqueTracks.add(track);
+  }
+  for (const stream of resources.streams ?? []) {
+    try {
+      for (const track of stream?.getTracks?.() ?? []) {
+        uniqueTracks.add(track);
+      }
+    } catch {
+      /* ignore stream track enumeration error */
+    }
+  }
+  for (const track of uniqueTracks) {
+    try {
+      track.stop();
+    } catch {
+      /* ignore track stop error */
+    }
+  }
+
+  for (const video of resources.videos ?? []) {
+    if (!video) continue;
+    try {
+      video.pause();
+    } catch {
+      /* ignore */
+    }
+    try {
+      video.removeAttribute('src');
+    } catch {
+      /* ignore */
+    }
+    try {
+      video.load();
+    } catch {
+      /* ignore */
+    }
+    try {
+      video.remove?.();
+    } catch {
+      /* ignore */
+    }
+  }
+
+  for (const url of resources.objectUrls ?? []) {
+    try {
+      if (typeof URL !== 'undefined' && typeof URL.revokeObjectURL === 'function') {
+        URL.revokeObjectURL(url);
+      }
+    } catch {
+      /* ignore */
+    }
+  }
+
+  for (const dispose of [...(resources.extraDisposers ?? [])].reverse()) {
+    try {
+      dispose();
+    } catch {
+      /* ignore */
+    }
+  }
+
+  if (resources.audioContext) {
+    try {
+      await Promise.resolve(resources.audioContext.close()).catch(() => undefined);
+    } catch {
+      /* ignore */
+    }
+  }
+
+  if (resources.renderHost) {
+    try {
+      if (typeof resources.renderHost.remove === 'function') {
+        resources.renderHost.remove();
+      } else if ('parentNode' in resources.renderHost && resources.renderHost.parentNode) {
+        resources.renderHost.parentNode.removeChild(resources.renderHost);
+      }
+    } catch {
+      /* ignore */
+    }
+  }
 }
+
+// ─── Anti-Black-Screen Verification Gate (TASK-025) ───────────────────────────
+
+export interface RenderedVideoVerificationResult {
+  valid: boolean;
+  reason?: string;
+  width?: number;
+  height?: number;
+  durationSec?: number;
+}
+
+function isNonBrowserTestRuntime(): boolean {
+  if (isJsdomOrTestEnvironment()) return true;
+  if (typeof navigator !== 'undefined' && /node\.js|vitest/i.test(navigator.userAgent)) {
+    return true;
+  }
+  if (typeof HTMLVideoElement === 'undefined') return true;
+  return false;
+}
+
+function waitForEventBounded(
+  target: EventTarget,
+  events: readonly string[],
+  timeoutMs: number,
+  signal?: AbortSignal,
+): Promise<'event' | 'timeout' | 'error'> {
+  return new Promise((resolve) => {
+    let settled = false;
+    const finish = (outcome: 'event' | 'timeout' | 'error') => {
+      if (settled) return;
+      settled = true;
+      clearTimeout(timer);
+      for (const evt of events) {
+        target.removeEventListener(evt, onEvent);
+      }
+      target.removeEventListener('error', onError);
+      signal?.removeEventListener('abort', onAbort);
+      resolve(outcome);
+    };
+    const onEvent = () => finish('event');
+    const onError = () => finish('error');
+    const onAbort = () => finish('error');
+    const timer = setTimeout(() => finish('timeout'), timeoutMs);
+
+    for (const evt of events) {
+      target.addEventListener(evt, onEvent, { once: true });
+    }
+    target.addEventListener('error', onError, { once: true });
+    signal?.addEventListener('abort', onAbort, { once: true });
+  });
+}
+
+/**
+ * Self-verifies a rendered video `Blob` to catch blank / black-screen encoder failures
+ * before delivering it to the user (TASK-025).
+ *  - Returns `{ valid: true }` safely in Node/jsdom environments where real video decode is unavailable.
+ *  - In real browsers: checks `blob.size > 8192`, decodes into a temporary `<video>` (timeout `2500ms`),
+ *    confirms `videoWidth > 0 && videoHeight > 0`, seeks to `min(1.0, duration * 0.25)`, draws onto a
+ *    `32×32` probe canvas, checks pixel luminance (`luma > 3` or any non-black pixel), and cleans up.
+ */
+export async function verifyRenderedVideoBlob(
+  blob: Blob,
+  options: { timeoutMs?: number; minBytes?: number } = {},
+): Promise<RenderedVideoVerificationResult> {
+  if (
+    isNonBrowserTestRuntime() ||
+    typeof document === 'undefined' ||
+    typeof URL === 'undefined' ||
+    typeof URL.createObjectURL !== 'function'
+  ) {
+    return { valid: true };
+  }
+
+  const minBytes = options.minBytes ?? MIN_VALID_VIDEO_BLOB_BYTES;
+  const timeoutMs = options.timeoutMs ?? 2500;
+
+  if (blob.size <= minBytes) {
+    return {
+      valid: false,
+      reason: `Dung lượng video quá nhỏ (${blob.size} bytes <= ${minBytes} bytes).`,
+    };
+  }
+
+  const probeUrl = URL.createObjectURL(blob);
+  const probeVideo = document.createElement('video');
+  probeVideo.muted = true;
+  probeVideo.playsInline = true;
+  probeVideo.preload = 'auto';
+
+  try {
+    const loadPromise = waitForEventBounded(probeVideo, ['loadeddata', 'canplay'], timeoutMs);
+    probeVideo.src = probeUrl;
+    const loadOutcome = await loadPromise;
+
+    if (loadOutcome === 'error') {
+      return { valid: false, reason: 'Trình duyệt không giải mã được video thành phẩm.' };
+    }
+
+    const width = probeVideo.videoWidth;
+    const height = probeVideo.videoHeight;
+    if (!(width > 0 && height > 0)) {
+      return {
+        valid: false,
+        reason: 'Video thành phẩm không có kích thước khung hình hợp lệ (0×0).',
+        width,
+        height,
+      };
+    }
+
+    const rawDuration = probeVideo.duration;
+    const durationSec =
+      Number.isFinite(rawDuration) && rawDuration > 0 ? round3(rawDuration) : undefined;
+    const probeTimeSec =
+      durationSec !== undefined ? round3(Math.min(1.0, Math.max(0.05, durationSec * 0.25))) : 0.25;
+
+    if (Math.abs(probeVideo.currentTime - probeTimeSec) >= 0.02) {
+      const seekPromise = waitForEventBounded(
+        probeVideo,
+        ['seeked'],
+        Math.min(1200, Math.max(400, timeoutMs / 2)),
+      );
+      probeVideo.currentTime = probeTimeSec;
+      await seekPromise;
+    }
+
+    const probeCanvas = document.createElement('canvas');
+    probeCanvas.width = 32;
+    probeCanvas.height = 32;
+    const probeCtx = probeCanvas.getContext('2d', { willReadFrequently: true });
+    if (!probeCtx) {
+      return { valid: true, width, height, durationSec };
+    }
+
+    probeCtx.fillStyle = '#000';
+    probeCtx.fillRect(0, 0, 32, 32);
+    probeCtx.drawImage(probeVideo, 0, 0, 32, 32);
+
+    if (typeof probeCtx.getImageData !== 'function') {
+      return { valid: true, width, height, durationSec };
+    }
+
+    const pixels = probeCtx.getImageData(0, 0, 32, 32).data;
+    const pixelCount = Math.max(1, Math.floor(pixels.length / 4));
+    let lumaSum = 0;
+    let hasNonBlackPixel = false;
+    for (let i = 0; i < pixels.length; i += 4) {
+      const r = pixels[i] ?? 0;
+      const g = pixels[i + 1] ?? 0;
+      const b = pixels[i + 2] ?? 0;
+      const luma = 0.299 * r + 0.587 * g + 0.114 * b;
+      lumaSum += luma;
+      if (r > 8 || g > 8 || b > 8) {
+        hasNonBlackPixel = true;
+      }
+    }
+    const avgLuma = lumaSum / pixelCount;
+    if (avgLuma <= 3 && !hasNonBlackPixel) {
+      return {
+        valid: false,
+        reason: `Phát hiện video đen toàn màn hình (độ sáng TB ${avgLuma.toFixed(1)}).`,
+        width,
+        height,
+        durationSec,
+      };
+    }
+
+    return { valid: true, width, height, durationSec };
+  } catch (err) {
+    return {
+      valid: false,
+      reason: err instanceof Error ? err.message : 'Lỗi kiểm định video thành phẩm.',
+    };
+  } finally {
+    try {
+      probeVideo.pause();
+      probeVideo.removeAttribute('src');
+      probeVideo.load();
+      probeVideo.remove?.();
+    } catch {
+      /* ignore probe cleanup */
+    }
+    try {
+      URL.revokeObjectURL(probeUrl);
+    } catch {
+      /* ignore */
+    }
+  }
+}
+
+// ─── Deck Preparation & Easing Helpers ────────────────────────────────────────
 
 function waitUntilVideoPlayable(
   video: HTMLVideoElement,
@@ -206,10 +618,83 @@ function waitUntilVideoPlayable(
   });
 }
 
-/** Smooth cubic easing used for Ken Burns motion & transitions (TASK-020). */
+interface BroadcastDeck {
+  id: 'deckA' | 'deckB';
+  video: HTMLVideoElement;
+  loadedSourceId: string | null;
+  loadedUrl: string | null;
+  preparedShotIndex: number | null;
+  preparePromise: Promise<void> | null;
+}
+
+async function prepareDeckForShot(params: {
+  deck: BroadcastDeck;
+  shot: SceneShotContract;
+  shotIndex: number;
+  sourceId: string;
+  sourceUrl: string;
+  signal: AbortSignal;
+  timeoutMs?: number;
+}): Promise<void> {
+  const { deck, shot, shotIndex, sourceId, sourceUrl, signal } = params;
+  const timeoutMs = params.timeoutMs ?? DECK_PREPARE_TIMEOUT_MS;
+  throwIfAborted(signal);
+
+  const video = deck.video;
+  video.pause();
+
+  if (deck.loadedUrl !== sourceUrl) {
+    deck.loadedSourceId = sourceId;
+    deck.loadedUrl = sourceUrl;
+    const loadedPromise = waitForEventBounded(video, ['loadeddata', 'canplay'], timeoutMs, signal);
+    video.src = sourceUrl;
+    const outcome = await loadedPromise;
+    throwIfAborted(signal);
+    if (outcome === 'error') {
+      throw new RenderAdapterError('Không đọc được dữ liệu video MP4.', { retryable: false });
+    }
+  }
+
+  const clampedRate = Math.max(
+    LIMITS.minShotPlaybackRate,
+    Math.min(LIMITS.maxShotPlaybackRate, shot.playbackRate),
+  );
+  video.playbackRate = clampedRate;
+
+  const videoDuration =
+    typeof video.duration === 'number' && Number.isFinite(video.duration) && video.duration > 0
+      ? video.duration
+      : shot.sourceEndSec;
+  const maxSafeStart = Math.max(0, videoDuration - 0.15);
+  const targetStartSec = round3(Math.min(Math.max(0, shot.sourceStartSec), maxSafeStart));
+
+  if (Math.abs(video.currentTime - targetStartSec) >= 0.02) {
+    const seekPromise = waitForEventBounded(video, ['seeked'], timeoutMs, signal);
+    video.currentTime = targetStartSec;
+    await seekPromise;
+    throwIfAborted(signal);
+  }
+
+  if (typeof video.readyState === 'number' && video.readyState < 2) {
+    await waitUntilVideoPlayable(video, signal, Math.min(timeoutMs, 1000));
+    throwIfAborted(signal);
+  }
+
+  // Keep standby deck paused cleanly at exact shot start frame until switched live.
+  video.pause();
+  deck.preparedShotIndex = shotIndex;
+}
+
+/** Smooth cubic in-out easing used for Ken Burns motion & Hook reveal (TASK-020). */
 export function easeInOutCubic(t: number): number {
   const clamped = Math.min(1, Math.max(0, t));
   return clamped < 0.5 ? 4 * clamped * clamped * clamped : 1 - Math.pow(-2 * clamped + 2, 3) / 2;
+}
+
+/** Snappy cubic ease-out curve used for 60fps Canvas2D transitions (TASK-025). */
+export function easeOutCubic(t: number): number {
+  const clamped = Math.min(1, Math.max(0, t));
+  return 1 - Math.pow(1 - clamped, 3);
 }
 
 /** Checks whether a `<video>` element currently holds a decoded non-seeking frame. */
@@ -236,8 +721,8 @@ export function resolveUniqueShotSourceIds(
 }
 
 /**
- * Gates multi-source `<video>` audio channels so ONLY the active shot's source
- * emits sound while all other loaded source videos stay muted at gain `0` (TASK-017).
+ * Gates multi-source / dual-deck `<video>` audio channels so ONLY the active deck
+ * emits sound while standby channels stay muted at gain `0` (TASK-017 & TASK-025).
  */
 export function switchActiveSourceAudio(
   sourceGains: ReadonlyMap<string, { gain: { value: number } }>,
@@ -257,53 +742,8 @@ export interface ProEditorCanvasAdapterOptions {
   ttsFallbackMode?: TtsFallbackMode;
   fetchImpl?: typeof fetch;
   storageOverride?: Storage | null;
-}
-
-function waitForMediaEvent(
-  target: EventTarget,
-  eventName: string,
-  signal: AbortSignal,
-  timeoutMs: number,
-): Promise<void> {
-  return new Promise((resolve, reject) => {
-    const cleanup = () => {
-      clearTimeout(timeout);
-      target.removeEventListener(eventName, onReady);
-      target.removeEventListener('error', onError);
-      signal.removeEventListener('abort', onAbort);
-    };
-    const onReady = () => {
-      cleanup();
-      resolve();
-    };
-    const onError = () => {
-      cleanup();
-      reject(new RenderAdapterError('Không đọc được dữ liệu video MP4.', { retryable: false }));
-    };
-    const onAbort = () => {
-      cleanup();
-      reject(new RenderAbortedError());
-    };
-    const timeout = setTimeout(() => {
-      cleanup();
-      reject(new RenderAdapterError('Hết thời gian chờ tải video MP4.'));
-    }, timeoutMs);
-    target.addEventListener(eventName, onReady, { once: true });
-    target.addEventListener('error', onError, { once: true });
-    signal.addEventListener('abort', onAbort, { once: true });
-  });
-}
-
-async function seekVideo(
-  video: HTMLVideoElement,
-  timeSec: number,
-  signal: AbortSignal,
-  timeoutMs: number,
-): Promise<void> {
-  if (Math.abs(video.currentTime - timeSec) < 0.01) return;
-  const seeked = waitForMediaEvent(video, 'seeked', signal, timeoutMs);
-  video.currentTime = timeSec;
-  await seeked;
+  /** Optional verification hook override (defaults to `verifyRenderedVideoBlob`). */
+  verifyBlob?: (blob: Blob) => Promise<RenderedVideoVerificationResult>;
 }
 
 function planForRequest(req: RenderRequest): VideoEditPlanContract {
@@ -331,6 +771,8 @@ function planForRequest(req: RenderRequest): VideoEditPlanContract {
     captions: [],
   };
 }
+
+// ─── Watermark & CTA End-Card ─────────────────────────────────────────────────
 
 export interface WatermarkRect {
   x: number;
@@ -435,7 +877,6 @@ export function drawCtaEndCard(
   ctx.save();
   ctx.globalAlpha = fadeIn;
 
-  // Dark frosted luxury backdrop + subtle radial spotlight
   ctx.fillStyle = 'rgba(10, 12, 20, 0.78)';
   ctx.fillRect(0, 0, canvasWidth, canvasHeight);
 
@@ -452,7 +893,6 @@ export function drawCtaEndCard(
   ctx.fillStyle = glow;
   ctx.fillRect(0, 0, canvasWidth, canvasHeight);
 
-  // Optional centered brand logo above CTA headline
   let cursorY = canvasHeight * 0.38;
   if (logoImage && brandKit.logoEnabled) {
     const logoW = Math.round(canvasWidth * 0.22);
@@ -462,7 +902,6 @@ export function drawCtaEndCard(
     cursorY += 16;
   }
 
-  // Bold CTA Headline
   const headlinePx = Math.round(canvasHeight * 0.042);
   drawTextBlock(ctx, brandKit.endCardHeadline || DEFAULT_BRAND_KIT.endCardHeadline, canvasWidth, {
     anchor: 'center',
@@ -475,7 +914,6 @@ export function drawCtaEndCard(
     alpha: fadeIn,
   });
 
-  // Subtext below headline
   if (brandKit.endCardSubtext.trim()) {
     drawTextBlock(ctx, brandKit.endCardSubtext, canvasWidth, {
       anchor: 'center',
@@ -489,7 +927,6 @@ export function drawCtaEndCard(
     });
   }
 
-  // Highlighted CTA Pill Button
   const buttonW = Math.round(canvasWidth * 0.62);
   const buttonH = Math.round(canvasHeight * 0.068);
   const buttonCenterY = cursorY + headlinePx * 3.8;
@@ -544,27 +981,72 @@ async function loadLogoBitmap(logoBlob: Blob): Promise<{
   });
 }
 
-function drawShot(
+// ─── 60fps-Friendly Video Layer, Color Grading & Overlays (TASK-025) ──────────
+
+/**
+ * Lightweight Canvas2D color grading tint overlay (TASK-025).
+ * Replaces heavy `ctx.filter = ...` inside the render loop so frame draw time stays < 6ms.
+ */
+function applyColorGradeTint(
   ctx: CanvasRenderingContext2D,
-  video: HTMLVideoElement,
-  lastGoodFrame: HTMLCanvasElement | null,
+  colorFilter: Readonly<VideoEditPlanContract['colorFilter']>,
   width: number,
   height: number,
-  shot: SceneShotContract,
-  elapsedSec: number,
-  timelineSec: number,
-  totalDurationSec: number,
-  plan: VideoEditPlanContract,
-  overlay: Readonly<OverlayStyle>,
-  brandKit: Readonly<BrandKitContract>,
-  logoImage: (CanvasImageSource & { width: number; height: number }) | null,
-  timedSubtitleGroups: readonly TimedSubtitleGroup[] = [],
-  subtitleClockSec: number = timelineSec,
 ): void {
+  ctx.save();
+  if (colorFilter.brightness > 1.02) {
+    ctx.globalCompositeOperation = 'screen';
+    ctx.fillStyle = `rgba(255, 255, 255, ${Math.min(0.12, (colorFilter.brightness - 1) * 0.65)})`;
+    ctx.fillRect(0, 0, width, height);
+  } else if (colorFilter.brightness < 0.98) {
+    ctx.globalCompositeOperation = 'source-over';
+    ctx.fillStyle = `rgba(0, 0, 0, ${Math.min(0.22, (1 - colorFilter.brightness) * 0.8)})`;
+    ctx.fillRect(0, 0, width, height);
+  }
+
+  if (colorFilter.tone === 'warm' || colorFilter.sepia > 0.05) {
+    const warmAlpha = Math.min(
+      0.14,
+      (colorFilter.tone === 'warm' ? 0.06 : 0) + colorFilter.sepia * 0.32,
+    );
+    ctx.globalCompositeOperation = 'screen';
+    ctx.fillStyle = `rgba(255, 188, 112, ${warmAlpha})`;
+    ctx.fillRect(0, 0, width, height);
+  } else if (colorFilter.tone === 'cool') {
+    ctx.globalCompositeOperation = 'screen';
+    ctx.fillStyle = 'rgba(116, 168, 232, 0.08)';
+    ctx.fillRect(0, 0, width, height);
+  }
+
+  if (colorFilter.contrast > 1.15) {
+    ctx.globalCompositeOperation = 'overlay';
+    ctx.fillStyle = `rgba(255, 255, 255, ${Math.min(0.08, (colorFilter.contrast - 1.1) * 0.35)})`;
+    ctx.fillRect(0, 0, width, height);
+  } else if (colorFilter.contrast < 0.98) {
+    // Subtle lifted matte shadows for `film-matte`
+    ctx.globalCompositeOperation = 'lighten';
+    ctx.fillStyle = 'rgba(22, 26, 36, 0.16)';
+    ctx.fillRect(0, 0, width, height);
+  }
+  ctx.restore();
+}
+
+function drawVideoBaseLayer(params: {
+  ctx: CanvasRenderingContext2D;
+  video: HTMLVideoElement;
+  lastGoodFrame: HTMLCanvasElement | null;
+  width: number;
+  height: number;
+  shot: SceneShotContract;
+  elapsedSec: number;
+  plan: VideoEditPlanContract;
+  safeMode: boolean;
+}): void {
+  const { ctx, video, lastGoodFrame, width, height, shot, elapsedSec, plan, safeMode } = params;
   ctx.fillStyle = '#000';
   ctx.fillRect(0, 0, width, height);
 
-  // Frame-Safety Guard (TASK-020): fall back to last valid frame if video is seeking / buffering.
+  // Frame-Safety Guard: if activeVideo has no decoded frame yet or is seeking, draw lastGoodFrameCanvas.
   const frameReady = isVideoFrameReady(video);
   let drawableSource: CanvasImageSource | null = null;
   let sourceWidth = 0;
@@ -590,34 +1072,28 @@ function drawShot(
 
   if (!drawableSource || sourceWidth === 0 || sourceHeight === 0) return;
 
-  // Sub-pixel smooth Ken Burns motion using easeInOutCubic (no Math.floor -> zero 1px jitter).
   const cover = Math.max(width / sourceWidth, height / sourceHeight);
   const progress = Math.min(1, Math.max(0, elapsedSec / Math.max(0.05, shot.durationSec)));
   const eased = easeInOutCubic(progress);
-  const zoom =
-    shot.motionEffect === 'ken-burns-in'
+  const zoom = safeMode
+    ? 1
+    : shot.motionEffect === 'ken-burns-in'
       ? 1 + eased * 0.05
       : shot.motionEffect === 'ken-burns-out'
         ? 1.05 - eased * 0.05
         : shot.motionEffect === 'static-punch'
           ? 1.03
           : 1;
-  const pan =
-    shot.motionEffect === 'pan-left'
+  const pan = safeMode
+    ? 0
+    : shot.motionEffect === 'pan-left'
       ? (0.5 - eased) * width * 0.05
       : shot.motionEffect === 'pan-right'
         ? (eased - 0.5) * width * 0.05
         : 0;
   const drawnWidth = sourceWidth * cover * zoom;
   const drawnHeight = sourceHeight * cover * zoom;
-  ctx.save();
-  const toneShift =
-    plan.colorFilter.tone === 'warm'
-      ? 'hue-rotate(-6deg)'
-      : plan.colorFilter.tone === 'cool'
-        ? 'hue-rotate(7deg)'
-        : '';
-  ctx.filter = `contrast(${plan.colorFilter.contrast}) saturate(${plan.colorFilter.saturate}) brightness(${plan.colorFilter.brightness}) sepia(${plan.colorFilter.sepia}) ${toneShift}`;
+
   ctx.drawImage(
     drawableSource,
     (width - drawnWidth) / 2 + pan,
@@ -625,7 +1101,40 @@ function drawShot(
     drawnWidth,
     drawnHeight,
   );
-  ctx.restore();
+
+  if (!safeMode) {
+    applyColorGradeTint(ctx, plan.colorFilter, width, height);
+  }
+}
+
+function drawOverlaysAndBranding(params: {
+  ctx: CanvasRenderingContext2D;
+  width: number;
+  height: number;
+  timelineSec: number;
+  totalDurationSec: number;
+  plan: VideoEditPlanContract;
+  overlay: Readonly<OverlayStyle>;
+  brandKit: Readonly<BrandKitContract>;
+  logoImage: (CanvasImageSource & { width: number; height: number }) | null;
+  timedSubtitleGroups: readonly TimedSubtitleGroup[];
+  subtitleClockSec: number;
+  safeMode: boolean;
+}): void {
+  const {
+    ctx,
+    width,
+    height,
+    timelineSec,
+    totalDurationSec,
+    plan,
+    overlay,
+    brandKit,
+    logoImage,
+    timedSubtitleGroups,
+    subtitleClockSec,
+    safeMode,
+  } = params;
 
   const hasWordTimings = timedSubtitleGroups.length > 0;
   const activeCaptions = plan.captions.filter((caption) => {
@@ -637,7 +1146,7 @@ function drawShot(
     drawPlannedCaption(ctx, caption, width, height, timelineSec, overlay),
   );
 
-  // TASK-021 & TASK-023: When real TTS word timings exist, render precision karaoke phrases locked to ttsElapsedSec.
+  // TASK-021 & TASK-023: Precision word-timed karaoke phrases locked to ttsElapsedSec.
   if (hasWordTimings) {
     const activeGroup = findActiveTimedSubtitleGroup(timedSubtitleGroups, subtitleClockSec);
     if (activeGroup) {
@@ -661,18 +1170,20 @@ function drawShot(
     }
   }
 
-  const vignette = ctx.createRadialGradient(
-    width / 2,
-    height / 2,
-    Math.min(width, height) * 0.2,
-    width / 2,
-    height / 2,
-    Math.max(width, height) * 0.72,
-  );
-  vignette.addColorStop(0, 'rgba(0,0,0,0)');
-  vignette.addColorStop(1, 'rgba(0,0,0,0.28)');
-  ctx.fillStyle = vignette;
-  ctx.fillRect(0, 0, width, height);
+  if (!safeMode) {
+    const vignette = ctx.createRadialGradient(
+      width / 2,
+      height / 2,
+      Math.min(width, height) * 0.2,
+      width / 2,
+      height / 2,
+      Math.max(width, height) * 0.72,
+    );
+    vignette.addColorStop(0, 'rgba(0,0,0,0)');
+    vignette.addColorStop(1, 'rgba(0,0,0,0.24)');
+    ctx.fillStyle = vignette;
+    ctx.fillRect(0, 0, width, height);
+  }
 
   if (logoImage && brandKit.logoEnabled) {
     drawWatermarkLogo(ctx, logoImage, width, height, brandKit);
@@ -694,12 +1205,10 @@ function drawShot(
 
 /**
  * Renders one planned caption cue (TASK-012 & TASK-021):
- *  - Broadcast Hook (0s – 2.8s): positioned cleanly in the top 1/3 safe zone (~17.5% height,
- *    inside 16%–22%), compact font, max 2 balanced lines (orphan-free), rounded pill &
- *    smooth `easeInOutCubic` reveal/exit so the center subject/product stays unobstructed.
+ *  - Broadcast Hook (0s – 2.8s): positioned cleanly in the top 1/3 safe zone (~17.5% height),
+ *    compact font, max 2 balanced lines (orphan-free), rounded pill & smooth `easeInOutCubic` reveal.
  *  - Body/CTA subtitles lock to the bottom (`textBaseline = 'bottom'`) at
- *    `height * (1 - bottomMarginPct / 100)` (default 78% TikTok/Reels safe zone), max 2
- *    balanced lines, with per-word karaoke highlight.
+ *    `height * (1 - bottomMarginPct / 100)`, max 2 balanced lines, with per-word karaoke highlight.
  */
 export function drawPlannedCaption(
   ctx: CanvasRenderingContext2D,
@@ -787,13 +1296,11 @@ export function drawPlannedCaption(
 }
 
 /**
- * Draws a smooth cinema transition between shots (TASK-013 & TASK-020):
- * supports `crossfade`, `zoom-punch`, `slide-left`, `slide-up`, `flash-cut`,
- * plus pro FX `whip-pan`, `zoom-blur`, and `light-leak`.
- *
- * GPU optimization (TASK-020): when `quarterBlurCanvas` (1/4-scale offscreen canvas) is supplied,
- * blur passes run at 1/16th pixel area on the scratch canvas instead of applying `ctx.filter = blur`
- * directly on the full-HD output canvas every frame.
+ * Draws a 60fps-friendly Canvas2D cinema transition from static `previous` outgoing frame
+ * onto the active incoming frame (TASK-025):
+ *  - ZERO `ctx.filter = 'blur(...)'` calls inside the render loop (eliminates Chrome Windows FPS drops).
+ *  - Uses snappy `easeOutCubic` curves, ghost-alpha motion streaks for `whip-pan`,
+ *    multi-layer zoom-fade for `zoom-blur`, and `'screen'`/`'lighter'` gradient sweep for `light-leak`.
  */
 export function drawTransition(
   ctx: CanvasRenderingContext2D,
@@ -802,33 +1309,18 @@ export function drawTransition(
   progress: number,
   width: number,
   height: number,
-  quarterBlurCanvas?: HTMLCanvasElement | null,
+  _unusedScratch?: HTMLCanvasElement | null,
 ): void {
   const clamped = Math.min(1, Math.max(0, progress));
-  const eased = easeInOutCubic(clamped);
-
-  const renderBlurredSource = (blurPx: number): HTMLCanvasElement => {
-    if (!quarterBlurCanvas) return previous;
-    const qCtx = quarterBlurCanvas.getContext('2d');
-    if (!qCtx) return previous;
-    const qw = quarterBlurCanvas.width;
-    const qh = quarterBlurCanvas.height;
-    qCtx.save();
-    qCtx.clearRect(0, 0, qw, qh);
-    const scaledBlur = Math.max(1, Math.round(blurPx / 4));
-    qCtx.filter = `blur(${scaledBlur}px)`;
-    qCtx.drawImage(previous, 0, 0, qw, qh);
-    qCtx.restore();
-    return quarterBlurCanvas;
-  };
+  const eased = easeOutCubic(clamped);
 
   ctx.save();
   if (transition === 'crossfade') {
-    ctx.globalAlpha = 1 - eased;
+    ctx.globalAlpha = Math.max(0, 1 - eased);
     ctx.drawImage(previous, 0, 0, width, height);
   } else if (transition === 'zoom-punch') {
     const scale = 1 + eased * 0.24;
-    ctx.globalAlpha = 1 - eased;
+    ctx.globalAlpha = Math.max(0, 1 - eased);
     ctx.drawImage(
       previous,
       (width - width * scale) / 2,
@@ -842,41 +1334,45 @@ export function drawTransition(
     ctx.drawImage(previous, 0, -height * eased, width, height);
   } else if (transition === 'whip-pan') {
     const offset = -width * eased;
-    const blurPx = Math.round(Math.sin(clamped * Math.PI) * 14);
-    const drawTarget = quarterBlurCanvas ? renderBlurredSource(blurPx) : previous;
-    if (!quarterBlurCanvas) {
-      ctx.filter = blurPx > 0 ? `blur(${blurPx}px)` : 'none';
-    }
+    const streakAlpha = Math.sin(clamped * Math.PI);
     ctx.globalAlpha = Math.max(0, 1 - eased * 0.92);
-    ctx.drawImage(drawTarget, offset, 0, width, height);
-    // Multi-layer directional motion trail without taxing main-canvas blur.
-    ctx.globalAlpha = Math.sin(clamped * Math.PI) * 0.36;
-    ctx.drawImage(drawTarget, offset - width * 0.08, 0, width, height);
-    ctx.drawImage(drawTarget, offset + width * 0.06, 0, width, height);
+    ctx.drawImage(previous, offset, 0, width, height);
+    // Ghost-alpha motion streaks (GPU-friendly replacement for ctx.filter blur)
+    ctx.globalAlpha = streakAlpha * 0.24;
+    ctx.drawImage(previous, offset - width * 0.055, 0, width, height);
+    ctx.globalAlpha = streakAlpha * 0.16;
+    ctx.drawImage(previous, offset - width * 0.11, 0, width, height);
+    ctx.globalAlpha = streakAlpha * 0.18;
+    ctx.drawImage(previous, offset + width * 0.05, 0, width, height);
   } else if (transition === 'zoom-blur') {
-    const scale = 1 + eased * 0.42;
-    const blurPx = Math.round(Math.sin(clamped * Math.PI) * 16);
-    const drawTarget = quarterBlurCanvas ? renderBlurredSource(blurPx) : previous;
-    if (!quarterBlurCanvas) {
-      ctx.filter = blurPx > 0 ? `blur(${blurPx}px)` : 'none';
-    }
+    const scale = 1 + eased * 0.36;
+    const haloAlpha = Math.sin(clamped * Math.PI);
     ctx.globalAlpha = Math.max(0, 1 - eased);
     ctx.drawImage(
-      drawTarget,
+      previous,
       (width - width * scale) / 2,
       (height - height * scale) / 2,
       width * scale,
       height * scale,
     );
-    // Secondary outer radial halo for smooth zoom-blur depth.
-    const haloScale = 1 + eased * 0.56;
-    ctx.globalAlpha = Math.sin(clamped * Math.PI) * 0.28;
+    // Concentric zoom-fade echoes without expensive blur filters
+    const halo1 = 1 + eased * 0.48;
+    ctx.globalAlpha = haloAlpha * 0.22;
     ctx.drawImage(
-      drawTarget,
-      (width - width * haloScale) / 2,
-      (height - height * haloScale) / 2,
-      width * haloScale,
-      height * haloScale,
+      previous,
+      (width - width * halo1) / 2,
+      (height - height * halo1) / 2,
+      width * halo1,
+      height * halo1,
+    );
+    const halo2 = 1 + eased * 0.6;
+    ctx.globalAlpha = haloAlpha * 0.12;
+    ctx.drawImage(
+      previous,
+      (width - width * halo2) / 2,
+      (height - height * halo2) / 2,
+      width * halo2,
+      height * halo2,
     );
   } else if (transition === 'light-leak') {
     ctx.globalAlpha = Math.max(0, 1 - eased);
@@ -885,7 +1381,7 @@ export function drawTransition(
     const intensity = Math.sin(clamped * Math.PI);
     const sweepX = width * (clamped * 1.4 - 0.2);
     ctx.globalCompositeOperation = 'screen';
-    ctx.globalAlpha = Math.min(1, intensity * 0.92);
+    ctx.globalAlpha = Math.min(1, intensity * 0.9);
     const leakGradient = ctx.createLinearGradient(
       sweepX - width * 0.45,
       0,
@@ -986,6 +1482,66 @@ function createFallbackResult(
   };
 }
 
+function pickSafeModeMimeType(hasAudio: boolean): string | null {
+  if (!isRecordingSupported()) return null;
+  const safeOrder = ['video/webm;codecs=vp8,opus', 'video/webm'];
+  const matched = safeOrder.find((candidate) => MediaRecorder.isTypeSupported(candidate));
+  return matched ?? pickRecorderMimeType('webm', { hasAudio });
+}
+
+function createHiddenRenderHost(): HTMLDivElement | null {
+  if (
+    typeof document === 'undefined' ||
+    !document.body ||
+    typeof document.body.appendChild !== 'function' ||
+    typeof document.createElement !== 'function'
+  ) {
+    return null;
+  }
+  const host = document.createElement('div');
+  if (!host || typeof host.appendChild !== 'function') return null;
+  if (host.style) {
+    host.style.position = 'fixed';
+    host.style.left = '-9999px';
+    host.style.top = '0';
+    host.style.width = '2px';
+    host.style.height = '2px';
+    host.style.opacity = '0.001';
+    host.style.pointerEvents = 'none';
+    host.style.overflow = 'hidden';
+    host.style.zIndex = '-1';
+  }
+  document.body.appendChild(host);
+  return host;
+}
+
+function createDeckVideoElement(renderHost: HTMLDivElement | null): HTMLVideoElement {
+  const video = document.createElement('video');
+  video.playsInline = true;
+  video.preload = 'auto';
+  video.crossOrigin = 'anonymous';
+  video.muted = true;
+  if (renderHost && typeof renderHost.appendChild === 'function') {
+    try {
+      renderHost.appendChild(video);
+    } catch {
+      /* ignore mock DOM append failures */
+    }
+  }
+  return video;
+}
+
+function requestTrackFrame(track: MediaStreamTrack | undefined): void {
+  const captureTrack = track as CanvasCaptureVideoTrack | undefined;
+  if (captureTrack && typeof captureTrack.requestFrame === 'function') {
+    try {
+      captureTrack.requestFrame();
+    } catch {
+      /* ignore requestFrame errors */
+    }
+  }
+}
+
 export class ProEditorCanvasAdapter implements VideoRenderAdapter {
   readonly capabilities: AdapterCapabilities = {
     id: PRO_EDITOR_CANVAS_ADAPTER_ID,
@@ -1004,16 +1560,18 @@ export class ProEditorCanvasAdapter implements VideoRenderAdapter {
     ttsFallbackMode?: TtsFallbackMode;
     fetchImpl?: typeof fetch;
     storageOverride?: Storage | null;
+    verifyBlob: (blob: Blob) => Promise<RenderedVideoVerificationResult>;
   };
 
   constructor(options: ProEditorCanvasAdapterOptions = {}) {
     this.options = {
       fallbackMode: options.fallbackMode ?? 'auto',
       mediaTimeoutMs: options.mediaTimeoutMs ?? 15_000,
-      videoBitsPerSecond: options.videoBitsPerSecond ?? 5_000_000,
+      videoBitsPerSecond: options.videoBitsPerSecond ?? DEFAULT_VIDEO_BITS_PER_SECOND,
       ttsFallbackMode: options.ttsFallbackMode,
       fetchImpl: options.fetchImpl,
       storageOverride: options.storageOverride,
+      verifyBlob: options.verifyBlob ?? verifyRenderedVideoBlob,
     };
   }
 
@@ -1091,204 +1649,227 @@ export class ProEditorCanvasAdapter implements VideoRenderAdapter {
       });
     }
 
-    const disposers: Array<() => void> = [];
-    let recorder: MediaRecorder | null = null;
-    try {
-      // Pre-Seek Lookahead Dual Deck (TASK-020 & TASK-023):
-      // Allocate 2 independent A/B <video> elements for ANY source referenced more than once
-      // across the plan so pre-seeking shot k+1 NEVER disturbs shot k or outgoing transition k-1.
-      const neededSourceIds = resolveUniqueShotSourceIds(plan, manifest.source.id);
-      const sourceUsageCounts = new Map<string, number>();
-      for (const shot of plan.shots) {
-        const sid = shot.sourceAssetId ?? manifest.source.id;
-        sourceUsageCounts.set(sid, (sourceUsageCounts.get(sid) ?? 0) + 1);
-      }
-
-      interface DeckChannel {
-        channelId: string;
-        sourceId: string;
-        video: HTMLVideoElement;
-        lastGoodFrame: HTMLCanvasElement;
-      }
-
-      const channelsBySource = new Map<string, DeckChannel[]>();
-      const allChannels: DeckChannel[] = [];
-
-      for (const sourceId of neededSourceIds) {
-        throwIfAborted(signal);
-        const blob = req.sourceBlobsById?.[sourceId] ?? source;
-        const sourceUrl = URL.createObjectURL(blob);
-        disposers.push(() => URL.revokeObjectURL(sourceUrl));
-        const slotCount = (sourceUsageCounts.get(sourceId) ?? 0) > 1 ? 2 : 1;
-        const slots: DeckChannel[] = [];
-
-        for (let slotIdx = 0; slotIdx < slotCount; slotIdx += 1) {
-          throwIfAborted(signal);
-          const video = document.createElement('video');
-          disposers.push(() => {
-            video.pause();
-            video.removeAttribute('src');
-            video.load();
-          });
-          video.preload = 'auto';
-          video.playsInline = true;
-          video.muted = true;
-          const metadata = waitForMediaEvent(
-            video,
-            'loadeddata',
-            signal,
-            this.options.mediaTimeoutMs,
-          );
-          video.src = sourceUrl;
-          await metadata;
-
-          const lastGoodFrame = document.createElement('canvas');
-          lastGoodFrame.width = width;
-          lastGoodFrame.height = height;
-
-          const channel: DeckChannel = {
-            channelId: `${sourceId}#${slotIdx}`,
-            sourceId,
-            video,
-            lastGoodFrame,
-          };
-          slots.push(channel);
-          allChannels.push(channel);
+    // Synthesize TTS once outside the retry loop so Safe Mode retry reuses audio without extra HTTP calls.
+    const voiceConfig = { ...DEFAULT_VOICE_CONFIG, ...manifest.config.voiceConfig };
+    let cachedTts: TtsSynthesizeResult | null = null;
+    if (voiceConfig.enabled && slot.contentText.trim()) {
+      const effectiveVoice = slot.voiceOverride ?? voiceConfig.voice;
+      onProgress(0.08, `Đang tổng hợp giọng đọc AI (${effectiveVoice})`);
+      try {
+        cachedTts = await synthesizeSpeechWithTtsAdapter({
+          input: slot.contentText,
+          model: voiceConfig.ttsModel,
+          voice: effectiveVoice,
+          speed: voiceConfig.speechRate,
+          providerMode: voiceConfig.providerMode,
+          localBaseUrl: voiceConfig.localBaseUrl,
+          cloudBaseUrl: voiceConfig.cloudBaseUrl,
+          storageOverride: this.options.storageOverride,
+          fetchImpl: this.options.fetchImpl,
+          fallbackMode: this.options.ttsFallbackMode,
+          signal,
+        });
+      } catch (ttsErr) {
+        if (
+          signal.aborted ||
+          ttsErr instanceof RenderAbortedError ||
+          (ttsErr instanceof TtsAdapterError && ttsErr.code === 'aborted')
+        ) {
+          throw new RenderAbortedError();
         }
-        channelsBySource.set(sourceId, slots);
+        const msg = ttsErr instanceof Error ? ttsErr.message : String(ttsErr);
+        if (voiceConfig.fallbackToNoVoiceOnError) {
+          cachedTts = null;
+          onProgress(0.09, `Cảnh báo TTS (${msg}) — tiếp tục dựng không giọng AI`);
+        } else if (ttsErr instanceof RenderAdapterError) {
+          throw ttsErr;
+        } else if (ttsErr instanceof TtsAdapterError) {
+          throw new RenderAdapterError(msg, { retryable: ttsErr.retryable, cause: ttsErr });
+        } else {
+          throw new RenderAdapterError(`Lỗi tổng hợp giọng đọc AI: ${msg}`, {
+            retryable: false,
+            cause: ttsErr,
+          });
+        }
       }
+    }
 
-      // Assign a concrete deck channel per shot so consecutive shots ALWAYS use distinct <video> elements.
-      const shotChannels: DeckChannel[] = [];
-      let prevAssignedChannelId: string | null = null;
-      for (let i = 0; i < plan.shots.length; i += 1) {
-        const shotSourceId = plan.shots[i]!.sourceAssetId ?? manifest.source.id;
-        const pool = channelsBySource.get(shotSourceId) ?? [allChannels[0]!];
-        const picked = pool.find((ch) => ch.channelId !== prevAssignedChannelId) ?? pool[0]!;
-        shotChannels.push(picked);
-        prevAssignedChannelId = picked.channelId;
-      }
+    const firstResult = await this.renderOnce({
+      req,
+      plan,
+      durationSec,
+      width,
+      height,
+      cachedTts,
+      safeMode: false,
+    });
+
+    onProgress(0.97, 'Đang kiểm định chất lượng hình ảnh');
+    const firstVerification = await this.options.verifyBlob(firstResult.blob);
+    if (firstVerification.valid) {
+      onProgress(1, 'Hoàn tất');
+      return firstResult;
+    }
+
+    throwIfAborted(signal);
+    onProgress(
+      0.12,
+      `Phát hiện lỗi khung hình (${firstVerification.reason ?? 'khung đen'}) — dựng lại Safe Mode…`,
+    );
+
+    const safeResult = await this.renderOnce({
+      req,
+      plan,
+      durationSec,
+      width,
+      height,
+      cachedTts,
+      safeMode: true,
+    });
+
+    onProgress(0.98, 'Đang kiểm định lại video Safe Mode');
+    const safeVerification = await this.options.verifyBlob(safeResult.blob);
+    if (!safeVerification.valid) {
+      throw new RenderAdapterError(
+        `Video thành phẩm không đạt kiểm định chống màn hình đen sau Safe Mode (${safeVerification.reason ?? 'khung hình đen'}).`,
+        { retryable: true },
+      );
+    }
+
+    onProgress(1, 'Hoàn tất (Safe Mode)');
+    return safeResult;
+  }
+
+  private async renderOnce(params: {
+    req: RenderRequest;
+    plan: VideoEditPlanContract;
+    durationSec: number;
+    width: number;
+    height: number;
+    cachedTts: TtsSynthesizeResult | null;
+    safeMode: boolean;
+  }): Promise<RenderResult> {
+    const { req, plan, durationSec, width, height, cachedTts, safeMode } = params;
+    const { manifest, slot, source, signal, onProgress } = req;
+    const voiceConfig = { ...DEFAULT_VOICE_CONFIG, ...manifest.config.voiceConfig };
+    const bgmConfig = resolveEffectiveBgmConfig(manifest.config.bgmConfig ?? DEFAULT_BGM_CONFIG);
+    const brandKit: BrandKitContract = { ...DEFAULT_BRAND_KIT, ...manifest.config.brandKit };
+
+    const objectUrls: string[] = [];
+    const streams: MediaStream[] = [];
+    const tracks: MediaStreamTrack[] = [];
+    const videos: HTMLVideoElement[] = [];
+    const audioNodes: Array<{ disconnect?: () => void }> = [];
+    const extraDisposers: Array<() => void> = [];
+    let renderHost: HTMLDivElement | null = null;
+    let audioContext: AudioContext | null = null;
+    let masteringGraph: MasteringAudioGraphHandle | null = null;
+    let recorder: MediaRecorder | null = null;
+
+    try {
+      throwIfAborted(signal);
+
+      // 1. Hidden DOM host prevents Chrome from throttling offscreen <video>/<canvas> decoding.
+      renderHost = createHiddenRenderHost();
 
       const canvas = document.createElement('canvas');
       canvas.width = width;
       canvas.height = height;
+      if (renderHost && typeof renderHost.appendChild === 'function') {
+        try {
+          renderHost.appendChild(canvas);
+        } catch {
+          /* ignore mock DOM append */
+        }
+      }
       const ctx = canvas.getContext('2d', { alpha: false });
       if (!ctx) {
         throw new RenderAdapterError('Không khởi tạo được Canvas 2D context.', {
           retryable: false,
         });
       }
-      const previousFrame = document.createElement('canvas');
-      previousFrame.width = width;
-      previousFrame.height = height;
-      const previousContext = previousFrame.getContext('2d');
-      if (!previousContext) {
-        throw new RenderAdapterError('Không khởi tạo được bộ đệm chuyển cảnh.', {
+
+      const outgoingFrameCanvas = document.createElement('canvas');
+      outgoingFrameCanvas.width = width;
+      outgoingFrameCanvas.height = height;
+      const outgoingFrameCtx = outgoingFrameCanvas.getContext('2d');
+      if (!outgoingFrameCtx) {
+        throw new RenderAdapterError('Không khởi tạo được bộ đệm khung hình chuyển cảnh.', {
           retryable: false,
         });
       }
-      // 1/4-scale scratch canvas for GPU-friendly blur transitions (16x fewer pixels than Full-HD).
-      const quarterBlurCanvas = document.createElement('canvas');
-      quarterBlurCanvas.width = Math.max(64, Math.round(width / 4));
-      quarterBlurCanvas.height = Math.max(64, Math.round(height / 4));
 
-      const canvasStream = canvas.captureStream(manifest.config.fps);
-      const videoTracks = canvasStream.getVideoTracks();
-      const audioTracks: MediaStreamTrack[] = [];
-      disposers.push(() => {
-        videoTracks.forEach((track) => track.stop());
-        audioTracks.forEach((track) => track.stop());
-      });
-      let audioContext: AudioContext | null = null;
-      let audioContextCleanupAdded = false;
-      const addAudioContextCleanup = () => {
-        if (audioContext && !audioContextCleanupAdded) {
-          audioContextCleanupAdded = true;
-          disposers.push(() => void audioContext?.close());
-        }
+      const lastGoodFrameCanvas = document.createElement('canvas');
+      lastGoodFrameCanvas.width = width;
+      lastGoodFrameCanvas.height = height;
+
+      // 2. Map every unique sourceAssetId to a temporary ObjectURL owned by this job.
+      const neededSourceIds = resolveUniqueShotSourceIds(plan, manifest.source.id);
+      const sourceUrlByAssetId = new Map<string, string>();
+      for (const sourceId of neededSourceIds) {
+        const blob = req.sourceBlobsById?.[sourceId] ?? source;
+        const url = URL.createObjectURL(blob);
+        sourceUrlByAssetId.set(sourceId, url);
+        objectUrls.push(url);
+      }
+
+      // 3. Allocate EXACTLY 2 reusable Broadcast A/B video decks regardless of source file count.
+      const deckA: BroadcastDeck = {
+        id: 'deckA',
+        video: createDeckVideoElement(renderHost),
+        loadedSourceId: null,
+        loadedUrl: null,
+        preparedShotIndex: null,
+        preparePromise: null,
       };
+      const deckB: BroadcastDeck = {
+        id: 'deckB',
+        video: createDeckVideoElement(renderHost),
+        loadedSourceId: null,
+        loadedUrl: null,
+        preparedShotIndex: null,
+        preparePromise: null,
+      };
+      videos.push(deckA.video, deckB.video);
+
+      // 4. Decode TTS & BGM audio buffers.
       let ttsBuffer: AudioBuffer | null = null;
       let timedSubtitleGroups: TimedSubtitleGroup[] = [];
       let bgmBuffer: AudioBuffer | null = null;
-      let masteringGraph: MasteringAudioGraphHandle | null = null;
-      const voiceConfig = { ...DEFAULT_VOICE_CONFIG, ...manifest.config.voiceConfig };
-      const bgmConfig = resolveEffectiveBgmConfig(manifest.config.bgmConfig ?? DEFAULT_BGM_CONFIG);
 
-      if (voiceConfig.enabled && slot.contentText.trim()) {
-        const effectiveVoice = slot.voiceOverride ?? voiceConfig.voice;
-        onProgress(0.08, `Đang tổng hợp giọng đọc AI (${effectiveVoice})`);
-        try {
-          const tts = await synthesizeSpeechWithTtsAdapter({
-            input: slot.contentText,
-            model: voiceConfig.ttsModel,
-            voice: effectiveVoice,
-            speed: voiceConfig.speechRate,
-            providerMode: voiceConfig.providerMode,
-            localBaseUrl: voiceConfig.localBaseUrl,
-            cloudBaseUrl: voiceConfig.cloudBaseUrl,
-            storageOverride: this.options.storageOverride,
-            fetchImpl: this.options.fetchImpl,
-            fallbackMode: this.options.ttsFallbackMode,
-            signal,
-          });
-          let rawWordTimings = tts.wordTimings ?? [];
-          if (typeof AudioContext !== 'undefined') {
-            audioContext = new AudioContext();
-            addAudioContextCleanup();
-            const decodable = ensureDecodableAudioBuffer(tts.audioData, tts.mimeType);
-            try {
-              ttsBuffer = await audioContext.decodeAudioData(decodable.audioData.slice(0));
-            } catch (decodeErr) {
-              throw new RenderAdapterError(
-                `Lỗi giải mã âm thanh TTS (decodeAudioData — ${decodable.mimeType}): ${decodeErr instanceof Error ? decodeErr.message : String(decodeErr)}`,
-                { retryable: false, cause: decodeErr },
-              );
-            }
+      if (cachedTts) {
+        let rawWordTimings = cachedTts.wordTimings ?? [];
+        if (typeof AudioContext !== 'undefined') {
+          audioContext = new AudioContext();
+          const decodable = ensureDecodableAudioBuffer(cachedTts.audioData, cachedTts.mimeType);
+          try {
+            ttsBuffer = await audioContext.decodeAudioData(decodable.audioData.slice(0));
+          } catch (decodeErr) {
+            throw new RenderAdapterError(
+              `Lỗi giải mã âm thanh TTS (decodeAudioData — ${decodable.mimeType}): ${decodeErr instanceof Error ? decodeErr.message : String(decodeErr)}`,
+              { retryable: false, cause: decodeErr },
+            );
           }
-          if (rawWordTimings.length > 0) {
-            if (ttsBuffer && Number.isFinite(ttsBuffer.duration) && ttsBuffer.duration > 0) {
-              rawWordTimings = calibrateWordTimingsToAudioDuration(
-                rawWordTimings,
-                ttsBuffer.duration,
-              );
-            }
-            // TASK-023: Snappy 3–5 word karaoke groups for responsive real-time Vietnamese reading.
-            timedSubtitleGroups = buildWordTimedSubtitleGroups(rawWordTimings, 3, 5);
+        }
+        if (rawWordTimings.length > 0) {
+          if (ttsBuffer && Number.isFinite(ttsBuffer.duration) && ttsBuffer.duration > 0) {
+            rawWordTimings = calibrateWordTimingsToAudioDuration(
+              rawWordTimings,
+              ttsBuffer.duration,
+            );
           }
-        } catch (ttsErr) {
-          if (
-            signal.aborted ||
-            ttsErr instanceof RenderAbortedError ||
-            (ttsErr instanceof TtsAdapterError && ttsErr.code === 'aborted')
-          ) {
-            throw new RenderAbortedError();
-          }
-          const msg = ttsErr instanceof Error ? ttsErr.message : String(ttsErr);
-          if (voiceConfig.fallbackToNoVoiceOnError) {
-            ttsBuffer = null;
-            onProgress(0.09, `Cảnh báo TTS (${msg}) — tiếp tục dựng không giọng AI`);
-          } else if (ttsErr instanceof RenderAdapterError) {
-            throw ttsErr;
-          } else if (ttsErr instanceof TtsAdapterError) {
-            throw new RenderAdapterError(msg, { retryable: ttsErr.retryable, cause: ttsErr });
-          } else {
-            throw new RenderAdapterError(`Lỗi tổng hợp giọng đọc AI: ${msg}`, {
-              retryable: false,
-              cause: ttsErr,
-            });
-          }
+          timedSubtitleGroups = buildWordTimedSubtitleGroups(rawWordTimings, 3, 5);
         }
       }
 
       if (bgmConfig.enabled && req.bgmSource && typeof AudioContext !== 'undefined') {
         onProgress(0.09, 'Đang giải mã nhạc nền & lập lịch Auto-Ducking');
         audioContext ??= new AudioContext();
-        addAudioContextCleanup();
         const decodedBgm = await decodeBgmBlob(req.bgmSource, audioContext);
         bgmBuffer = decodedBgm.buffer;
       }
 
-      // TASK-023: Sync effectiveDurationSec and normalize shots proportionally so shot k/N and % progress never desync.
+      // Synchronize output duration & shot pacing with actual decoded TTS length.
       const effectiveDurationSec =
         voiceConfig.enabled &&
         voiceConfig.syncDurationToVoice &&
@@ -1309,34 +1890,58 @@ export class ProEditorCanvasAdapter implements VideoRenderAdapter {
         captions: normalizeCaptionsToDuration(plan.captions, durationSec, effectiveDurationSec),
       };
 
-      const sourceGainsById = new Map<string, GainNode>();
-      const activeSourceVolume =
+      // 5. Capture canvas stream at steady broadcast FPS (24–30fps; 24fps in Safe Mode).
+      const renderFps = safeMode
+        ? 24
+        : Math.min(30, Math.max(24, manifest.config.fps || DEFAULT_BATCH_RENDER_FPS));
+      const canvasStream = canvas.captureStream(renderFps);
+      streams.push(canvasStream);
+      const videoTracks = canvasStream.getVideoTracks();
+      const primaryVideoTrack = videoTracks[0];
+      tracks.push(...videoTracks);
+      const audioTracks: MediaStreamTrack[] = [];
+
+      // 6. Audio graph: skip createMediaElementSource completely when original audio volume <= 0.001.
+      const effectiveOriginalVolume =
         voiceConfig.enabled && Boolean(ttsBuffer) ? voiceConfig.sourceAudioVolume : 1;
+      const needOriginalVideoAudio = effectiveOriginalVolume > 0.001;
+      const sourceGainsById = new Map<string, GainNode>();
 
       if (
         typeof AudioContext !== 'undefined' &&
-        (voiceConfig.enabled || Boolean(bgmBuffer) || videoTracks.length > 0)
+        (voiceConfig.enabled ||
+          Boolean(bgmBuffer) ||
+          needOriginalVideoAudio ||
+          videoTracks.length > 0)
       ) {
         try {
           audioContext ??= new AudioContext();
-          addAudioContextCleanup();
           const audioDest = audioContext.createMediaStreamDestination();
-          const sourceMixBus = audioContext.createGain();
-          sourceMixBus.gain.value = 1;
+          streams.push(audioDest.stream);
 
-          for (const channel of allChannels) {
-            try {
-              const mediaSource = audioContext.createMediaElementSource(channel.video);
-              const perSourceGain = audioContext.createGain();
-              perSourceGain.gain.value = 0;
-              mediaSource.connect(perSourceGain);
-              perSourceGain.connect(sourceMixBus);
-              sourceGainsById.set(channel.channelId, perSourceGain);
-              channel.video.muted = false;
-            } catch {
-              // Some headless/muted elements cannot attach MediaElementAudioSourceNode; keep TTS & BGM alive.
-              channel.video.muted = true;
+          let sourceMixBus: GainNode | null = null;
+          if (needOriginalVideoAudio) {
+            sourceMixBus = audioContext.createGain();
+            sourceMixBus.gain.value = 1;
+            audioNodes.push(sourceMixBus);
+            for (const deck of [deckA, deckB]) {
+              try {
+                const mediaSource = audioContext.createMediaElementSource(deck.video);
+                const perDeckGain = audioContext.createGain();
+                perDeckGain.gain.value = 0;
+                mediaSource.connect(perDeckGain);
+                perDeckGain.connect(sourceMixBus);
+                audioNodes.push(mediaSource, perDeckGain);
+                sourceGainsById.set(deck.id, perDeckGain);
+                deck.video.muted = false;
+              } catch {
+                deck.video.muted = true;
+              }
             }
+          } else {
+            // Default AI TTS mode: mute decks directly and skip createMediaElementSource.
+            deckA.video.muted = true;
+            deckB.video.muted = true;
           }
 
           const duckingWindows = detectSpeechDuckingWindows({
@@ -1359,31 +1964,38 @@ export class ProEditorCanvasAdapter implements VideoRenderAdapter {
             ttsBuffer,
             ttsPlaybackRate: 1,
           });
-          disposers.push(() => masteringGraph?.stop());
-          audioTracks.push(...audioDest.stream.getAudioTracks());
+          audioNodes.push(masteringGraph.compressor);
+          if (masteringGraph.ttsGain) audioNodes.push(masteringGraph.ttsGain);
+          if (masteringGraph.bgmGain) audioNodes.push(masteringGraph.bgmGain);
+
+          const destAudioTracks = audioDest.stream.getAudioTracks();
+          audioTracks.push(...destAudioTracks);
+          tracks.push(...destAudioTracks);
         } catch (error) {
           throw new RenderAdapterError(
             'Không thể trộn âm thanh nguồn, nhạc nền và giọng đọc TTS.',
-            {
-              cause: error,
-              retryable: false,
-            },
+            { cause: error, retryable: false },
           );
         }
+      } else {
+        deckA.video.muted = true;
+        deckB.video.muted = true;
       }
-      const brandKit: BrandKitContract = { ...DEFAULT_BRAND_KIT, ...manifest.config.brandKit };
+
       let logoImage: (CanvasImageSource & { width: number; height: number }) | null = null;
       if (brandKit.logoEnabled && req.logoSource) {
         const loadedLogo = await loadLogoBitmap(req.logoSource);
         if (loadedLogo) {
           logoImage = loadedLogo.image;
-          disposers.push(loadedLogo.dispose);
+          extraDisposers.push(loadedLogo.dispose);
         }
       }
 
-      const recorderMimeType = pickRecorderMimeType(manifest.config.outputFormat, {
-        hasAudio: audioTracks.length > 0,
-      });
+      const recorderMimeType = safeMode
+        ? pickSafeModeMimeType(audioTracks.length > 0)
+        : pickRecorderMimeType(manifest.config.outputFormat, {
+            hasAudio: audioTracks.length > 0,
+          });
       if (!recorderMimeType) {
         throw new RenderAdapterError('Trình duyệt không hỗ trợ MediaRecorder cho video.', {
           retryable: false,
@@ -1391,15 +2003,72 @@ export class ProEditorCanvasAdapter implements VideoRenderAdapter {
       }
 
       const combinedStream = new MediaStream([...videoTracks, ...audioTracks]);
+      streams.push(combinedStream);
       const activeRecorder = new MediaRecorder(combinedStream, {
         mimeType: recorderMimeType,
-        videoBitsPerSecond: this.options.videoBitsPerSecond,
+        videoBitsPerSecond: safeMode
+          ? Math.min(this.options.videoBitsPerSecond, 2_500_000)
+          : this.options.videoBitsPerSecond,
       });
       recorder = activeRecorder;
       const chunks: Blob[] = [];
       activeRecorder.ondataavailable = (event) => {
         if (event.data.size > 0) chunks.push(event.data);
       };
+
+      const resolveShotSource = (shot: SceneShotContract): { sourceId: string; url: string } => {
+        const sourceId = shot.sourceAssetId ?? manifest.source.id;
+        const url = sourceUrlByAssetId.get(sourceId) ?? sourceUrlByAssetId.get(manifest.source.id)!;
+        return { sourceId, url };
+      };
+
+      // 7. Pre-load & pre-seek Shot #0 on Deck A, then paint Keyframe 0 BEFORE MediaRecorder.start().
+      let activeDeck: BroadcastDeck = deckA;
+      let standbyDeck: BroadcastDeck = deckB;
+      const firstShot = effectiveShots[0];
+      if (firstShot) {
+        const { sourceId, url } = resolveShotSource(firstShot);
+        await prepareDeckForShot({
+          deck: activeDeck,
+          shot: firstShot,
+          shotIndex: 0,
+          sourceId,
+          sourceUrl: url,
+          signal,
+          timeoutMs: Math.min(this.options.mediaTimeoutMs, DECK_PREPARE_TIMEOUT_MS),
+        });
+        if (sourceGainsById.size > 0) {
+          switchActiveSourceAudio(sourceGainsById, activeDeck.id, effectiveOriginalVolume);
+        }
+
+        // Paint Keyframe 0 (video + color grade + Hook/Overlay + Watermark) before starting recorder.
+        drawVideoBaseLayer({
+          ctx,
+          video: activeDeck.video,
+          lastGoodFrame: lastGoodFrameCanvas,
+          width,
+          height,
+          shot: firstShot,
+          elapsedSec: 0,
+          plan: effectivePlan,
+          safeMode,
+        });
+        drawOverlaysAndBranding({
+          ctx,
+          width,
+          height,
+          timelineSec: 0,
+          totalDurationSec: effectiveDurationSec,
+          plan: effectivePlan,
+          overlay: slot.overlay,
+          brandKit,
+          logoImage,
+          timedSubtitleGroups,
+          subtitleClockSec: 0,
+          safeMode,
+        });
+        requestTrackFrame(primaryVideoTrack);
+      }
 
       if (audioContext && audioContext.state === 'suspended') {
         await audioContext.resume();
@@ -1412,87 +2081,140 @@ export class ProEditorCanvasAdapter implements VideoRenderAdapter {
           await audioContext.resume();
         }
         ttsStartAudioTime = audioContext.currentTime + 0.05;
-        // Start TTS & BGM strictly after MediaRecorder has started (+50ms lead-in) to avoid clipping the first word.
         masteringGraph.start(ttsStartAudioTime);
       }
 
-      // Pre-seek Shot #0 before entering the frame loop.
-      const firstShot = effectiveShots[0];
-      const firstChannel = shotChannels[0];
-      if (firstShot && firstChannel) {
-        await seekVideo(
-          firstChannel.video,
-          firstShot.sourceStartSec,
-          signal,
-          this.options.mediaTimeoutMs,
-        );
-      }
-
-      const preSeekedShotIndices = new Set<number>([0]);
-      let prevLiveChannel: DeckChannel | null = null;
-      let prevLiveShot: SceneShotContract | null = null;
-      let prevShotStartOutputSec = 0;
+      // 8. Execute shot timeline with strict single-playing-video discipline (Broadcast A/B Switcher).
+      const stallDetector = new StallDetector();
+      const frameIntervalMs = 1000 / renderFps;
       let outputElapsed = 0;
 
       for (let shotIndex = 0; shotIndex < effectiveShots.length; shotIndex += 1) {
         throwIfAborted(signal);
         const shot = effectiveShots[shotIndex]!;
-        const activeChannel = shotChannels[shotIndex]!;
-        const activeVideo = activeChannel.video;
         const nextShot = effectiveShots[shotIndex + 1] ?? null;
-        const nextChannel = shotChannels[shotIndex + 1] ?? null;
 
-        // Pause channels other than the active shot and the outgoing live transition channel.
-        for (const ch of allChannels) {
-          if (
-            ch.channelId !== activeChannel.channelId &&
-            ch.channelId !== prevLiveChannel?.channelId
-          ) {
-            ch.video.pause();
+        if (shotIndex > 0) {
+          // Swap standby (already pre-seeked) into active deck.
+          const prevDeck = activeDeck;
+          activeDeck = standbyDeck;
+          standbyDeck = prevDeck;
+          standbyDeck.video.pause();
+
+          if (activeDeck.preparePromise) {
+            await activeDeck.preparePromise.catch(() => undefined);
+            activeDeck.preparePromise = null;
+          }
+          if (activeDeck.preparedShotIndex !== shotIndex) {
+            const { sourceId, url } = resolveShotSource(shot);
+            await prepareDeckForShot({
+              deck: activeDeck,
+              shot,
+              shotIndex,
+              sourceId,
+              sourceUrl: url,
+              signal,
+              timeoutMs: Math.min(this.options.mediaTimeoutMs, DECK_PREPARE_TIMEOUT_MS),
+            });
+          }
+          if (sourceGainsById.size > 0) {
+            switchActiveSourceAudio(sourceGainsById, activeDeck.id, effectiveOriginalVolume);
           }
         }
-        switchActiveSourceAudio(sourceGainsById, activeChannel.channelId, activeSourceVolume);
 
         const effectiveRate = Math.max(
           LIMITS.minShotPlaybackRate,
           Math.min(LIMITS.maxShotPlaybackRate, shot.playbackRate),
         );
-        const alreadyReady =
-          preSeekedShotIndices.has(shotIndex) &&
-          Math.abs(activeVideo.currentTime - shot.sourceStartSec) < 0.15 &&
-          isVideoFrameReady(activeVideo);
-        if (!alreadyReady) {
-          await seekVideo(activeVideo, shot.sourceStartSec, signal, this.options.mediaTimeoutMs);
-        }
-        // TASK-023: Bounded readiness wait (<= 250ms) so incoming shot never drops into black/frozen frame.
-        if (!isVideoFrameReady(activeVideo)) {
-          await waitUntilVideoPlayable(activeVideo, signal, SHOT_READY_WAIT_MS);
-        }
-        activeVideo.playbackRate = effectiveRate;
-        await activeVideo.play().catch(async () => {
-          activeVideo.muted = true;
-          await activeVideo.play().catch(() => undefined);
+        activeDeck.video.playbackRate = effectiveRate;
+        await activeDeck.video.play().catch(async () => {
+          activeDeck.video.muted = true;
+          await activeDeck.video.play().catch(() => undefined);
         });
+
+        // Immediately begin background pre-load & pre-seek of Shot k+1 on standbyDeck (remains paused).
+        if (nextShot) {
+          const { sourceId: nextSourceId, url: nextSourceUrl } = resolveShotSource(nextShot);
+          standbyDeck.preparedShotIndex = null;
+          standbyDeck.preparePromise = prepareDeckForShot({
+            deck: standbyDeck,
+            shot: nextShot,
+            shotIndex: shotIndex + 1,
+            sourceId: nextSourceId,
+            sourceUrl: nextSourceUrl,
+            signal,
+            timeoutMs: Math.min(this.options.mediaTimeoutMs, DECK_PREPARE_TIMEOUT_MS),
+          }).catch(() => undefined);
+        }
 
         const shotStartPerf = performance.now();
         const shotStartAudio =
           audioContext && audioContext.state === 'running' ? audioContext.currentTime : null;
-        let preSeekTriggered = false;
-        let prevChannelPaused = false;
-        let lastRecoverySeekMs = shotStartPerf;
+        stallDetector.reset(shotStartPerf, activeDeck.video.currentTime);
 
         await new Promise<void>((resolve, reject) => {
           let rafId = 0;
+          let fallbackTimer: ReturnType<typeof setTimeout> | null = null;
+          let finished = false;
+          let lastDrawnPerfMs = -Infinity;
+
+          const clearScheduled = () => {
+            if (rafId) {
+              cancelAnimationFrame(rafId);
+              rafId = 0;
+            }
+            if (fallbackTimer !== null) {
+              clearTimeout(fallbackTimer);
+              fallbackTimer = null;
+            }
+          };
+
+          const cleanupAndResolve = () => {
+            if (finished) return;
+            finished = true;
+            clearScheduled();
+            signal.removeEventListener('abort', onAbort);
+            resolve();
+          };
+
           const onAbort = () => {
-            cancelAnimationFrame(rafId);
+            if (finished) return;
+            finished = true;
+            clearScheduled();
             reject(new RenderAbortedError());
           };
-          const frame = (now: number) => {
+
+          const scheduleNextFrame = () => {
+            if (finished) return;
+            clearScheduled();
+            rafId = requestAnimationFrame((now) => {
+              rafId = 0;
+              if (fallbackTimer !== null) {
+                clearTimeout(fallbackTimer);
+                fallbackTimer = null;
+              }
+              tick(now);
+            });
+            fallbackTimer = setTimeout(
+              () => {
+                fallbackTimer = null;
+                if (rafId) {
+                  cancelAnimationFrame(rafId);
+                  rafId = 0;
+                }
+                tick(performance.now());
+              },
+              Math.max(36, Math.round(frameIntervalMs * 1.6)),
+            );
+          };
+
+          const tick = (now: number) => {
+            if (finished) return;
             if (signal.aborted) {
               onAbort();
               return;
             }
-            // Prefer AudioContext hardware clock when advancing for tight A/V sync; fall back to performance.now().
+
             const audioElapsed =
               audioContext && audioContext.state === 'running' && shotStartAudio !== null
                 ? audioContext.currentTime - shotStartAudio
@@ -1500,129 +2222,102 @@ export class ProEditorCanvasAdapter implements VideoRenderAdapter {
             const perfElapsed = (now - shotStartPerf) / 1000;
             const rawElapsed = audioElapsed > 0.001 ? audioElapsed : perfElapsed;
             const elapsed = Math.min(shot.durationSec, Math.max(0, rawElapsed));
+            const isFinalFrame = elapsed >= shot.durationSec;
+
+            // Stable frame pacing: skip redundant vsync draws on 60/144Hz monitors without skipping final frame.
+            if (
+              !isFinalFrame &&
+              lastDrawnPerfMs !== -Infinity &&
+              now - lastDrawnPerfMs < frameIntervalMs * 0.85
+            ) {
+              scheduleNextFrame();
+              return;
+            }
+            lastDrawnPerfMs = now;
+
             const timelineSec = Math.min(effectiveDurationSec, outputElapsed + elapsed);
-            // TASK-023: Lock real-time karaoke subtitle clock strictly to actual TTS playback start.
             const ttsElapsedSec =
               audioContext && audioContext.state === 'running' && ttsStartAudioTime !== null
                 ? Math.max(0, audioContext.currentTime - ttsStartAudioTime)
                 : timelineSec;
 
-            // Pre-Seek Lookahead (TASK-020): prepare shot k+1 in background when <= 0.9s remains.
-            if (
-              !preSeekTriggered &&
-              nextShot &&
-              nextChannel &&
-              nextChannel.channelId !== activeChannel.channelId &&
-              shot.durationSec - elapsed <= PRE_SEEK_LOOKAHEAD_SEC
-            ) {
-              preSeekTriggered = true;
-              preSeekedShotIndices.add(shotIndex + 1);
-              const nextRate = Math.max(
-                LIMITS.minShotPlaybackRate,
-                Math.min(LIMITS.maxShotPlaybackRate, nextShot.playbackRate),
-              );
-              nextChannel.video.playbackRate = nextRate;
-              if (Math.abs(nextChannel.video.currentTime - nextShot.sourceStartSec) >= 0.02) {
-                nextChannel.video.currentTime = nextShot.sourceStartSec;
-              }
-            }
+            // No-Seek-Storm Stall Guard: never interrupts smoothly progressing video.
+            stallDetector.check(activeDeck.video, shot, elapsed, now);
 
-            // TASK-023: Zero-Freeze Stall Recovery + safe bounds guard on activeVideo before drawing.
-            const guard = ensureVideoPlaybackProgress(activeVideo, shot, elapsed, {
-              allowSeekRecovery: now - lastRecoverySeekMs >= 350,
-            });
-            if (guard.recoveredSeek) {
-              lastRecoverySeekMs = now;
-            }
-
-            drawShot(
+            drawVideoBaseLayer({
               ctx,
-              activeVideo,
-              activeChannel.lastGoodFrame,
+              video: activeDeck.video,
+              lastGoodFrame: lastGoodFrameCanvas,
               width,
               height,
               shot,
-              elapsed,
-              timelineSec,
-              effectiveDurationSec,
-              effectivePlan,
-              slot.overlay,
-              brandKit,
-              logoImage,
-              timedSubtitleGroups,
-              ttsElapsedSec,
-            );
+              elapsedSec: elapsed,
+              plan: effectivePlan,
+              safeMode,
+            });
 
-            // Live dual-video transition: keep previous video running smoothly across TRANSITION_DURATION_SEC.
-            if (shotIndex > 0 && elapsed < TRANSITION_DURATION_SEC) {
-              if (prevLiveChannel && prevLiveShot && isVideoFrameReady(prevLiveChannel.video)) {
-                const prevElapsed = Math.min(
-                  prevLiveShot.durationSec,
-                  Math.max(0, timelineSec - prevShotStartOutputSec),
-                );
-                drawShot(
-                  previousContext,
-                  prevLiveChannel.video,
-                  prevLiveChannel.lastGoodFrame,
-                  width,
-                  height,
-                  prevLiveShot,
-                  prevElapsed,
-                  timelineSec,
-                  effectiveDurationSec,
-                  effectivePlan,
-                  slot.overlay,
-                  brandKit,
-                  logoImage,
-                  timedSubtitleGroups,
-                  ttsElapsedSec,
-                );
-              }
+            // Transition blends static outgoingFrameCanvas onto live activeDeck (never 2 playing videos!).
+            if (!safeMode && shotIndex > 0 && elapsed < TRANSITION_DURATION_SEC) {
               drawTransition(
                 ctx,
-                previousFrame,
+                outgoingFrameCanvas,
                 shot.transitionIn,
                 elapsed / TRANSITION_DURATION_SEC,
                 width,
                 height,
-                quarterBlurCanvas,
               );
-            } else if (prevLiveChannel && !prevChannelPaused) {
-              prevChannelPaused = true;
-              prevLiveChannel.video.pause();
             }
 
-            // Synchronize progress % strictly to normalized timelineSec so % and shot k/N never diverge.
+            drawOverlaysAndBranding({
+              ctx,
+              width,
+              height,
+              timelineSec,
+              totalDurationSec: effectiveDurationSec,
+              plan: effectivePlan,
+              overlay: slot.overlay,
+              brandKit,
+              logoImage,
+              timedSubtitleGroups,
+              subtitleClockSec: ttsElapsedSec,
+              safeMode,
+            });
+
+            requestTrackFrame(primaryVideoTrack);
+
             const ratio = Math.min(
               1,
               Math.max(0, timelineSec / Math.max(0.1, effectiveDurationSec)),
             );
             onProgress(
               0.1 + ratio * 0.82,
-              `Đang dựng cảnh ${shotIndex + 1}/${effectiveShots.length} & chuyển cảnh`,
+              `Đang dựng cảnh ${shotIndex + 1}/${effectiveShots.length}${safeMode ? ' (Safe Mode)' : ' & chuyển cảnh'}`,
             );
-            if (elapsed >= shot.durationSec) {
-              signal.removeEventListener('abort', onAbort);
-              resolve();
+
+            if (isFinalFrame) {
+              cleanupAndResolve();
               return;
             }
-            rafId = requestAnimationFrame(frame);
+            scheduleNextFrame();
           };
+
           signal.addEventListener('abort', onAbort, { once: true });
-          rafId = requestAnimationFrame(frame);
+          scheduleNextFrame();
         });
 
-        // Snapshot current frame as fallback & keep activeChannel live for the next shot's transition.
-        previousContext.drawImage(canvas, 0, 0, width, height);
-        if (prevLiveChannel && prevLiveChannel.channelId !== activeChannel.channelId) {
-          prevLiveChannel.video.pause();
-        }
-        prevLiveChannel = activeChannel;
-        prevLiveShot = shot;
-        prevShotStartOutputSec = outputElapsed;
-        if (!nextShot) {
-          activeVideo.pause();
-        }
+        // Snapshot final clean video frame of activeDeck into outgoingFrameCanvas, then pause immediately!
+        drawVideoBaseLayer({
+          ctx: outgoingFrameCtx,
+          video: activeDeck.video,
+          lastGoodFrame: lastGoodFrameCanvas,
+          width,
+          height,
+          shot,
+          elapsedSec: shot.durationSec,
+          plan: effectivePlan,
+          safeMode,
+        });
+        activeDeck.video.pause();
         outputElapsed += shot.durationSec;
       }
 
@@ -1645,7 +2340,7 @@ export class ProEditorCanvasAdapter implements VideoRenderAdapter {
         activeRecorder.stop();
       });
       throwIfAborted(signal);
-      onProgress(1, 'Hoàn tất');
+
       const blob = new Blob(chunks, { type: recorderMimeType.split(';')[0] ?? 'video/webm' });
       if (blob.size === 0) {
         throw new RenderAdapterError('MediaRecorder tạo file video rỗng.', { retryable: false });
@@ -1664,14 +2359,18 @@ export class ProEditorCanvasAdapter implements VideoRenderAdapter {
         cause: error,
       });
     } finally {
-      if (recorder && recorder.state !== 'inactive') recorder.stop();
-      for (const dispose of disposers.reverse()) {
-        try {
-          dispose();
-        } catch {
-          // Resource cleanup should not mask the render error.
-        }
-      }
+      await teardownRenderResources({
+        recorder,
+        streams,
+        tracks,
+        videos,
+        objectUrls,
+        audioNodes,
+        masteringGraph,
+        audioContext,
+        renderHost,
+        extraDisposers,
+      });
     }
   }
 }

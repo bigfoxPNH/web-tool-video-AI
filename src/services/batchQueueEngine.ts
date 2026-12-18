@@ -74,13 +74,26 @@ export function planSegments(
 
 // ─── Queue Engine ─────────────────────────────────────────────────────────────
 
+export const DEFAULT_INTER_JOB_COOLDOWN_MS = 300;
+
+function resolveDefaultInterJobCooldownMs(): number {
+  if (typeof window === 'undefined' || typeof navigator === 'undefined') return 0;
+  if (/jsdom|happy-dom|node\.js|vitest/i.test(navigator.userAgent)) return 0;
+  return DEFAULT_INTER_JOB_COOLDOWN_MS;
+}
+
 export interface QueueEngineOptions {
-  /** Desired concurrent jobs; capped by `adapter.capabilities.maxConcurrency`. */
+  /** Desired concurrent jobs; enforced strictly sequential (`1`) to prevent parallel MediaRecorders. */
   concurrency?: number;
   /** Total attempts per job (1 = no automatic retry). */
   maxAttempts?: number;
   /** Base backoff delay (ms) between retries, scaled by attempt index. */
   retryDelayMs?: number;
+  /**
+   * Cooldown delay (ms) between consecutive jobs so the browser releases GPU/decoder
+   * resources cleanly before starting the next video (defaults to `300ms` in browsers, `0` in tests).
+   */
+  interJobCooldownMs?: number;
   now?: () => Date;
   createId?: () => string;
 }
@@ -125,9 +138,14 @@ export class BatchQueueEngine {
   constructor(adapter: VideoRenderAdapter, options: QueueEngineOptions = {}) {
     this.adapter = adapter;
     this.opts = {
-      concurrency: options.concurrency ?? adapter.capabilities.maxConcurrency,
+      // Strictly sequential (1 video at a time) so two MediaRecorders never compete for GPU/decoders.
+      concurrency: 1,
       maxAttempts: options.maxAttempts ?? 2,
       retryDelayMs: options.retryDelayMs ?? 500,
+      interJobCooldownMs: Math.max(
+        0,
+        options.interJobCooldownMs ?? resolveDefaultInterJobCooldownMs(),
+      ),
       now: options.now ?? (() => new Date()),
       createId: options.createId ?? (() => crypto.randomUUID()),
     };
@@ -229,24 +247,21 @@ export class BatchQueueEngine {
     const wakeLock = await acquireScreenWakeLock();
     try {
       const pendingIds = this.snapshot.jobs.filter((j) => j.status === 'queued').map((j) => j.id);
-      const workerCount = Math.max(
-        1,
-        Math.min(
-          this.opts.concurrency,
-          this.adapter.capabilities.maxConcurrency,
-          pendingIds.length,
-        ),
-      );
 
-      const runWorker = async () => {
-        for (let jobId = pendingIds.shift(); jobId !== undefined; jobId = pendingIds.shift()) {
-          if (controller.signal.aborted) break;
-          await this.processJob(jobId, manifest, source, controller.signal);
+      // Strictly sequential loop: 1 video at a time + GPU/decoder cooldown between jobs (TASK-025).
+      for (let idx = 0; idx < pendingIds.length; idx += 1) {
+        if (controller.signal.aborted) break;
+        const jobId = pendingIds[idx]!;
+        await this.processJob(jobId, manifest, source, controller.signal);
+
+        const hasNextJob = idx < pendingIds.length - 1;
+        if (hasNextJob && !controller.signal.aborted && this.opts.interJobCooldownMs > 0) {
+          try {
+            await abortableDelay(this.opts.interJobCooldownMs, controller.signal);
+          } catch {
+            break;
+          }
         }
-      };
-
-      if (pendingIds.length > 0) {
-        await Promise.all(Array.from({ length: workerCount }, runWorker));
       }
     } finally {
       await wakeLock.release();

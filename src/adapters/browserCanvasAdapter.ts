@@ -37,24 +37,33 @@ import {
 } from './videoRenderAdapter';
 
 export const BROWSER_CANVAS_ADAPTER_ID = 'browser-canvas';
+export const DEFAULT_BATCH_RENDER_FPS = 25;
+export const DEFAULT_VIDEO_BITS_PER_SECOND = 3_500_000;
 
 const MIME_CANDIDATES: Record<OutputFormat, readonly string[]> = {
   mp4: ['video/mp4;codecs=avc1.42E01E,mp4a.40.2', 'video/mp4;codecs=avc1', 'video/mp4'],
-  webm: ['video/webm;codecs=vp9,opus', 'video/webm;codecs=vp8,opus', 'video/webm'],
+  webm: [
+    'video/webm;codecs=vp8,opus',
+    'video/webm;codecs=h264,opus',
+    'video/webm;codecs=vp9,opus',
+    'video/webm',
+  ],
 };
 
 const AUDIO_VIDEO_MIME_CANDIDATES: Record<OutputFormat, readonly string[]> = {
   webm: [
-    'video/webm;codecs=vp9,opus',
     'video/webm;codecs=vp8,opus',
+    'video/webm;codecs=h264,opus',
+    'video/webm;codecs=vp9,opus',
     'video/webm',
     'video/mp4;codecs=avc1.42E01E,mp4a.40.2',
     'video/mp4',
   ],
   mp4: [
     'video/mp4;codecs=avc1.42E01E,mp4a.40.2',
-    'video/webm;codecs=vp9,opus',
     'video/webm;codecs=vp8,opus',
+    'video/webm;codecs=h264,opus',
+    'video/webm;codecs=vp9,opus',
     'video/webm',
     'video/mp4',
   ],
@@ -852,7 +861,7 @@ export class BrowserCanvasAdapter implements VideoRenderAdapter {
     this.options = {
       fitMode: options.fitMode ?? 'blur-fill',
       includeAudio: options.includeAudio ?? true,
-      videoBitsPerSecond: options.videoBitsPerSecond ?? 5_000_000,
+      videoBitsPerSecond: options.videoBitsPerSecond ?? DEFAULT_VIDEO_BITS_PER_SECOND,
       mediaTimeoutMs: options.mediaTimeoutMs ?? 15_000,
       fallbackMode: options.fallbackMode ?? 'auto',
     };

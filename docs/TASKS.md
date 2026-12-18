@@ -1,6 +1,6 @@
 # TASKS — Lộ trình phát triển `ai-video-batch-studio`
 
-Lộ trình dự án được tổ chức theo cấu trúc **7 Core MVP + 2 Nâng cao + Core v2.0 + 6 hạng mục Phase v2.1 → v3.0 + Phase v3.1 → v3.1.2 + Phase v4.0 → v4.3** (tổng cộng **24/24 task `[DONE]` — Hoàn tất mốc `v4.3.0`**), tuân thủ nghiêm ngặt kiến trúc **Client-Side Modular, Contract-Driven & Local-First** trong [AGENTS.md](../AGENTS.md) và [DATA-CONTRACT.md](./DATA-CONTRACT.md).
+Lộ trình dự án được tổ chức theo cấu trúc **7 Core MVP + 2 Nâng cao + Core v2.0 + 6 hạng mục Phase v2.1 → v3.0 + Phase v3.1 → v3.1.2 + Phase v4.0 → v4.4** (tổng cộng **25/25 task `[DONE]` — Hoàn tất mốc `v4.4.0`**), tuân thủ nghiêm ngặt kiến trúc **Client-Side Modular, Contract-Driven & Local-First** trong [AGENTS.md](../AGENTS.md) và [DATA-CONTRACT.md](./DATA-CONTRACT.md).
 
 ## Tổng quan trạng thái
 
@@ -30,6 +30,7 @@ Lộ trình dự án được tổ chức theo cấu trúc **7 Core MVP + 2 Nân
 | TASK-022 | Phase v4.2   | 1-Click Product-to-Batch Factory: Multi-Angle Script Generator & Per-Video Voice Rotation                                                      | `[DONE]`   |
 | TASK-023 | Phase v4.3   | Zero-Freeze Render Recovery, Resilient TTS Retry, Real-Time Subtitle Sync & Clean Sentence Factory                                             | `[DONE]`   |
 | TASK-024 | Phase v4.3   | Repo-Embedded Cloud TTS Server v2.1, Silent Auto-Connect & Minimalist User UI                                                                  | `[DONE]`   |
+| TASK-025 | Phase v4.4   | Broadcast A/B Deck Render Engine, Zero-Stutter Cutting, Clean Resource Teardown & Anti-Black-Screen Verification                               | `[DONE]`   |
 
 ---
 
@@ -394,3 +395,15 @@ Lộ trình dự án được tổ chức theo cấu trúc **7 Core MVP + 2 Nân
   - **Zero-Config Endpoint & Silent Auto-Connect (`src/domain/ttsConfig.ts`, `src/adapters/ttsAdapter.ts`, `.github/workflows/deploy-pages.yml`)**: Đọc biến công khai `VITE_PUBLIC_TTS_BASE_URL` (tuyệt đối không tạo/commit `.env`), truyền biến vào workflow deploy GitHub Pages, hỗ trợ chế độ không cần API Key cho cả server Cloud công khai của dự án lẫn `localhost/127.0.0.1`, và triển khai `autoConnectAndWakeTtsServer()` tự đánh thức ngầm và tự failover linh hoạt giữa Cloud HTTPS và `127.0.0.1:5050`.
   - **Minimalist User UI (`useBatchStudioStore.ts`, `UnifiedStudioPage.tsx`)**: Tự động gọi ngầm `autoWakeTtsServer()` ngay khi mở studio; Mục 3 mặc định chỉ hiển thị trạng thái gọn (`Giọng AI sẵn sàng` / `Đang kết nối máy chủ giọng AI…`), dropdown 6 giọng Việt, thanh tốc độ đọc (`0.85x–1.5x`) và nút **Nghe thử giọng (3s)**, giấu toàn bộ thông số kỹ thuật vào nút thu gọn **`Cài đặt máy chủ / API riêng ▾`**.
   - **Kiểm thử & 5 cổng chất lượng**: Bổ sung unit test cho `resolveDefaultTtsEndpoint()`, `isProjectPublicTtsUrl()` và failover 2 chiều của `autoConnectAndWakeTtsServer()` trong `tests/adapters/aiVoiceCanvasAdapter.test.ts`; vượt qua đủ 5 cổng chất lượng (24/24 task — mốc `v4.3.0`).
+
+---
+
+### `[DONE]` TASK-025 — Broadcast A/B Deck Render Engine, Zero-Stutter Cutting, Clean Resource Teardown & Anti-Black-Screen Verification (Phase v4.4)
+
+- **Đầu vào**: Lỗi thực tế khi dựng lô nhiều video liên tiếp trên Chrome/Edge với Cloud TTS (Video #1 khựng hình do `vp9,opus` + `ctx.filter` + bão seek khi drift > `0.45s`; Video #2/#3 đứng/đen toàn màn hình do rò rỉ bộ giải mã `<video>`/`AudioContext`, thẻ `<video>` ngoài DOM bị Chrome bóp giải mã và bộ nén `vp9` treo frame).
+- **Đầu ra**:
+  - **Codec thời gian thực chống treo frame (`src/adapters/browserCanvasAdapter.ts`)**: Đổi ưu tiên `pickRecorderMimeType(..., { hasAudio: true })` sang `video/webm;codecs=vp8,opus` → `video/webm;codecs=h264,opus` → `video/webm;codecs=vp9,opus` → `video/webm` (tuyệt đối không chọn codec chỉ có video khi `hasAudio === true`); bổ sung hằng `DEFAULT_BATCH_RENDER_FPS = 25` và mặc định `DEFAULT_VIDEO_BITS_PER_SECOND = 3_500_000`.
+  - **2-Deck Broadcast A/B Switcher & Clean Teardown (`src/adapters/proEditorCanvasAdapter.ts`)**: Tái kiến trúc lõi dựng chỉ dùng **đúng 2 thẻ `<video>` tái sử dụng (`deckA`, `deckB`)** gắn kèm `<canvas>` trong Render Host ẩn gắn `document.body`; bỏ qua `createMediaElementSource()` khi `sourceAudioVolume <= 0.001`; vẽ Keyframe 0 trước `MediaRecorder.start(250)`; chuyển cảnh `0.30s` siêu nhẹ giữa `outgoingFrameCanvas` tĩnh và tối đa **1 `<video>` đang chạy** (pre-load & pre-seek nền ngay lập tức trên `standbyDeck`); thay `ctx.filter = blur(...)` bằng Canvas2D `easeOutCubic` + ghost-alpha streaks & lớp phủ tint màu (`< 6ms/frame`); thay ép seek `0.45s` bằng `StallDetector` (chỉ cứu khi đứng thực sự `> 800ms`, cooldown `1500ms`); kết hợp nhịp `requestAnimationFrame` + `setTimeout` + `videoTrack.requestFrame?.()`; và giải phóng 100% tài nguyên trong `finally` qua `teardownRenderResources()`.
+  - **Cổng tự kiểm định chống Màn Hình Đen & Safe Mode Retry (`src/adapters/proEditorCanvasAdapter.ts`)**: Bổ sung `verifyRenderedVideoBlob(blob)` (an toàn `{ valid: true }` trên Node/jsdom; trên trình duyệt thật kiểm tra `blob.size > 8192`, `videoWidth/videoHeight > 0` và độ sáng pixel trên canvas `32×32`) cùng cơ chế tự retry 1 lần chế độ Safe Mode (`vp8,opus`/`video/webm`, `24fps`, tắt hiệu ứng nặng) nếu kiểm định thất bại.
+  - **Tuần tự tuyệt đối & Nghỉ xả GPU (`src/services/batchQueueEngine.ts`, `src/adapters/webCodecsAdapter.ts`)**: Khóa `BatchQueueEngine` chạy tuần tự tuyệt đối 1 video/lần kèm khoảng nghỉ xả tài nguyên `interJobCooldownMs` (mặc định `300ms` trên trình duyệt, cấu hình được `0` trong unit test) và đồng bộ `WebCodecsTurboAdapter` ủy quyền sạch sang `ProEditorCanvasAdapter`.
+  - **Kiểm thử & 5 cổng chất lượng**: Bổ sung bộ unit test đầy đủ cho ưu tiên codec `vp8,opus`, kiến trúc 2-Deck A/B đa nguồn MP4, `teardownRenderResources()`, bỏ qua `createMediaElementSource()` khi `sourceAudioVolume === 0`, `StallDetector`, `verifyRenderedVideoBlob` + Safe Mode retry và chạy tuần tự + cooldown trong `BatchQueueEngine`; vượt qua đủ 5 cổng chất lượng (25/25 task — mốc `v4.4.0`).

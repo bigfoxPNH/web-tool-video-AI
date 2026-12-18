@@ -26,6 +26,7 @@ import {
   type VoiceConfigContract,
 } from '../domain/contracts';
 import {
+  DEFAULT_VIDEO_BITS_PER_SECOND,
   drawFrame,
   drawTextBlock,
   isJsdomOrTestEnvironment,
@@ -455,7 +456,7 @@ export class AiVoiceCanvasAdapter implements VideoRenderAdapter {
   constructor(options: AiVoiceCanvasAdapterOptions = {}) {
     this.options = {
       fitMode: options.fitMode ?? 'blur-fill',
-      videoBitsPerSecond: options.videoBitsPerSecond ?? 5_000_000,
+      videoBitsPerSecond: options.videoBitsPerSecond ?? DEFAULT_VIDEO_BITS_PER_SECOND,
       mediaTimeoutMs: options.mediaTimeoutMs ?? 15_000,
       fallbackMode: options.fallbackMode ?? 'auto',
       ttsFallbackMode: options.ttsFallbackMode ?? 'auto',

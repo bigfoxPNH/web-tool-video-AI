@@ -1,4 +1,4 @@
-# `web-tool-video-AI` — AI Video Batch Studio (`v4.3.0`)
+# `web-tool-video-AI` — AI Video Batch Studio (`v4.4.0`)
 
 Web Tool sản xuất video ngắn hàng loạt chuyên nghiệp từ **01 hoặc nhiều video suộc gốc `.mp4` (tối đa 20 file)**, chạy **100% cục bộ trên trình duyệt** (Zero Backend, Local-First) theo kiến trúc **Client-Side Modular & Contract-Driven**.
 
@@ -14,7 +14,9 @@ Workflow [.github/workflows/deploy-pages.yml](./.github/workflows/deploy-pages.y
 2. Ở mục **Build and deployment → Source**, chọn **GitHub Actions**.
 3. Push lên nhánh `main` (hoặc kích hoạt `workflow_dispatch`) — ứng dụng sẽ có mặt tại https://bigfoxpnh.github.io/web-tool-video-AI/.
 
-## Tính năng nổi bật (v4.3.0 — Hoàn tất 24/24 Task)
+## Tính năng nổi bật (v4.4.0 — Hoàn tất 25/25 Task)
+
+- **Broadcast A/B Deck Render Engine & Anti-Black-Screen Verification (`TASK-025`)**: Kiến trúc dựng **2-Deck A/B** tái sử dụng đúng 2 thẻ `<video>` gắn DOM Host ẩn (tối đa 1 video chạy tại mọi mili-giây, pre-seek nền tức thì, chuyển cảnh tĩnh `outgoingFrameCanvas` + Canvas2D 60fps không dùng `ctx.filter`), ưu tiên codec `vp8,opus` chống treo frame ở `25fps` / `3.5 Mbps`, bỏ qua `createMediaElementSource()` khi tắt tiếng gốc, chống bão seek bằng `StallDetector` (`> 800ms`, cooldown `1500ms`), giải phóng 100% tài nguyên qua `teardownRenderResources()`, nghỉ xả GPU `300ms` giữa các video và tự kiểm định chống màn hình đen (`verifyRenderedVideoBlob`) kèm tự retry Safe Mode.
 
 - **Repo-Embedded Cloud TTS Server v2.1, Silent Auto-Connect & Minimalist UI (`TASK-024`)**: Đóng gói sẵn `tts-server/` (FastAPI v2.1, `Dockerfile`, `render.yaml` deploy 1 chạm lên Render.com / Hugging Face Spaces, `asyncio.Lock()` + 4 lần retry chống Edge-TTS `1006`, 6 giọng Việt & `PRONUNCIATION_MAP`), tự kết nối ngầm qua `VITE_PUBLIC_TTS_BASE_URL` / `autoConnectAndWakeTtsServer()` có failover giữa Cloud HTTPS và Local, cùng giao diện Mục 3 siêu gọn cho người dùng phổ thông (ẩn chi tiết kỹ thuật trong mục thu gọn `Cài đặt máy chủ / API riêng ▾`).
 
